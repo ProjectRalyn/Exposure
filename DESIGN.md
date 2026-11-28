@@ -55,7 +55,7 @@ Exposure separates the **Data Plane** (Nodes) from the **Control Plane** (Contro
 
 | Role | Responsibility |
 | :--- | :--- |
-| **Ingress** | Listens for external HTTP/HTTPS traffic, terminates TLS (using certs synced from Maintainer), runs the Entry Guard pipeline, matches rules (`host`, `source_cidrs`), and opens a `Service` stream toward `next_peer` tagged with `ServiceTag`. |
+| **Ingress** | Listens for external HTTP/1.1, HTTP/2, and optional HTTP/3 (QUIC/UDP with `Alt-Svc` advertisement) traffic, terminates TLS 1.2/1.3 (using certs synced from Maintainer), enforces AutoBan at TCP/QUIC accept, runs the Entry Guard pipeline, matches rules (`host`, `source_cidrs`), and opens a `Service` stream (tagged with `ServiceTag` and `ServiceQos`) toward `next_peer` (with automatic offload across `fallback_peers` when links degrade or congest). |
 | **Relay** | Forwards `Service` streams across hops according to `ServiceTag -> next_peer` rules and relays `SpecialFrame` control/telemetry messages along explicit hop tables. |
 | **Egress** | Terminates `Service` streams, enforces `allow_from` ACLs against `origin_node_tag` (default deny unless `allow_any_origin` is set), proxies HTTP/1.1, HTTP/2 (`h2`/`h2c`), and WebSocket upgrades to local backends, and runs optional local backend health checks. The upstream protocol is chosen by the service's backend config, never by the client request version: `http1` forces HTTP/1.1, `h2` forces `h2c` prior-knowledge (or requires ALPN `h2` over TLS), and `auto` uses ALPN negotiation on TLS backends while defaulting to HTTP/1.1 on plaintext backends. |
 | **Maintainer** | Manages ACME DNS-01 certificate orders and renewals (Cloudflare, Aliyun DNS, Webhook, Exec Hook, or `self-signed`), distributes signed certificate bundles, and aggregates node telemetry summaries/alerts. |
@@ -80,12 +80,17 @@ All node-to-node and control-to-node communication runs over `exposure-link`, wh
      - `3` (`Probe`): Active link health/latency probes (`probe.rs`).
      - `4` (`Bootstrap`): Initial node onboarding over one-time passphrase links.
 
-### Link Modes & Health
+### Link Modes, QoS Scheduling, & Congestion Offload (`qos.rs`, `manager.rs`)
 
 `LinkManager` (`manager.rs`) supports three link modes configured per peer:
-- **`on-demand`**: Dials peer endpoints when streams are needed; supports multi-endpoint `priority` and `weight` selection.
+- **`on-demand`**: Dials peer endpoints when streams are needed; supports multi-endpoint `priority`, `weight`, and congestion-aware selection.
 - **`tunnel`**: Maintains persistent outbound (or accepts inbound) connections so NAT-bound Egress or Edge nodes remain reachable by Relays.
 - **`bootstrap`**: Temporary link mode used during initial onboarding before the node receives its full signed topology.
+
+Each link supports:
+- **Configurable Bandwidth Cap (`max_bandwidth_bps`)**: Optional token-bucket pacing (unlimited when unset or `0`) applied over the encrypted `NoiseStream` transport (`mux.rs`).
+- **Four-Tier Service QoS (`ServiceQos`)**: `low`, `normal` (default for services), `high`, and `critical`. Control/telemetry (`Special`), link probes (`Probe`), and `Bootstrap` streams automatically default to `critical` so control commands and log uploads preempt bulk data traffic and bypass lower-priority backlogs.
+- **Load Monitoring & Congestion Offload**: Tracks live `tx_bps`, `rx_bps`, `active_streams`, and `queued_requests` in `LinkStatusSnapshot`. When bandwidth pressure causes sustained request queueing beyond the configurable threshold, the endpoint transitions to `DEGRADED`, emits a rate-limited `WARN` log and Control alert, and automatically sheds new non-critical load onto healthy multi-endpoint connections or multi-path `fallback_peers`.
 
 ---
 
@@ -116,7 +121,10 @@ Exposure uses two distinct routing mechanisms:
 Every incoming HTTP(S) request on Ingress passes through `GuardEngine`:
 1. **CIDR Filtering**: Evaluates source IP against rule/guard allow/deny CIDRs.
 2. **Token-Bucket Rate Limiting**: Named `rate_limit_buckets` (`capacity`, `refill_per_sec`, `per_ip`) return `429 Too Many Requests` with `Retry-After` when exhausted.
-3. **Fingerprint Scoring**: Combines TLS `ClientHelloSignal` and HTTP header heuristics into a suspicion score (`0..100`) compared against `challenge_threshold` and `reject_threshold`.
+3. **Fingerprint Scoring (`tls.rs`, `quic_fp.rs`, `collector.js`)**:
+   - **TCP TLS & HTTP/3 QUIC Passive Fingerprinting**: TCP listeners peek the raw ClientHello; HTTP/3 UDP listeners wrap the `quinn` socket with `QuicSniffUdpSocket` (`quic_fp.rs`) to non-destructively inspect RFC 9001/9369 QUIC Initial packets (reassembling multi-packet `CRYPTO` frames in a bounded TTL cache keyed by `orig_dst_cid`).
+   - **Permutation-Resistant Signatures**: Both the embedded TLS 1.3 ClientHello (`tls_ja3`, sorting non-GREASE extension IDs to stay invariant across Chrome/Firefox/`rustls` extension shuffling) and the `0x0039` QUIC Transport Parameters (`quic_fp`, e.g. `q1_<12-hex>`, filtering QUIC GREASE IDs `31*N+27` and volatile connection IDs/tokens) feed `GuardEngine` scoring (`0..100`). QUIC/H3 scoring accounts for the 3-cipher TLS 1.3 limit so legitimate HTTP/3 browsers are not falsely penalized.
+   - **Untrusted Client-JS Consistency Signals**: `collector.js` additionally reports `next_hop_protocol` and `WebTransport` (`wt`) capability alongside canvas/WebGL/WebRTC signals; the server verifies `next_hop_protocol` syntax and cross-checks `h3`/`quic` claims against listener capabilities as an advisory `proto_spoof` signal without breaking legitimate `Alt-Svc` upgrades or behind-proxy setups.
 4. **Anti-Bot Modes (`antibot`)**:
    - `off`: Guard scoring disabled.
    - `silent`: Rejects requests exceeding `reject_threshold`.
@@ -159,4 +167,4 @@ The Control plane (`runtime.rs`, `api.rs`, `db.rs`, `compiler.rs`) provides:
 
 - **Sampling & IP Privacy**: `NodeLogger` applies `sample_rate` and hashes client IPs with HMAC by default (`store_raw_ip: false`).
 - **Atomic Disk Segments**: `SegmentWriter<SessionSummary>` flushes session batches to disk segments on batch full, timer tick, or `SIGINT`/`SIGTERM`.
-- **Minute Summaries & Alerts**: Aggregates per-`(node, minute, service)` `MinuteSummary` metrics and `AlertRecord` events for periodic reporting to Maintainer and Control.
+- **Minute Summaries, Fingerprints, & Link Telemetry**: Aggregates per-`(node, minute, service)` `MinuteSummary` metrics, `AlertRecord` events, visitor `FingerprintObservation` records (persisting server-authoritative `tls_ja3`, `quic_fp`, `tls_alpn_h3`, GeoIP, and AbuseIPDB fields in Maintainer SQLite), and real-time `LinkStatusSnapshot` bandwidth/congestion metrics for periodic reporting to Maintainer and Control.

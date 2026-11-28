@@ -55,7 +55,7 @@ Exposure 将**数据面（Nodes）**与**控制面（Control）**分离，并通
 
 | 角色 | 职责说明 |
 | :--- | :--- |
-| **Ingress** | 监听外部 HTTP/HTTPS 流量，终结 TLS（使用从 Maintainer 同步的证书），执行 Entry Guard 流水线，匹配规则（`host`、`source_cidrs`），并向 `next_peer` 打开携带 `ServiceTag` 的 `Service` 流。 |
+| **Ingress** | 监听外部 HTTP/1.1、HTTP/2 及可选 **HTTP/3（QUIC/UDP，自动下发 `Alt-Svc`）** 流量，终结 TLS 1.2/1.3（使用从 Maintainer 同步的证书），在 TCP/QUIC 建连前拦截 AutoBan IP，执行 Entry Guard 流水线，匹配规则（`host`、`source_cidrs`），并向 `next_peer`（或拥塞/降级时自动切换到 `fallback_peers`）打开携带 `ServiceTag` 与 `ServiceQos` 的 `Service` 流。 |
 | **Relay** | 依据 `ServiceTag -> next_peer` 规则在多跳间转发 `Service` 流，并沿显式跳表转发 `SpecialFrame` 控制/遥测消息。 |
 | **Egress** | 终结 `Service` 流，基于 `origin_node_tag` 校验 `allow_from` ACL（除非设置 `allow_any_origin`，否则默认拒绝），向本地后端代理 HTTP/1.1、HTTP/2（`h2`/`h2c`）与 WebSocket 升级请求，并支持本地后端主动健康检查。上游协议由后端配置决定，与客户端请求版本无关：`http1` 强制 HTTP/1.1，`h2` 强制 `h2c` prior-knowledge（TLS 下要求 ALPN 协商为 `h2`），`auto` 在 TLS 后端上使用 ALPN 协商、在明文后端上默认 HTTP/1.1。 |
 | **Maintainer** | 管理 ACME DNS-01 证书申请与续期（支持 Cloudflare、阿里云 DNS、通用 Webhook、Exec Hook 或 `self-signed`），分发签名证书包，并聚合各节点的遥测摘要与告警。 |
@@ -80,12 +80,17 @@ Exposure 将**数据面（Nodes）**与**控制面（Control）**分离，并通
      - `3`（`Probe`）：主动链路健康与延迟探测（`probe.rs`）。
      - `4`（`Bootstrap`）：基于一次性口令的初始节点引导接入。
 
-### 链路模式与健康状态
+### 链路模式、QoS 调度与拥塞卸载（`qos.rs`、`manager.rs`）
 
 `LinkManager`（`manager.rs`）为每个对端支持三种连接模式：
-- **`on-demand`**：按需拨号，支持多端点 `priority` 与 `weight` 加权选择。
+- **`on-demand`**：按需拨号，支持多端点 `priority`、`weight` 与拥塞感知加权选择。
 - **`tunnel`**：维护持久化出站（或接受入站）连接，使位于 NAT 后的 Egress 或边缘节点可被 Relay 反向触达。
 - **`bootstrap`**：节点尚未获取完整签名拓扑前用于首次引导接入的临时链路模式。
+
+每条链路与隧道支持以下调度与监控能力：
+- **可配置带宽上限（`max_bandwidth_bps`）**：可选的双向令牌桶限速（不配置或设为 `0` 时不限速），直接作用在加密 `NoiseStream` 传输层之上（`mux.rs`）。
+- **四级服务 QoS（`ServiceQos`）**：支持 `low`、`normal`（普通业务默认）、`high` 与 `critical`。控制指令/日志包（`Special`）、主动探测（`Probe`）以及引导流（`Bootstrap`）默认自动使用最高优先级 `critical`，确保控制与遥测流量在高负载时抢占普通业务并绕过低优先级积压队列。
+- **负载监控与拥塞 offload**：通过 `LinkStatusSnapshot` 实时上报 `tx_bps`、`rx_bps`、`active_streams` 与 `queued_requests`。当带宽不足引发请求持续积压超过阈值时，链路端点立即进入 `DEGRADED` 状态、输出限流 `WARN` 日志与控制面告警，并自动将部分新增低/普通优先级请求 offload 到同对端的其他健康端点或 `fallback_peers` 备选路径。
 
 ---
 
@@ -116,7 +121,10 @@ Exposure 采用两套相互独立的路由机制：
 Ingress 上的每个入站 HTTP(S) 请求都会经过 `GuardEngine` 处理：
 1. **CIDR 过滤**：依据规则/防护配置中的允许或拒绝 CIDR 列表校验源 IP。
 2. **令牌桶限流**：基于命名 `rate_limit_buckets`（`capacity`、`refill_per_sec`、`per_ip`），超限时返回 `429 Too Many Requests` 与 `Retry-After`。
-3. **指纹评分**：综合 TLS `ClientHelloSignal` 与 HTTP 请求头特征计算可疑度评分（`0..100`），并与 `challenge_threshold` 和 `reject_threshold` 比较。
+3. **指纹评分（`tls.rs`、`quic_fp.rs`、`collector.js`）**：
+   - **TCP TLS 与 HTTP/3 QUIC 被动指纹**：TCP 监听器通过 `peek_client_hello` 提前窥视 ClientHello；HTTP/3 UDP 监听器通过 `QuicSniffUdpSocket`（`quic_fp.rs`）无损旁路窥视 RFC 9001/9369 QUIC Initial 数据报（在按 `orig_dst_cid` 索引的有界 TTL 缓存中重组多包 `CRYPTO` 帧）。
+   - **抗扩展乱序指纹**：内嵌 TLS 1.3 ClientHello 指纹（`tls_ja3`，对非 GREASE TLS 扩展 ID 排序以免疫 Chrome/Firefox/`rustls` 的扩展随机化）与 `0x0039` QUIC Transport Parameters 指纹（`quic_fp`，形如 `q1_<12-hex>`，过滤 QUIC GREASE ID `31*N+27` 与单次连接易变 CID/Token）共同输入 `GuardEngine` 评分（`0..100`）；同时 QUIC/H3 评分专门适配 TLS 1.3 仅 3 套标准密码套件的特点，避免误伤正常 H3 浏览器。
+   - **非可信 Client-JS 一致性校验**：`collector.js` 同步采集 `next_hop_protocol` 与 `WebTransport`（`wt`）能力；服务端校验协议格式并在非代理直连场景下比对监听器实际 TLS/HTTP/3 能力，仅将矛盾记为咨询性 `proto_spoof`（不影响正常的 `Alt-Svc` 协议升级及 CDN 反代场景）。
 4. **人机校验模式（`antibot`）**：
    - `off`：关闭 Guard 评分。
    - `silent`：直接拒绝超过 `reject_threshold` 的请求。
@@ -159,4 +167,4 @@ Control 控制面（`runtime.rs`、`api.rs`、`db.rs`、`compiler.rs`）提供�
 
 - **采样与 IP 脱敏**：`NodeLogger` 按 `sample_rate` 采样，默认通过 HMAC 对客户端 IP 哈希脱敏（`store_raw_ip: false`）。
 - **原子分段写入**：`SegmentWriter<SessionSummary>` 在批次满、定时器触发或收到 `SIGINT`/`SIGTERM` 时原子刷新到磁盘分段文件。
-- **分钟级摘要与告警**：按 `(node, minute, service)` 维度聚合 `MinuteSummary` 与 `AlertRecord`，定期上报至 Maintainer 与 Control。
+- **分钟级摘要、指纹画像与链路遥测**：按 `(node, minute, service)` 维度聚合 `MinuteSummary` 与 `AlertRecord`，在 Maintainer SQLite 与 Control 查询接口中持久化服务端权威 `tls_ja3`、`quic_fp`、`tls_alpn_h3`、GeoIP 与 AbuseIPDB 画像，并实时汇总 `LinkStatusSnapshot` 带宽与拥塞状态。

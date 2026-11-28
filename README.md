@@ -105,14 +105,15 @@ Before applying a declarative topology (see [`examples/topology.yaml`](examples/
   - All node-to-node links are encrypted end-to-end with **Noise (`Noise_XX_25519_ChaChaPoly_BLAKE2s`)** and multiplexed over **Yamux**.
   - Mutual **Ed25519** identity authentication with signed `HelloFrame` nonces and timestamps.
   - Supports **on-demand** connections, persistent **outbound/inbound tunnels** (for NAT traversal), and **bootstrap** onboarding links.
+  - Supports optional per-link/tunnel **bandwidth caps** (`max_bandwidth_bps`, unlimited when unset or `0`), per-service **QoS scheduling** (`low` / `normal` / `high` / `critical`, with `Special` control/log, `Probe`, and `Bootstrap` streams defaulting to `critical`), and live load monitoring that marks congested backlogged links `DEGRADED`, emits rate-limited warning alerts, and automatically offloads traffic across multi-endpoint / multi-path peers.
 - **Composable Node Roles (`exposure-node`)**
-  - **Ingress**: Terminates HTTP/HTTPS (with SNI & dynamic TLS certs), enforces Entry Guard policies, and forwards matched traffic by `ServiceTag`.
-  - **Relay**: Forwards streams across multi-hop paths with loop prevention (`TTL` & hop tracking) and health-aware peer selection.
+  - **Ingress**: Terminates HTTP/1.1, HTTP/2, and optional **HTTP/3 (QUIC over UDP)** traffic (with `Alt-Svc` advertisement, SNI, dynamic TLS certs, and AutoBan refusal at TCP/QUIC accept), enforces Entry Guard policies, and forwards matched traffic by `ServiceTag`.
+  - **Relay**: Forwards streams across multi-hop paths with loop prevention (`TTL` & hop tracking) and health/congestion-aware multi-path peer selection.
   - **Egress**: Enforces `allow_from` origin ACLs (default deny), proxies HTTP/1.1, HTTP/2 (`h2`/`h2c`), and WebSockets to local backends, and runs local backend health checks. Upstream protocol follows the backend config (`http1`/`h2`; `auto` = ALPN on TLS, HTTP/1.1 on plaintext).
-  - **Maintainer**: Manages **ACME DNS-01** certificate issuance/renewal (Cloudflare, Aliyun DNS, Webhook, Exec Hook, or self-signed), aggregates node telemetry, and distributes signed config/cert bundles.
+  - **Maintainer**: Manages **ACME DNS-01** certificate issuance/renewal (Cloudflare, Aliyun DNS, Webhook, Exec Hook, or self-signed), aggregates node telemetry (including TLS/QUIC fingerprints and link load), and distributes signed config/cert bundles.
 - **Edge Entry Guard & Anti-Bot Protection**
   - CIDR allow/deny filtering and named **token-bucket rate limiting** (`429 Too Many Requests` + `Retry-After`).
-  - TLS ClientHello + HTTP header fingerprint scoring with configurable `off`, `silent`, and `challenge` modes.
+  - Unforgeable server-side fingerprinting combining permutation-resistant TLS `ClientHello` (`tls_ja3`), passive RFC 9001/9369 QUIC Initial / Transport Parameters (`quic_fp`), and HTTP header heuristics with configurable `off`, `silent`, and `challenge` modes, plus advisory client-JS `next_hop_protocol` consistency and `WebTransport` capability checks.
   - Built-in `/cdn-cgi/` **SHA-256 Proof-of-Work (PoW)** challenge page and HMAC-signed `exposure_clearance` cookies.
 - **Centralized Control Plane & Web UI (`exposure-control` + `web/`)**
   - Compiles declarative `Topology` YAML into per-node signed bundles (`Ed25519`), validating against routing loops, missing ACLs, and unreachable nodes.
@@ -125,7 +126,7 @@ Before applying a declarative topology (see [`examples/topology.yaml`](examples/
 ## Architecture Overview
 
 ```text
-  Client (HTTP/HTTPS/WS)
+  Client (HTTP/1.1, H2, H3/QUIC, WS)
          │
          ▼
   ┌─────────────┐   Noise XX + Yamux   ┌─────────────┐   Noise XX + Yamux   ┌─────────────┐
@@ -151,8 +152,8 @@ For a deep dive into the protocol, security model, routing, and subsystem intern
 | Crate / Directory | Responsibility |
 | :--- | :--- |
 | [`crates/exposure-core`](crates/exposure-core) | Shared config schemas, Ed25519/HMAC/PoW crypto, wire protocol frames, routing helpers, segmented storage, telemetry types, and embedded web assets. |
-| [`crates/exposure-link`](crates/exposure-link) | Noise XX transport encryption, Yamux stream multiplexing, `HelloFrame` identity handshake, link lifecycle manager, and active link probing. |
-| [`crates/exposure-node`](crates/exposure-node) | Node runtime implementing Ingress, Relay, Egress, Maintainer (ACME DNS-01 + telemetry), Entry Guard, TLS termination, and local logging. |
+| [`crates/exposure-link`](crates/exposure-link) | Noise XX transport encryption, Yamux stream multiplexing, `HelloFrame` identity handshake, QoS priority scheduling & bandwidth congestion monitoring, link lifecycle manager, and active link probing. |
+| [`crates/exposure-node`](crates/exposure-node) | Node runtime implementing Ingress (HTTP/1.1, H2, & HTTP/3 QUIC), Relay, Egress, Maintainer (ACME DNS-01 + telemetry), Entry Guard, TLS termination, passive QUIC/TLS fingerprinting, and local logging. |
 | [`crates/exposure-control`](crates/exposure-control) | Control plane runtime, Topology YAML compiler, SQLite persistence, signed bundle distribution, and Axum HTTP API + Web UI server. |
 | [`crates/exposure-cli`](crates/exposure-cli) | `exposure` CLI binary (`init-node`, `init-control`, `node`, `control`, `keygen`, `validate-topology`) and end-to-end mesh integration tests. |
 | [`web`](web) | Frontend assets for the Control Admin Panel (`web/control`) and `/cdn-cgi/` PoW Challenge page (`web/challenge`). |

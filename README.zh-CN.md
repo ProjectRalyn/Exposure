@@ -105,14 +105,15 @@ cargo build --release --bin exposure
   - 所有节点间通信均采用 **Noise（`Noise_XX_25519_ChaChaPoly_BLAKE2s`）** 端到端加密，并基于 **Yamux** 进行多路复用。
   - 通过带随机数与时间戳签名的 `HelloFrame` 实现双向 **Ed25519** 身份认证。
   - 支持 **按需连接（on-demand）**、持久化 **出站/入站隧道（tunnel）**（用于 NAT 穿透）以及 **引导接入（bootstrap）** 链路。
+  - 支持按链路/隧道配置 **最大带宽上限**（`max_bandwidth_bps`，不配置或为 `0` 则不限速）、按服务划分 **QoS 优先级调度**（`low` / `normal` / `high` / `critical`，控制指令、`Special` 日志、探测 `Probe` 与引导 `Bootstrap` 默认为最高优先级 `critical`），以及实时负载监控：带宽不足发生请求积压时自动标记为 `DEGRADED`、触发限流 `WARN` 与告警，并将部分新请求自动 offload 到其他健康端点或备选路径。
 - **可组合的节点角色（`exposure-node`）**
-  - **Ingress**：终结 HTTP/HTTPS 流量（支持 SNI 与动态 TLS 证书），执行 Entry Guard 安全策略，并按 `ServiceTag` 转发流量。
-  - **Relay**：按多跳路径转发数据流，内置防环路机制（`TTL` 与跳数追踪）及基于健康度的节点选择。
+  - **Ingress**：终结 HTTP/1.1、HTTP/2 及可选 **HTTP/3（QUIC over UDP）** 流量（自动下发 `Alt-Svc` 响应头，支持 SNI、动态 TLS 证书与 TCP/QUIC 握手阶段 AutoBan 拒连），执行 Entry Guard 安全策略，并按 `ServiceTag` 转发流量。
+  - **Relay**：按多跳路径转发数据流，内置防环路机制（`TTL` 与跳数追踪）及基于健康度与拥塞负载的多路径节点选择。
   - **Egress**：基于 `origin_node_tag` 强制校验 `allow_from` 访问控制（默认拒绝），向本地后端代理 HTTP/1.1、HTTP/2（`h2`/`h2c`）和 WebSocket，并支持本地后端健康检查。上游协议遵循后端配置（`http1`/`h2`；`auto` 在 TLS 下走 ALPN 协商，明文下为 HTTP/1.1）。
-  - **Maintainer**：负责 **ACME DNS-01** 证书签发与续期（支持 Cloudflare、阿里云 DNS、通用 Webhook、Exec Hook 或自签名模式），聚合节点遥测数据，并分发签名配置/证书包。
+  - **Maintainer**：负责 **ACME DNS-01** 证书签发与续期（支持 Cloudflare、阿里云 DNS、通用 Webhook、Exec Hook 或自签名模式），聚合节点遥测数据（含 TLS/QUIC 指纹与链路负载），并分发签名配置/证书包。
 - **边缘 Entry Guard 与人机校验**
   - 支持 CIDR 黑白名单过滤与命名 **令牌桶限流（token-bucket）**（触发时返回 `429 Too Many Requests` 及 `Retry-After`）。
-  - 结合 TLS ClientHello 与 HTTP 请求头进行浏览器指纹评分，支持 `off`、`silent` 和 `challenge` 三种模式。
+  - 结合扩展乱序免疫的 TLS `ClientHello` 指纹（`tls_ja3`）、被动旁路解析的 RFC 9001/9369 QUIC Initial / 传输参数指纹（`quic_fp`）与 HTTP 请求头特征进行服务端评分（支持 `off`、`silent` 和 `challenge` 模式），并辅以 Client-JS `next_hop_protocol` 跨层一致性与 `WebTransport` 能力探测。
   - 内置 `/cdn-cgi/` **SHA-256 工作量证明（PoW）** 挑战页面及基于 HMAC 签名的 `exposure_clearance` 通行 Cookie。
 - **集中式控制面与 Web 管理面板（`exposure-control` + `web/`）**
   - 将声明式 `Topology` YAML 编译为各节点的 Ed25519 签名配置包，并在编译期校验路由环路、缺失的 ACL 及不可达节点。
@@ -125,7 +126,7 @@ cargo build --release --bin exposure
 ## 架构概览
 
 ```text
-  Client (HTTP/HTTPS/WS)
+  Client (HTTP/1.1, H2, H3/QUIC, WS)
          │
          ▼
   ┌─────────────┐   Noise XX + Yamux   ┌─────────────┐   Noise XX + Yamux   ┌─────────────┐
@@ -151,8 +152,8 @@ cargo build --release --bin exposure
 | Crate / 目录 | 职责 |
 | :--- | :--- |
 | [`crates/exposure-core`](crates/exposure-core) | 共享配置结构、Ed25519/HMAC/PoW 密码学原语、线协议帧定义、路由辅助逻辑、分段存储、遥测类型及内嵌前端资源。 |
-| [`crates/exposure-link`](crates/exposure-link) | Noise XX 传输加密、Yamux 流多路复用、`HelloFrame` 身份握手、链路生命周期管理及主动链路探测。 |
-| [`crates/exposure-node`](crates/exposure-node) | 节点运行时，实现 Ingress、Relay、Egress、Maintainer（ACME DNS-01 与遥测）、Entry Guard、TLS 终结与本地日志。 |
+| [`crates/exposure-link`](crates/exposure-link) | Noise XX 传输加密、Yamux 流多路复用、`HelloFrame` 身份握手、QoS 优先级调度与带宽拥塞监控、链路生命周期管理及主动链路探测。 |
+| [`crates/exposure-node`](crates/exposure-node) | 节点运行时，实现 Ingress（HTTP/1.1、H2 与 HTTP/3 QUIC）、Relay、Egress、Maintainer（ACME DNS-01 与遥测）、Entry Guard、TLS 终结、被动 QUIC/TLS 指纹与本地日志。 |
 | [`crates/exposure-control`](crates/exposure-control) | 控制面运行时、Topology YAML 编译器、SQLite 持久化、签名配置包分发及 Axum HTTP API / Web UI 服务。 |
 | [`crates/exposure-cli`](crates/exposure-cli) | `exposure` CLI 二进制（`init-node`、`init-control`、`node`、`control`、`keygen`、`validate-topology`）及端到端网格集成测试。 |
 | [`web`](web) | Control 管理面板（`web/control`）与 `/cdn-cgi/` PoW 挑战页（`web/challenge`）前端源码。 |
