@@ -241,6 +241,27 @@ pub enum TunnelDirection {
     Inbound,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum ServiceQos {
+    Low = 0,
+    #[default]
+    Normal = 1,
+    High = 2,
+    Critical = 3,
+}
+
+impl ServiceQos {
+    pub fn as_index(self) -> usize {
+        match self {
+            ServiceQos::Low => 0,
+            ServiceQos::Normal => 1,
+            ServiceQos::High => 2,
+            ServiceQos::Critical => 3,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PeerEndpoint {
     pub address: String,
@@ -248,6 +269,9 @@ pub struct PeerEndpoint {
     pub priority: u32,
     #[serde(default = "default_weight")]
     pub weight: u32,
+    /// Optional per-endpoint maximum bandwidth cap in bytes/sec (`None` or `Some(0)` = unlimited).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bandwidth_bps: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -269,6 +293,29 @@ pub struct PeerConfig {
     pub expected_client_addr: Option<String>,
     #[serde(default)]
     pub endpoints: Vec<PeerEndpoint>,
+    /// Optional peer-level maximum bandwidth cap in bytes/sec (`None` or `Some(0)` = unlimited).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bandwidth_bps: Option<u64>,
+}
+
+impl PeerConfig {
+    /// Resolve effective maximum bandwidth in bytes/sec for an endpoint (or peer-level fallback).
+    /// Returns `None` when unconfigured or `0` (unlimited).
+    pub fn effective_max_bandwidth_bps(&self, ep: Option<&PeerEndpoint>) -> Option<u64> {
+        ep.and_then(|e| e.max_bandwidth_bps)
+            .filter(|&v| v > 0)
+            .or_else(|| self.max_bandwidth_bps.filter(|&v| v > 0))
+    }
+}
+
+fn default_degraded_bandwidth_utilization() -> f64 {
+    0.85
+}
+fn default_degraded_queued_requests() -> usize {
+    1
+}
+fn default_congestion_hold_ms() -> u64 {
+    3000
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -285,6 +332,15 @@ pub struct ProbeConfig {
     pub down_failures: u32,
     #[serde(default = "default_recover_successes")]
     pub recover_successes: u32,
+    /// Bandwidth utilization ratio (0.0..=1.0) at which a sustained congested link stays degraded.
+    #[serde(default = "default_degraded_bandwidth_utilization")]
+    pub degraded_bandwidth_utilization: f64,
+    /// Minimum number of queued/backlogged requests/writers on a capped link to mark it degraded.
+    #[serde(default = "default_degraded_queued_requests")]
+    pub degraded_queued_requests: usize,
+    /// Hold duration in ms after a bandwidth backlog event before clearing degraded state.
+    #[serde(default = "default_congestion_hold_ms")]
+    pub congestion_hold_ms: u64,
 }
 
 impl Default for ProbeConfig {
@@ -296,6 +352,9 @@ impl Default for ProbeConfig {
             degraded_loss_rate: default_degraded_loss_rate(),
             down_failures: default_down_failures(),
             recover_successes: default_recover_successes(),
+            degraded_bandwidth_utilization: default_degraded_bandwidth_utilization(),
+            degraded_queued_requests: default_degraded_queued_requests(),
+            congestion_hold_ms: default_congestion_hold_ms(),
         }
     }
 }
@@ -1030,6 +1089,12 @@ pub struct IngressRule {
     pub service_tag: String,
     /// Next hop Peer Tag, or this node's own `node_tag` / `"local"` for co-located egress.
     pub next_peer: String,
+    /// Optional ordered alternate next-hop Peer Tags for automatic offload when primary is degraded/down.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fallback_peers: Vec<String>,
+    /// Service QoS scheduling class (defaults to `Normal`).
+    #[serde(default)]
+    pub qos: ServiceQos,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guard: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1067,6 +1132,10 @@ pub struct IngressListener {
     pub tls: bool,
     #[serde(default)]
     pub redirect_https: bool,
+    /// Enable HTTP/3 (QUIC over UDP) on the same `listen_addr` (effective only when `tls: true`).
+    /// Binds a QUIC UDP listener alongside TCP TLS and advertises `Alt-Svc: h3=":<port>"; ma=86400`.
+    #[serde(default)]
+    pub http3: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
@@ -1374,10 +1443,14 @@ pub struct EgressConfig {
     pub resolved_pages: ResolvedPages,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct RelayRule {
     pub service_tag: String,
     pub next_peer: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fallback_peers: Vec<String>,
+    #[serde(default)]
+    pub qos: ServiceQos,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -2373,6 +2446,8 @@ pub struct ServiceIngressOverride {
     pub antibot: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waf: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qos: Option<ServiceQos>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub source_cidrs: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2466,6 +2541,9 @@ pub struct ServiceSpec {
     /// When true, compiler ensures ACME cert coverage on Primary Maintainer for this service's hosts.
     #[serde(default)]
     pub auto_tls: bool,
+    /// Service QoS scheduling class (`low | normal | high | critical`, default `normal`).
+    #[serde(default)]
+    pub qos: ServiceQos,
     /// Disabled services remain saved in topology but are skipped during compilation.
     #[serde(default = "default_true")]
     pub enabled: bool,
@@ -2489,6 +2567,7 @@ impl Default for ServiceSpec {
             egress: ServiceEgressTarget::default(),
             routing: ServiceRoutingSpec::default(),
             auto_tls: false,
+            qos: ServiceQos::Normal,
             enabled: true,
         }
     }
@@ -2572,6 +2651,9 @@ pub struct TopologyLinkSpec {
     pub reverse_endpoints: Vec<PeerEndpoint>,
     #[serde(default)]
     pub expected_client_addr: Option<String>,
+    /// Optional maximum tunnel/link bandwidth cap in bytes/sec (`None` or `Some(0)` = unlimited).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bandwidth_bps: Option<u64>,
 }
 
 #[cfg(test)]

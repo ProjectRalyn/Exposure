@@ -165,6 +165,7 @@ async fn e2e_mesh_h2_guard_control_and_maintainer() {
                 tunnel_direction: Some(TunnelDirection::Inbound),
                 expected_client_addr: None,
                 endpoints: vec![],
+                max_bandwidth_bps: None,
             },
             PeerConfig {
                 peer_tag: "maintainer-1".into(),
@@ -178,7 +179,9 @@ async fn e2e_mesh_h2_guard_control_and_maintainer() {
                     address: maint_link_addr.to_string(),
                     priority: 10,
                     weight: 100,
+                    max_bandwidth_bps: None,
                 }],
+                max_bandwidth_bps: None,
             },
             PeerConfig {
                 peer_tag: "ingress-a".into(),
@@ -189,6 +192,7 @@ async fn e2e_mesh_h2_guard_control_and_maintainer() {
                 tunnel_direction: Some(TunnelDirection::Inbound),
                 expected_client_addr: None,
                 endpoints: vec![],
+                max_bandwidth_bps: None,
             },
         ],
         probe: ProbeConfig::default(),
@@ -203,6 +207,7 @@ async fn e2e_mesh_h2_guard_control_and_maintainer() {
             rules: vec![RelayRule {
                 service_tag: "web@remote".into(),
                 next_peer: "egress-1".into(),
+                ..Default::default()
             }],
         },
         maintainer: None,
@@ -230,7 +235,9 @@ async fn e2e_mesh_h2_guard_control_and_maintainer() {
                     address: relay_link_addr.to_string(),
                     priority: 10,
                     weight: 100,
+                    max_bandwidth_bps: None,
                 }],
+                max_bandwidth_bps: None,
             }],
             ProbeConfig::default(),
         )
@@ -277,7 +284,9 @@ async fn e2e_mesh_h2_guard_control_and_maintainer() {
                 address: relay_link_addr.to_string(),
                 priority: 10,
                 weight: 100,
+                max_bandwidth_bps: None,
             }],
+            max_bandwidth_bps: None,
         }],
         probe: ProbeConfig::default(),
         default_ttl: 16,
@@ -386,7 +395,9 @@ async fn e2e_mesh_h2_guard_control_and_maintainer() {
                 address: relay_link_addr.to_string(),
                 priority: 10,
                 weight: 100,
+                max_bandwidth_bps: None,
             }],
+            max_bandwidth_bps: None,
         }],
         probe: ProbeConfig::default(),
         default_ttl: 16,
@@ -402,6 +413,7 @@ async fn e2e_mesh_h2_guard_control_and_maintainer() {
                 listen_addr: "127.0.0.1:0".into(),
                 tls: false,
                 redirect_https: false,
+                http3: false,
             }],
             rules: vec![
                 IngressRule {
@@ -1333,4 +1345,387 @@ async fn e2e_mesh_h2_guard_control_and_maintainer() {
         .await
         .unwrap();
     assert_eq!(after_logout.status(), 401);
+}
+
+#[tokio::test]
+async fn e2e_bandwidth_congestion_degraded_offload_and_control_qos() {
+    use exposure_core::routing::LinkHealthState;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let kp_ing = NodeKeyPair::generate();
+    let kp_r1 = NodeKeyPair::generate();
+    let kp_r2 = NodeKeyPair::generate();
+    let kp_eg = NodeKeyPair::generate();
+    let hmac = generate_random_secret_hex(16);
+
+    let backend_addr = spawn_echo_backend().await;
+
+    let probe_cfg = ProbeConfig {
+        interval_ms: 250,
+        timeout_ms: 1000,
+        degraded_queued_requests: 1,
+        congestion_hold_ms: 3000,
+        ..Default::default()
+    };
+
+    // Start Egress node accepting streams from both relay-1 and relay-2
+    let mut eg_services = BTreeMap::new();
+    eg_services.insert(
+        "svc-qos".into(),
+        EgressServiceConfig {
+            backend: backend_addr.to_string(),
+            protocol: BackendProtocol::Http1,
+            tls: Some(false),
+            ca_cert_path: None,
+            insecure_skip_verify: Some(false),
+            allow_from: vec!["ing-1".into()],
+            allow_any_origin: Some(false),
+            timeout_ms: 5000,
+            intercept_errors: Some(false),
+            local_health_check: None,
+        },
+    );
+    let eg_rt = NodeRuntime::new(
+        NodeConfig {
+            node_tag: "eg-1".into(),
+            identity_secret_key: kp_eg.secret_key_b64(),
+            control_public_key: None,
+            control_link_public_key: None,
+            roles: NodeRoles {
+                egress: true,
+                ..Default::default()
+            },
+            link_listener: Some(LinkListenConfig {
+                listen_addr: "127.0.0.1:0".into(),
+                allow_on_demand: Some(true),
+                allow_tunnel: Some(true),
+                allow_bootstrap: Some(false),
+            }),
+            peers: vec![
+                PeerConfig {
+                    peer_tag: "relay-1".into(),
+                    node_tag: "relay-1".into(),
+                    public_key: Some(kp_r1.public_key_b64()),
+                    pubkey_fingerprint: None,
+                    mode: LinkMode::OnDemand,
+                    tunnel_direction: None,
+                    expected_client_addr: None,
+                    endpoints: vec![],
+                    max_bandwidth_bps: None,
+                },
+                PeerConfig {
+                    peer_tag: "relay-2".into(),
+                    node_tag: "relay-2".into(),
+                    public_key: Some(kp_r2.public_key_b64()),
+                    pubkey_fingerprint: None,
+                    mode: LinkMode::OnDemand,
+                    tunnel_direction: None,
+                    expected_client_addr: None,
+                    endpoints: vec![],
+                    max_bandwidth_bps: None,
+                },
+            ],
+            probe: probe_cfg.clone(),
+            default_ttl: 16,
+            maintainer_hops: vec![],
+            trusted_maintainers: vec![],
+            trusted_origins: vec![TrustedOrigin {
+                node_tag: "ing-1".into(),
+                public_key: kp_ing.public_key_b64(),
+            }],
+            logger: temp_seg_cfg("qos-eg", &hmac),
+            ingress: Default::default(),
+            egress: EgressConfig {
+                services: eg_services,
+                ..Default::default()
+            },
+            relay: Default::default(),
+            maintainer: None,
+            bootstrap_tunnel_addr: None,
+            config_sequence: 0,
+            config_revision: String::new(),
+        },
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let (eg_link_addr, _) = eg_rt.start().await.unwrap();
+    let eg_link_addr = eg_link_addr.unwrap();
+
+    // Start relay-1 (primary, will be bandwidth-capped from ing-1) and relay-2 (unthrottled backup)
+    let mut relay_addrs = Vec::new();
+    let mut relay_rts = Vec::new();
+    for (r_tag, r_kp) in [("relay-1", &kp_r1), ("relay-2", &kp_r2)] {
+        let rt = NodeRuntime::new(
+            NodeConfig {
+                node_tag: r_tag.into(),
+                identity_secret_key: r_kp.secret_key_b64(),
+                control_public_key: None,
+                control_link_public_key: None,
+                roles: NodeRoles {
+                    relay: true,
+                    ..Default::default()
+                },
+                link_listener: Some(LinkListenConfig {
+                    listen_addr: "127.0.0.1:0".into(),
+                    allow_on_demand: Some(true),
+                    allow_tunnel: Some(true),
+                    allow_bootstrap: Some(false),
+                }),
+                peers: vec![
+                    PeerConfig {
+                        peer_tag: "ing-1".into(),
+                        node_tag: "ing-1".into(),
+                        public_key: Some(kp_ing.public_key_b64()),
+                        pubkey_fingerprint: None,
+                        mode: LinkMode::OnDemand,
+                        tunnel_direction: None,
+                        expected_client_addr: None,
+                        endpoints: vec![],
+                        max_bandwidth_bps: None,
+                    },
+                    PeerConfig {
+                        peer_tag: "eg-1".into(),
+                        node_tag: "eg-1".into(),
+                        public_key: Some(kp_eg.public_key_b64()),
+                        pubkey_fingerprint: None,
+                        mode: LinkMode::OnDemand,
+                        tunnel_direction: None,
+                        expected_client_addr: None,
+                        endpoints: vec![PeerEndpoint {
+                            address: eg_link_addr.to_string(),
+                            priority: 10,
+                            weight: 100,
+                            max_bandwidth_bps: None,
+                        }],
+                        max_bandwidth_bps: None,
+                    },
+                ],
+                probe: probe_cfg.clone(),
+                default_ttl: 16,
+                maintainer_hops: vec![],
+                trusted_maintainers: vec![],
+                trusted_origins: vec![],
+                logger: temp_seg_cfg(r_tag, &hmac),
+                ingress: Default::default(),
+                egress: Default::default(),
+                relay: RelayConfig {
+                    rules: vec![RelayRule {
+                        service_tag: "svc-qos".into(),
+                        next_peer: "eg-1".into(),
+                        ..Default::default()
+                    }],
+                },
+                maintainer: None,
+                bootstrap_tunnel_addr: None,
+                config_sequence: 0,
+                config_revision: String::new(),
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let (addr, _) = rt.start().await.unwrap();
+        relay_addrs.push(addr.unwrap());
+        relay_rts.push(rt);
+    }
+
+    // Start Ingress node: relay-1 capped to 4 KB/s, relay-2 unlimited
+    let ing_rt = NodeRuntime::new(
+        NodeConfig {
+            node_tag: "ing-1".into(),
+            identity_secret_key: kp_ing.secret_key_b64(),
+            control_public_key: None,
+            control_link_public_key: None,
+            roles: NodeRoles {
+                ingress: true,
+                ..Default::default()
+            },
+            link_listener: None,
+            peers: vec![
+                PeerConfig {
+                    peer_tag: "relay-1".into(),
+                    node_tag: "relay-1".into(),
+                    public_key: Some(kp_r1.public_key_b64()),
+                    pubkey_fingerprint: None,
+                    mode: LinkMode::Tunnel,
+                    tunnel_direction: Some(TunnelDirection::Outbound),
+                    expected_client_addr: None,
+                    endpoints: vec![PeerEndpoint {
+                        address: relay_addrs[0].to_string(),
+                        priority: 10,
+                        weight: 100,
+                        max_bandwidth_bps: Some(4_000),
+                    }],
+                    max_bandwidth_bps: Some(4_000),
+                },
+                PeerConfig {
+                    peer_tag: "relay-2".into(),
+                    node_tag: "relay-2".into(),
+                    public_key: Some(kp_r2.public_key_b64()),
+                    pubkey_fingerprint: None,
+                    mode: LinkMode::Tunnel,
+                    tunnel_direction: Some(TunnelDirection::Outbound),
+                    expected_client_addr: None,
+                    endpoints: vec![PeerEndpoint {
+                        address: relay_addrs[1].to_string(),
+                        priority: 10,
+                        weight: 100,
+                        max_bandwidth_bps: None,
+                    }],
+                    max_bandwidth_bps: None,
+                },
+            ],
+            probe: probe_cfg,
+            default_ttl: 16,
+            maintainer_hops: vec![],
+            trusted_maintainers: vec![],
+            trusted_origins: vec![],
+            logger: temp_seg_cfg("qos-ing", &hmac),
+            ingress: IngressConfig {
+                listeners: vec![IngressListener {
+                    listen_addr: "127.0.0.1:0".into(),
+                    tls: false,
+                    redirect_https: false,
+                    http3: false,
+                }],
+                rules: vec![IngressRule {
+                    name: Some("qos-route".into()),
+                    r#match: RuleMatch {
+                        host: Some("qos.test".into()),
+                        ..Default::default()
+                    },
+                    service_tag: "svc-qos".into(),
+                    next_peer: "relay-1".into(),
+                    fallback_peers: vec!["relay-2".into()],
+                    qos: ServiceQos::Low,
+                    intercept_errors: Some(false),
+                    ..Default::default()
+                }],
+                clearance_secret: generate_random_secret_hex(32),
+                ..Default::default()
+            },
+            egress: Default::default(),
+            relay: Default::default(),
+            maintainer: None,
+            bootstrap_tunnel_addr: None,
+            config_sequence: 0,
+            config_revision: String::new(),
+        },
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let (_, ing_addrs) = ing_rt.start().await.unwrap();
+    let ing_http = ing_addrs[0];
+
+    // Wait for both outbound tunnels to establish
+    for _ in 0..40 {
+        if ing_rt.link_manager().has_connected_peer("relay-1").await
+            && ing_rt.link_manager().has_connected_peer("relay-2").await
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(ing_rt.link_manager().has_connected_peer("relay-1").await);
+    assert!(ing_rt.link_manager().has_connected_peer("relay-2").await);
+
+    // Saturate relay-1 with a valid Low-QoS Service stream carrying a 32 KB HTTP POST body (~8s at 4 KB/s)
+    let mut hog = ing_rt
+        .forwarder()
+        .open_service_stream_with_fallbacks(
+            "relay-1",
+            &[],
+            exposure_core::protocol::ServiceStreamHeader {
+                service_tag: "svc-qos".into(),
+                origin_node_tag: "ing-1".into(),
+                ttl: 16,
+                hop_count: 0,
+                request_id: uuid::Uuid::new_v4().to_string(),
+                client_ip: Some("127.0.0.1".into()),
+                is_tls: false,
+                sni: None,
+                protocol: exposure_core::protocol::ServiceStreamProtocol::Http1,
+                visited: vec!["ing-1".into()],
+                timestamp: chrono::Utc::now().timestamp(),
+                origin_signature: None,
+                qos: ServiceQos::Low,
+            },
+        )
+        .await
+        .unwrap();
+    let hog_task = tokio::spawn(async move {
+        let header = format!(
+            "POST /upload HTTP/1.1\r\nHost: qos.test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            32 * 1024
+        );
+        if hog.write_all(header.as_bytes()).await.is_ok() {
+            let payload = vec![b'x'; 32 * 1024];
+            let _ = hog.write_all(&payload).await;
+            let _ = hog.flush().await;
+            let mut sink = Vec::new();
+            let _ = hog.read_to_end(&mut sink).await;
+        }
+    });
+
+    // Wait until relay-1 enters DEGRADED (congested) state
+    let mut saw_degraded = false;
+    for _ in 0..40 {
+        let snaps = ing_rt.link_manager().link_snapshots().await;
+        if let Some(s) = snaps.iter().find(|s| s.peer_tag == "relay-1") {
+            if s.state == LinkHealthState::Degraded && s.congested {
+                saw_degraded = true;
+                assert_eq!(s.degraded_reason.as_deref(), Some("bandwidth_congested"));
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(saw_degraded, "relay-1 should be marked DEGRADED when bandwidth-congested");
+
+    // Control SpecialFrame (Critical QoS) over saturated relay-1 MUST still succeed promptly!
+    let status_reply = ing_rt
+        .forwarder()
+        .send_special_rpc(
+            SpecialFrame::new(
+                uuid::Uuid::new_v4().to_string(),
+                vec!["ing-1".into(), "relay-1".into()],
+                16,
+                SpecialPayload::StatusReq,
+            ),
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("Critical QoS SpecialFrame should not be stalled behind saturated Low-QoS stream");
+    assert!(matches!(status_reply.payload, SpecialPayload::StatusResp(_)));
+
+    // An HTTP request through Ingress MUST automatically offload onto healthy relay-2 and succeed fast
+    let mut stream = tokio::net::TcpStream::connect(ing_http).await.unwrap();
+    stream
+        .write_all(b"GET /hello HTTP/1.1\r\nHost: qos.test\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut resp_buf = Vec::new();
+    tokio::time::timeout(Duration::from_secs(3), stream.read_to_end(&mut resp_buf))
+        .await
+        .expect("offloaded HTTP request should finish quickly via relay-2")
+        .unwrap();
+    let resp_str = String::from_utf8_lossy(&resp_buf);
+    assert!(resp_str.contains("200 OK"), "unexpected response: {resp_str}");
+    assert!(resp_str.contains("echo:ver=HTTP/1.1:path=/hello"));
+
+    // Verify warning alert was emitted for bandwidth congestion / offload
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let alerts = ing_rt.logger().recent_alerts().await;
+    assert!(
+        alerts.iter().any(|a| a.severity == "warning"
+            && (a.message.contains("bandwidth congestion") || a.message.contains("offloading"))),
+        "expected warning alert for congestion/offload, got: {alerts:?}"
+    );
+
+    hog_task.abort();
 }

@@ -1,11 +1,13 @@
 use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use bytes::Bytes;
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 use chrono::Utc;
 use dashmap::DashMap;
 use evilpot::ExploitVerificationStatus;
@@ -26,7 +28,7 @@ use exposure_core::routing::{
 use exposure_core::telemetry::EvilpotNodeReport;
 use http::{HeaderMap, HeaderValue, Request, Response, StatusCode, Version, header};
 use http_body_util::{BodyExt, Limited};
-use hyper::body::{Body, Incoming};
+use hyper::body::{Body, Frame, Incoming};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder as AutoServerBuilder;
@@ -58,6 +60,7 @@ use crate::honeypot::{
     session_report_to_info, trap_outcome_to_event_info, verification_status_label,
 };
 use crate::logger::{AccessLogMeta, FpServerExtras, NodeLogger};
+use crate::quic_fp::{QuicInitialFpCache, QuicSniffUdpSocket};
 use crate::tls::{ClientHelloSignal, DynamicCertResolver, peek_client_hello};
 use crate::waf::{CompiledCrsEngine, WafFinding, WafVerdict, is_path_exempt, should_inspect_body};
 
@@ -169,6 +172,54 @@ struct ConnPermits {
     _ip: PerIpConnGuard,
 }
 
+struct StartedListener {
+    tcp_handle: JoinHandle<()>,
+    h3: Option<(JoinHandle<()>, quinn::Endpoint)>,
+}
+
+/// Streaming adapter bridging `h3::server::RequestStream` receive frames into `ProxyBody`.
+struct H3RecvBody {
+    rx: tokio::sync::mpsc::Receiver<std::result::Result<Frame<Bytes>, hyper::Error>>,
+    stop_tx: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+impl Body for H3RecvBody {
+    type Data = Bytes;
+    type Error = hyper::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<std::result::Result<Frame<Self::Data>, Self::Error>>> {
+        self.rx.poll_recv(cx)
+    }
+}
+
+impl Drop for H3RecvBody {
+    fn drop(&mut self) {
+        if let Some(tx) = self.stop_tx.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+fn strip_h3_forbidden_response_headers(headers: &mut HeaderMap) {
+    for name in [
+        header::CONNECTION,
+        header::TRANSFER_ENCODING,
+        header::UPGRADE,
+        header::HeaderName::from_static("keep-alive"),
+        header::HeaderName::from_static("proxy-connection"),
+    ] {
+        headers.remove(&name);
+    }
+    if let Some(te) = headers.get(header::TE).and_then(|v| v.to_str().ok()) {
+        if !te.eq_ignore_ascii_case("trailers") {
+            headers.remove(header::TE);
+        }
+    }
+}
+
 fn ensure_strong_clearance_secret(
     mut cfg: IngressConfig,
     node_tag: &str,
@@ -247,7 +298,7 @@ pub struct IngressServer {
     crs: Arc<RwLock<Arc<CompiledCrsEngine>>>,
     cert_resolver: Arc<DynamicCertResolver>,
     logger: Arc<NodeLogger>,
-    started_listeners: DashMap<String, JoinHandle<()>>,
+    started_listeners: DashMap<String, StartedListener>,
     conn_sem: Arc<Semaphore>,
     buffer_sem: Arc<Semaphore>,
     waf_body_sem: Arc<Semaphore>,
@@ -456,7 +507,7 @@ impl IngressServer {
         // so quick port re-binds on hot reload do not race into EADDRINUSE.
         let desired_keys: HashSet<String> = desired_listeners
             .iter()
-            .map(|l| format!("{}|{}|{}", l.listen_addr, l.tls, l.redirect_https))
+            .map(|l| format!("{}|{}|{}|{}", l.listen_addr, l.tls, l.redirect_https, l.http3))
             .collect();
         let existing_keys: Vec<String> = self
             .started_listeners
@@ -466,9 +517,14 @@ impl IngressServer {
         let mut stopped_handles = Vec::new();
         for k in existing_keys {
             if !desired_keys.contains(&k) {
-                if let Some((_, handle)) = self.started_listeners.remove(&k) {
-                    handle.abort();
-                    stopped_handles.push(handle);
+                if let Some((_, started)) = self.started_listeners.remove(&k) {
+                    started.tcp_handle.abort();
+                    stopped_handles.push(started.tcp_handle);
+                    if let Some((h3_handle, ep)) = started.h3 {
+                        ep.close(0u32.into(), b"listener stopped");
+                        h3_handle.abort();
+                        stopped_handles.push(h3_handle);
+                    }
                     info!(node = %self.node_tag, listener = %k, "stopped removed ingress listener");
                 }
             }
@@ -479,7 +535,7 @@ impl IngressServer {
 
         // Start newly added listeners
         for l in desired_listeners {
-            let key = format!("{}|{}|{}", l.listen_addr, l.tls, l.redirect_https);
+            let key = format!("{}|{}|{}|{}", l.listen_addr, l.tls, l.redirect_https, l.http3);
             if !self.started_listeners.contains_key(&key) {
                 if let Err(e) = self.start_listener(l.clone()).await {
                     warn!(addr = %l.listen_addr, error = %e, "failed to start newly added ingress listener on hot reload");
@@ -494,15 +550,65 @@ impl IngressServer {
         listener_cfg: IngressListener,
     ) -> Result<SocketAddr> {
         let key = format!(
-            "{}|{}|{}",
-            listener_cfg.listen_addr, listener_cfg.tls, listener_cfg.redirect_https
+            "{}|{}|{}|{}",
+            listener_cfg.listen_addr, listener_cfg.tls, listener_cfg.redirect_https, listener_cfg.http3
         );
         let tcp_listener = TcpListener::bind(&listener_cfg.listen_addr).await?;
         let bound = tcp_listener.local_addr()?;
+
+        let mut alt_svc_hdr: Option<HeaderValue> = None;
+        let mut h3_started: Option<(JoinHandle<()>, quinn::Endpoint)> = None;
+        if listener_cfg.tls && listener_cfg.http3 {
+            let quic_cfg = self.cert_resolver.build_quic_server_config()?;
+            let fp_cache = QuicInitialFpCache::new();
+            let std_udp = std::net::UdpSocket::bind(bound).map_err(|e| {
+                exposure_core::ExposureError::Config(format!(
+                    "bind QUIC UDP listener on {bound}: {e}"
+                ))
+            })?;
+            let quic_runtime = quinn::default_runtime().ok_or_else(|| {
+                exposure_core::ExposureError::Config(
+                    "no async runtime found for QUIC endpoint".into(),
+                )
+            })?;
+            let raw_udp = quic_runtime.wrap_udp_socket(std_udp).map_err(|e| {
+                exposure_core::ExposureError::Config(format!(
+                    "wrap QUIC UDP socket on {bound}: {e}"
+                ))
+            })?;
+            let sniff_udp = QuicSniffUdpSocket::new(raw_udp, Arc::clone(&fp_cache));
+            let endpoint = quinn::Endpoint::new_with_abstract_socket(
+                quinn::EndpointConfig::default(),
+                Some(quic_cfg),
+                sniff_udp,
+                quic_runtime,
+            )
+            .map_err(|e| {
+                exposure_core::ExposureError::Config(format!(
+                    "create QUIC endpoint on {bound}: {e}"
+                ))
+            })?;
+            let alt_val = format!("h3=\":{}\"; ma=86400", bound.port());
+            alt_svc_hdr = HeaderValue::from_str(&alt_val).ok();
+            let this_h3 = Arc::clone(self);
+            let ep_loop = endpoint.clone();
+            let h3_handle = tokio::spawn(async move {
+                this_h3.serve_h3_endpoint(ep_loop, fp_cache).await;
+            });
+            h3_started = Some((h3_handle, endpoint));
+        } else if listener_cfg.http3 && !listener_cfg.tls {
+            warn!(
+                node = %self.node_tag,
+                addr = %bound,
+                "ingress listener configured http3=true without tls=true; HTTP/3 requires TLS 1.3 and was skipped"
+            );
+        }
+
         info!(
             node = %self.node_tag,
             addr = %bound,
             tls = listener_cfg.tls,
+            http3 = h3_started.is_some(),
             "ingress L7 listener started"
         );
 
@@ -514,6 +620,7 @@ impl IngressServer {
         };
 
         let this = Arc::clone(self);
+        let alt_svc_tcp = alt_svc_hdr;
         let handle = tokio::spawn(async move {
             loop {
                 let (tcp, peer_addr) = match tcp_listener.accept().await {
@@ -547,6 +654,7 @@ impl IngressServer {
                 let canon_addr = SocketAddr::new(canon_ip, peer_addr.port());
                 let this2 = Arc::clone(&this);
                 let acceptor2 = tls_acceptor.clone();
+                let alt_svc2 = alt_svc_tcp.clone();
                 let redirect_https = !listener_cfg.tls && listener_cfg.redirect_https;
                 let conn_permits = Arc::new(ConnPermits {
                     _conn: permit,
@@ -573,6 +681,7 @@ impl IngressServer {
                                         auth_sni,
                                         Some(hello_sig),
                                         Some(conn_permits),
+                                        alt_svc2,
                                     )
                                     .await;
                             }
@@ -593,6 +702,7 @@ impl IngressServer {
                                 None,
                                 None,
                                 Some(conn_permits),
+                                None,
                             )
                             .await;
                     }
@@ -600,8 +710,237 @@ impl IngressServer {
             }
         });
 
-        self.started_listeners.insert(key, handle);
+        self.started_listeners.insert(
+            key,
+            StartedListener {
+                tcp_handle: handle,
+                h3: h3_started,
+            },
+        );
         Ok(bound)
+    }
+
+    async fn serve_h3_endpoint(
+        self: Arc<Self>,
+        endpoint: quinn::Endpoint,
+        fp_cache: Arc<QuicInitialFpCache>,
+    ) {
+        while let Some(incoming) = endpoint.accept().await {
+            let peer_addr = incoming.remote_address();
+            let canon_ip = canonical_ip(peer_addr.ip());
+            if self.auto_ban.is_ip_banned_for_tcp(canon_ip) {
+                debug!(peer = %peer_addr, "ingress dropped confirmed-banned IP at QUIC accept");
+                incoming.refuse();
+                continue;
+            }
+            let Some(ip_guard) = PerIpConnGuard::try_acquire(&self.per_ip_conns, canon_ip) else {
+                debug!(peer = %peer_addr, "ingress per-IP max connection limit reached on QUIC, refusing");
+                incoming.refuse();
+                continue;
+            };
+            let Ok(permit) = Arc::clone(&self.conn_sem).try_acquire_owned() else {
+                debug!(peer = %peer_addr, "ingress max connection limit reached on QUIC, refusing");
+                incoming.refuse();
+                continue;
+            };
+            let canon_addr = SocketAddr::new(canon_ip, peer_addr.port());
+            let conn_permits = Arc::new(ConnPermits {
+                _conn: permit,
+                _ip: ip_guard,
+            });
+            let this = Arc::clone(&self);
+            let fp_cache2 = Arc::clone(&fp_cache);
+            tokio::spawn(async move {
+                this.serve_h3_connection(incoming, canon_addr, conn_permits, fp_cache2)
+                    .await;
+            });
+        }
+    }
+
+    async fn serve_h3_connection(
+        self: Arc<Self>,
+        incoming: quinn::Incoming,
+        canon_addr: SocketAddr,
+        conn_permits: Arc<ConnPermits>,
+        fp_cache: Arc<QuicInitialFpCache>,
+    ) {
+        let orig_dcid = incoming.orig_dst_cid();
+        let Ok(connecting) = incoming.accept() else {
+            return;
+        };
+        let conn = match tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, connecting).await {
+            Ok(Ok(c)) => c,
+            Ok(Err(e)) => {
+                debug!(peer = %canon_addr, error = %e, "ingress QUIC handshake failed");
+                return;
+            }
+            Err(_) => {
+                debug!(peer = %canon_addr, "ingress QUIC handshake timed out");
+                return;
+            }
+        };
+
+        let auth_sni = conn
+            .handshake_data()
+            .and_then(|d| d.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
+            .and_then(|hd| hd.server_name.as_deref().map(normalize_host));
+
+        let mut tls_signal = fp_cache.take(&orig_dcid).unwrap_or_default();
+        tls_signal.sni = auth_sni.clone();
+        if tls_signal.tls_version == 0 {
+            tls_signal.tls_version = 0x0304;
+        }
+        tls_signal.has_alpn = true;
+        tls_signal.alpn_h3 = true;
+
+        let mut h3_builder = h3::server::builder();
+        h3_builder.max_field_section_size(HTTP2_MAX_HEADER_LIST_SIZE as u64);
+        let mut h3_conn: h3::server::Connection<h3_quinn::Connection, Bytes> =
+            match h3_builder.build(h3_quinn::Connection::new(conn)).await {
+                Ok(c) => c,
+                Err(e) => {
+                    debug!(peer = %canon_addr, error = %e, "ingress H3 connection init failed");
+                    return;
+                }
+            };
+
+        loop {
+            match h3_conn.accept().await {
+                Ok(Some(resolver)) => {
+                    let this = Arc::clone(&self);
+                    let sni = auth_sni.clone();
+                    let sig = tls_signal.clone();
+                    let permits = Arc::clone(&conn_permits);
+                    tokio::spawn(async move {
+                        this.serve_h3_request(resolver, canon_addr, sni, sig, permits)
+                            .await;
+                    });
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    debug!(peer = %canon_addr, error = %e, "ingress H3 connection closed");
+                    break;
+                }
+            }
+        }
+    }
+
+    async fn serve_h3_request(
+        self: Arc<Self>,
+        resolver: h3::server::RequestResolver<h3_quinn::Connection, Bytes>,
+        peer_addr: SocketAddr,
+        auth_sni: Option<String>,
+        tls_signal: ClientHelloSignal,
+        conn_permits: Arc<ConnPermits>,
+    ) {
+        let (head_req, stream) =
+            match tokio::time::timeout(HTTP1_HEADER_READ_TIMEOUT, resolver.resolve_request()).await
+            {
+                Ok(Ok(pair)) => pair,
+                Ok(Err(e)) => {
+                    debug!(peer = %peer_addr, error = %e, "ingress H3 resolve_request failed");
+                    return;
+                }
+                Err(_) => {
+                    debug!(peer = %peer_addr, "ingress H3 request header read timed out");
+                    return;
+                }
+            };
+
+        let (mut send_stream, mut recv_stream) = stream.split();
+        let (tx, rx) =
+            tokio::sync::mpsc::channel::<std::result::Result<Frame<Bytes>, hyper::Error>>(16);
+        let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut stop_rx => {
+                        recv_stream.stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
+                        return;
+                    }
+                    res = recv_stream.recv_data() => {
+                        match res {
+                            Ok(Some(mut chunk)) => {
+                                let mut buf = BytesMut::with_capacity(chunk.remaining());
+                                while chunk.has_remaining() {
+                                    let s = chunk.chunk();
+                                    buf.put_slice(s);
+                                    let n = s.len();
+                                    chunk.advance(n);
+                                }
+                                let bytes = buf.freeze();
+                                if !bytes.is_empty() && tx.send(Ok(Frame::data(bytes))).await.is_err() {
+                                    recv_stream.stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
+                                    return;
+                                }
+                            }
+                            Ok(None) => break,
+                            Err(_) => {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+            if let Ok(Some(trailers)) = recv_stream.recv_trailers().await {
+                let _ = tx.send(Ok(Frame::trailers(trailers))).await;
+            }
+        });
+
+        let body: ProxyBody = H3RecvBody {
+            rx,
+            stop_tx: Some(stop_tx),
+        }
+        .boxed();
+        let (mut parts, _) = head_req.into_parts();
+        parts.version = Version::HTTP_3;
+        let req = Request::from_parts(parts, body);
+
+        let mut resp = self
+            .handle_http_request(
+                req,
+                peer_addr,
+                true,
+                false,
+                auth_sni.as_deref(),
+                Some(&tls_signal),
+                Some(conn_permits),
+                None,
+            )
+            .await;
+
+        strip_h3_forbidden_response_headers(resp.headers_mut());
+        let (resp_parts, mut resp_body) = resp.into_parts();
+        let head_resp = Response::from_parts(resp_parts, ());
+        if let Err(e) = send_stream.send_response(head_resp).await {
+            debug!(peer = %peer_addr, error = %e, "ingress H3 send_response failed");
+            return;
+        }
+
+        while let Some(frame_res) = resp_body.frame().await {
+            match frame_res {
+                Ok(frame) => match frame.into_data() {
+                    Ok(data) => {
+                        if !data.is_empty() && send_stream.send_data(data).await.is_err() {
+                            return;
+                        }
+                    }
+                    Err(frame) => {
+                        if let Ok(trailers) = frame.into_trailers() {
+                            if send_stream.send_trailers(trailers).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                },
+                Err(_) => {
+                    send_stream.stop_stream(h3::error::Code::H3_INTERNAL_ERROR);
+                    return;
+                }
+            }
+        }
+        let _ = send_stream.finish().await;
     }
 
     #[cfg(test)]
@@ -624,6 +963,7 @@ impl IngressServer {
             auth_sni,
             tls_signal,
             None,
+            None,
         )
         .await;
     }
@@ -638,27 +978,31 @@ impl IngressServer {
         auth_sni: Option<String>,
         tls_signal: Option<ClientHelloSignal>,
         conn_permits: Option<Arc<ConnPermits>>,
+        alt_svc: Option<HeaderValue>,
     ) where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
         let tls_sig_arc = Arc::new(tls_signal);
         let auth_sni_arc = Arc::new(auth_sni);
+        let alt_svc_arc = Arc::new(alt_svc);
         let service = service_fn(move |req: Request<Incoming>| {
             let this2 = Arc::clone(&self);
             let sig2 = Arc::clone(&tls_sig_arc);
             let sni2 = Arc::clone(&auth_sni_arc);
+            let alt2 = Arc::clone(&alt_svc_arc);
             let permits2 = conn_permits.clone();
             async move {
                 Ok::<_, hyper::Error>(
                     this2
                         .handle_http_request(
-                            req,
+                            req.map(|b| b.boxed()),
                             peer_addr,
                             is_tls,
                             redirect_https,
                             sni2.as_deref(),
                             sig2.as_ref().as_ref(),
                             permits2,
+                            alt2.as_ref().as_ref(),
                         )
                         .await,
                 )
@@ -688,15 +1032,17 @@ impl IngressServer {
     #[allow(clippy::too_many_arguments)]
     async fn handle_http_request(
         &self,
-        req: Request<Incoming>,
+        req: Request<ProxyBody>,
         peer_addr: SocketAddr,
         is_tls: bool,
         redirect_https: bool,
         auth_sni: Option<&str>,
         tls_signal: Option<&ClientHelloSignal>,
         conn_permits: Option<Arc<ConnPermits>>,
+        alt_svc: Option<&HeaderValue>,
     ) -> Response<ProxyBody> {
         let cfg = Arc::clone(&*self.cfg.read().await);
+        let h3_enabled = alt_svc.is_some() || tls_signal.map(|s| s.alpn_h3).unwrap_or(false);
         let mut resp = self
             .handle_http_request_inner(
                 req,
@@ -707,11 +1053,17 @@ impl IngressServer {
                 tls_signal,
                 &cfg,
                 conn_permits,
+                h3_enabled,
             )
             .await;
         if !cfg.server_header.trim().is_empty() {
             if let Ok(hv) = HeaderValue::from_str(cfg.server_header.trim()) {
                 resp.headers_mut().insert(header::SERVER, hv);
+            }
+        }
+        if let Some(hv) = alt_svc {
+            if !resp.headers().contains_key(header::ALT_SVC) {
+                resp.headers_mut().insert(header::ALT_SVC, hv.clone());
             }
         }
         resp
@@ -1381,7 +1733,7 @@ impl IngressServer {
     #[allow(clippy::too_many_arguments)]
     async fn handle_http_request_inner(
         &self,
-        req: Request<Incoming>,
+        req: Request<ProxyBody>,
         peer_addr: SocketAddr,
         is_tls: bool,
         redirect_https: bool,
@@ -1389,6 +1741,7 @@ impl IngressServer {
         tls_signal: Option<&ClientHelloSignal>,
         cfg: &IngressConfig,
         conn_permits: Option<Arc<ConnPermits>>,
+        h3_enabled: bool,
     ) -> Response<ProxyBody> {
         let start = Instant::now();
         let ray_id: String = Uuid::new_v4().simple().to_string()[..16].to_string();
@@ -1412,9 +1765,12 @@ impl IngressServer {
             .map(|pq| pq.as_str().to_string())
             .unwrap_or_else(|| "/".into());
         let method_str = req.method().as_str().to_string();
-        let is_upgrade_hdr = req.headers().contains_key(header::UPGRADE);
+        let is_upgrade_hdr =
+            req.version() != Version::HTTP_3 && req.headers().contains_key(header::UPGRADE);
         let protocol_str = if is_upgrade_hdr {
             "WS"
+        } else if req.version() == Version::HTTP_3 {
+            "HTTP/3"
         } else if req.version() == Version::HTTP_2 {
             "HTTP/2"
         } else {
@@ -1595,6 +1951,8 @@ impl IngressServer {
         let fp_extras = FpServerExtras {
             tls_ja3,
             tls_grease: tls_signal.map(|s| s.has_grease).unwrap_or(false),
+            quic_fp: tls_signal.and_then(|s| s.quic_fingerprint.as_deref()),
+            tls_alpn_h3: tls_signal.map(|s| s.alpn_h3).unwrap_or(false),
             abuse_score,
             abuse_country: abuse_rep.as_ref().and_then(|r| r.country_code.as_deref()),
             abuse_isp: abuse_rep.as_ref().and_then(|r| r.isp.as_deref()),
@@ -1744,6 +2102,7 @@ impl IngressServer {
                 &host,
                 client_ip,
                 is_tls,
+                h3_enabled,
                 tls_signal,
                 guard_profile,
                 &cfg.clearance_secret,
@@ -2404,8 +2763,9 @@ impl IngressServer {
             }
         }
 
-        let is_upgrade = req.headers().contains_key(header::UPGRADE);
-        let mut req: Request<ProxyBody> = req.map(|b| b.boxed());
+        let is_upgrade =
+            req.version() != Version::HTTP_3 && req.headers().contains_key(header::UPGRADE);
+        let mut req = req;
 
         let mut waf_monitor_hit: Option<(Option<u32>, &'static str)> = None;
 
@@ -3387,7 +3747,8 @@ impl IngressServer {
             sent_cache_revalidation = false;
         }
 
-        let use_h2_mesh = req.version() == Version::HTTP_2 && !is_upgrade;
+        let use_h2_mesh =
+            matches!(req.version(), Version::HTTP_2 | Version::HTTP_3) && !is_upgrade;
 
         // Strip untrusted client-supplied forwarding headers BEFORE injecting authoritative values.
         for h in [
@@ -3454,12 +3815,16 @@ impl IngressServer {
             visited: vec![self.node_tag.clone()],
             timestamp: now_ts,
             origin_signature,
+            qos: rule.qos,
         };
 
         let mesh_stream = match tokio::time::timeout(
             MESH_PROXY_TIMEOUT,
-            self.forwarder
-                .open_service_stream(&rule.next_peer, stream_hdr),
+            self.forwarder.open_service_stream_with_fallbacks(
+                &rule.next_peer,
+                &rule.fallback_peers,
+                stream_hdr,
+            ),
         )
         .await
         {
@@ -4236,8 +4601,8 @@ fn inject_script_into_html(html: &[u8], snippet: &[u8]) -> Vec<u8> {
     out
 }
 
-fn extract_and_validate_host(
-    req: &Request<Incoming>,
+fn extract_and_validate_host<B>(
+    req: &Request<B>,
     sni: Option<&str>,
 ) -> std::result::Result<String, &'static str> {
     let mut host_iter = req.headers().get_all(header::HOST).iter();
@@ -4739,6 +5104,7 @@ mod tests {
                 listen_addr: "127.0.0.1:0".into(),
                 tls: false,
                 redirect_https: false,
+                http3: false,
             })
             .await
             .unwrap();
@@ -4882,6 +5248,7 @@ mod tests {
                 listen_addr: "127.0.0.1:0".into(),
                 tls: false,
                 redirect_https: false,
+                http3: false,
             })
             .await
             .unwrap();
@@ -5065,6 +5432,7 @@ mod tests {
                 listen_addr: "127.0.0.1:0".into(),
                 tls: false,
                 redirect_https: false,
+                http3: false,
             })
             .await
             .unwrap();
@@ -5480,9 +5848,11 @@ mod tests {
             extension_count: 5,
             has_alpn: true,
             alpn_h2: false,
+            alpn_h3: false,
             has_grease: false,
             supported_groups_count: 2,
             fingerprint: Some("beef00112233445566778899".into()),
+            ..Default::default()
         };
 
         // 1. Honest non-browser API client (`curl/8.5.0`) passes Guard & WAF cleanly (reaches mesh forward -> 502 missing-peer, NOT 403/302!)
@@ -6348,6 +6718,611 @@ mod tests {
             "egress intercepted error: {:?}",
             eg_int.error
         );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn live_ingress_http3_quic_alt_svc_post_and_autoban() {
+        use exposure_core::config::{
+            AutoBanConfig, BackendProtocol, EgressConfig, EgressServiceConfig, GuardProfile,
+            IngressRule, LoggerConfig, NodeRoles, RelayConfig, RuleMatch, SegmentConfig,
+            WafConfig,
+        };
+        use exposure_link::LinkManager;
+        use http_body_util::Full;
+        use rustls::client::danger::{
+            HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
+        };
+        use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+        use rustls::{DigitallySignedStruct, SignatureScheme};
+        use std::collections::BTreeMap;
+
+        #[derive(Debug)]
+        struct NoVerify;
+        impl ServerCertVerifier for NoVerify {
+            fn verify_server_cert(
+                &self,
+                _: &CertificateDer<'_>,
+                _: &[CertificateDer<'_>],
+                _: &ServerName<'_>,
+                _: &[u8],
+                _: UnixTime,
+            ) -> std::result::Result<ServerCertVerified, rustls::Error> {
+                Ok(ServerCertVerified::assertion())
+            }
+            fn verify_tls12_signature(
+                &self,
+                _: &[u8],
+                _: &CertificateDer<'_>,
+                _: &DigitallySignedStruct,
+            ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+                Ok(HandshakeSignatureValid::assertion())
+            }
+            fn verify_tls13_signature(
+                &self,
+                _: &[u8],
+                _: &CertificateDer<'_>,
+                _: &DigitallySignedStruct,
+            ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+                Ok(HandshakeSignatureValid::assertion())
+            }
+            fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+                vec![
+                    SignatureScheme::ECDSA_NISTP256_SHA256,
+                    SignatureScheme::ED25519,
+                    SignatureScheme::RSA_PSS_SHA256,
+                ]
+            }
+        }
+
+        let _ = rustls::crypto::ring::default_provider().install_default();
+
+        // 1. Local HTTP/1.1 echo backend
+        let backend_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend_addr = backend_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = backend_listener.accept().await {
+                tokio::spawn(async move {
+                    let svc = service_fn(|req: Request<Incoming>| async move {
+                        let path = req.uri().path().to_string();
+                        if path == "/upload-h3" {
+                            let body = req.into_body().collect().await.unwrap().to_bytes();
+                            let msg = format!("post:{}", String::from_utf8_lossy(&body));
+                            return Ok::<_, hyper::Error>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .body(Full::new(Bytes::from(msg)))
+                                    .unwrap(),
+                            );
+                        }
+                        Ok::<_, hyper::Error>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .body(Full::new(Bytes::from("h3-ok")))
+                                .unwrap(),
+                        )
+                    });
+                    let _ = AutoServerBuilder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        // 2. Ingress + co-located Egress node with TLS + HTTP/3 listener
+        let tmp_dir = std::env::temp_dir().join(format!("exp-h3-test-{}", Uuid::new_v4()));
+        let logger = NodeLogger::new(
+            "ing-h3",
+            LoggerConfig {
+                hmac_key: generate_random_secret_hex(32),
+                store_raw_ip: false,
+                sample_rate: 1.0,
+                hll_precision: 10,
+                segment: SegmentConfig {
+                    dir: tmp_dir.to_string_lossy().to_string(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let kp = NodeKeyPair::generate();
+        let lm = LinkManager::new("ing-h3", kp.clone(), false, vec![], Default::default());
+        let mut eg_services = BTreeMap::new();
+        eg_services.insert(
+            "svc-h3".into(),
+            EgressServiceConfig {
+                backend: backend_addr.to_string(),
+                protocol: BackendProtocol::Http1,
+                tls: Some(false),
+                ca_cert_path: None,
+                insecure_skip_verify: Some(false),
+                allow_from: vec!["ing-h3".into()],
+                allow_any_origin: Some(false),
+                timeout_ms: 5000,
+                intercept_errors: Some(false),
+                local_health_check: None,
+            },
+        );
+        let egress = crate::egress::EgressHandler::new(
+            "ing-h3",
+            EgressConfig {
+                services: eg_services,
+                ..Default::default()
+            },
+            vec![],
+            Arc::clone(&logger),
+        );
+        let (fwd, _rx) = Forwarder::new(
+            "ing-h3",
+            NodeRoles {
+                ingress: true,
+                egress: true,
+                relay: false,
+                maintainer: false,
+            },
+            RelayConfig::default(),
+            lm,
+            egress,
+            Arc::clone(&logger),
+        );
+
+        let cert_resolver = DynamicCertResolver::new();
+        let (cert_pem, key_pem) = crate::tls::generate_self_signed_pem("h3.example.test").unwrap();
+        cert_resolver
+            .load_from_pem("h3.example.test", &cert_pem, &key_pem)
+            .unwrap();
+
+        let mut guards = BTreeMap::new();
+        guards.insert(
+            "waf-blk".into(),
+            GuardProfile {
+                waf: Some(WafConfig {
+                    mode: WafMode::Block,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        let cfg = IngressConfig {
+            rules: vec![IngressRule {
+                name: Some("h3-rule".into()),
+                r#match: RuleMatch {
+                    host: Some("h3.example.test".into()),
+                    ..Default::default()
+                },
+                service_tag: "svc-h3".into(),
+                next_peer: "local".into(),
+                guard: Some("waf-blk".into()),
+                intercept_errors: Some(false),
+                js_fp_beacon: Some(false),
+                ..Default::default()
+            }],
+            guards,
+            auto_ban: AutoBanConfig {
+                enabled: true,
+                confirm_hits: 2,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let server = IngressServer::new(
+            "ing-h3",
+            kp,
+            cfg,
+            8,
+            fwd,
+            cert_resolver,
+            Arc::clone(&logger),
+        );
+        let bound = server
+            .start_listener(IngressListener {
+                listen_addr: "127.0.0.1:0".into(),
+                tls: true,
+                redirect_https: false,
+                http3: true,
+            })
+            .await
+            .unwrap();
+
+        // 3. Verify TCP HTTPS advertises Alt-Svc for HTTP/3 on the same port
+        let tcp_client = reqwest::Client::builder()
+            .danger_accept_invalid_certs(true)
+            .resolve("h3.example.test", bound)
+            .build()
+            .unwrap();
+        let tcp_resp = tcp_client
+            .get(format!("https://h3.example.test:{}/hello-h3", bound.port()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(tcp_resp.status(), 200);
+        assert_eq!(
+            tcp_resp
+                .headers()
+                .get(header::ALT_SVC)
+                .and_then(|v| v.to_str().ok()),
+            Some(format!("h3=\":{}\"; ma=86400", bound.port()).as_str())
+        );
+
+        // 4. Connect a real QUIC + HTTP/3 client to the exact same UDP port
+        let mut tls_client_cfg =
+            rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(NoVerify))
+                .with_no_client_auth();
+        tls_client_cfg.alpn_protocols = vec![b"h3".to_vec()];
+        let quic_client_cfg = quinn::ClientConfig::new(Arc::new(
+            quinn::crypto::rustls::QuicClientConfig::try_from(tls_client_cfg).unwrap(),
+        ));
+        let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        endpoint.set_default_client_config(quic_client_cfg);
+
+        let conn = endpoint
+            .connect(bound, "h3.example.test")
+            .unwrap()
+            .await
+            .expect("QUIC handshake should succeed");
+        let (mut driver, mut send_req) =
+            h3::client::new(h3_quinn::Connection::new(conn))
+                .await
+                .unwrap();
+        tokio::spawn(async move {
+            let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
+        });
+
+        // 4a. GET over HTTP/3
+        let mut get_stream = send_req
+            .send_request(
+                Request::get(format!("https://h3.example.test:{}/hello-h3", bound.port()))
+                    .body(())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        get_stream.finish().await.unwrap();
+        let get_resp = get_stream.recv_response().await.unwrap();
+        assert_eq!(get_resp.status(), StatusCode::OK);
+        assert!(get_resp.headers().contains_key("x-exposure-ray"));
+        let mut get_body = Vec::new();
+        while let Some(mut chunk) = get_stream.recv_data().await.unwrap() {
+            while chunk.has_remaining() {
+                let s = chunk.chunk();
+                get_body.extend_from_slice(s);
+                let n = s.len();
+                chunk.advance(n);
+            }
+        }
+        assert_eq!(String::from_utf8_lossy(&get_body), "h3-ok");
+
+        // 4b. Streaming POST body over HTTP/3
+        let mut post_stream = send_req
+            .send_request(
+                Request::post(format!("https://h3.example.test:{}/upload-h3", bound.port()))
+                    .body(())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        post_stream
+            .send_data(Bytes::from_static(b"hello-quic-body"))
+            .await
+            .unwrap();
+        post_stream.finish().await.unwrap();
+        let post_resp = post_stream.recv_response().await.unwrap();
+        assert_eq!(post_resp.status(), StatusCode::OK);
+        let mut post_body = Vec::new();
+        while let Some(mut chunk) = post_stream.recv_data().await.unwrap() {
+            while chunk.has_remaining() {
+                let s = chunk.chunk();
+                post_body.extend_from_slice(s);
+                let n = s.len();
+                chunk.advance(n);
+            }
+        }
+        assert_eq!(String::from_utf8_lossy(&post_body), "post:hello-quic-body");
+
+        // 4c. Two distinct WAF attacks over HTTP/3 -> 403 + triggers AutoBan (confirm_hits = 2)
+        for path in [
+            "/search?q=1%20UNION%20SELECT%201",
+            "/cmd?x=cat%20/etc/passwd",
+        ] {
+            let mut atk_stream = send_req
+                .send_request(
+                    Request::get(format!("https://h3.example.test:{}{path}", bound.port()))
+                        .body(())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            atk_stream.finish().await.unwrap();
+            let atk_resp = atk_stream.recv_response().await.unwrap();
+            assert_eq!(atk_resp.status(), StatusCode::FORBIDDEN);
+        }
+
+        // 4d. Access log recorded HTTP/3 protocol
+        let (recs, _, _) = logger.drain_for_maintainer().await;
+        assert!(
+            recs.iter()
+                .any(|r| r.protocol.as_deref() == Some("HTTP/3") && r.status == 200),
+            "expected HTTP/3 access log record, got: {recs:?}"
+        );
+
+        // 5. AutoBan must refuse subsequent QUIC connections from banned 127.0.0.1 at accept
+        let banned_conn = endpoint
+            .connect(bound, "h3.example.test")
+            .unwrap()
+            .await;
+        assert!(
+            banned_conn.is_err(),
+            "banned IP must be refused at QUIC accept"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn live_ingress_http3_quic_and_tls_fingerprinting() {
+        use exposure_core::config::{
+            AutoBanConfig, BackendProtocol, EgressConfig, EgressServiceConfig, IngressRule,
+            LoggerConfig, NodeRoles, RelayConfig, RuleMatch, SegmentConfig,
+        };
+        use exposure_link::LinkManager;
+        use http_body_util::Full;
+        use rustls::client::danger::{
+            HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
+        };
+        use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+        use rustls::{DigitallySignedStruct, SignatureScheme};
+        use std::collections::BTreeMap;
+
+        #[derive(Debug)]
+        struct NoVerify;
+        impl ServerCertVerifier for NoVerify {
+            fn verify_server_cert(
+                &self,
+                _: &CertificateDer<'_>,
+                _: &[CertificateDer<'_>],
+                _: &ServerName<'_>,
+                _: &[u8],
+                _: UnixTime,
+            ) -> std::result::Result<ServerCertVerified, rustls::Error> {
+                Ok(ServerCertVerified::assertion())
+            }
+            fn verify_tls12_signature(
+                &self,
+                _: &[u8],
+                _: &CertificateDer<'_>,
+                _: &DigitallySignedStruct,
+            ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+                Ok(HandshakeSignatureValid::assertion())
+            }
+            fn verify_tls13_signature(
+                &self,
+                _: &[u8],
+                _: &CertificateDer<'_>,
+                _: &DigitallySignedStruct,
+            ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+                Ok(HandshakeSignatureValid::assertion())
+            }
+            fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+                vec![
+                    SignatureScheme::ECDSA_NISTP256_SHA256,
+                    SignatureScheme::ED25519,
+                    SignatureScheme::RSA_PSS_SHA256,
+                ]
+            }
+        }
+
+        let _ = rustls::crypto::ring::default_provider().install_default();
+
+        let backend_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend_addr = backend_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = backend_listener.accept().await {
+                tokio::spawn(async move {
+                    let svc = service_fn(|_req: Request<Incoming>| async move {
+                        Ok::<_, hyper::Error>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .body(Full::new(Bytes::from("fp-ok")))
+                                .unwrap(),
+                        )
+                    });
+                    let _ = AutoServerBuilder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        let tmp_dir = std::env::temp_dir().join(format!("exp-h3-fp-test-{}", Uuid::new_v4()));
+        let logger = NodeLogger::new(
+            "ing-h3-fp",
+            LoggerConfig {
+                hmac_key: generate_random_secret_hex(32),
+                store_raw_ip: false,
+                sample_rate: 1.0,
+                hll_precision: 10,
+                segment: SegmentConfig {
+                    dir: tmp_dir.to_string_lossy().to_string(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let kp = NodeKeyPair::generate();
+        let lm = LinkManager::new("ing-h3-fp", kp.clone(), false, vec![], Default::default());
+        let mut eg_services = BTreeMap::new();
+        eg_services.insert(
+            "svc-h3-fp".into(),
+            EgressServiceConfig {
+                backend: backend_addr.to_string(),
+                protocol: BackendProtocol::Http1,
+                tls: Some(false),
+                ca_cert_path: None,
+                insecure_skip_verify: Some(false),
+                allow_from: vec!["ing-h3-fp".into()],
+                allow_any_origin: Some(false),
+                timeout_ms: 5000,
+                intercept_errors: Some(false),
+                local_health_check: None,
+            },
+        );
+        let egress = crate::egress::EgressHandler::new(
+            "ing-h3-fp",
+            EgressConfig {
+                services: eg_services,
+                ..Default::default()
+            },
+            vec![],
+            Arc::clone(&logger),
+        );
+        let (fwd, _rx) = Forwarder::new(
+            "ing-h3-fp",
+            NodeRoles {
+                ingress: true,
+                egress: true,
+                relay: false,
+                maintainer: false,
+            },
+            RelayConfig::default(),
+            lm,
+            egress,
+            Arc::clone(&logger),
+        );
+
+        let cert_resolver = DynamicCertResolver::new();
+        let (cert_pem, key_pem) = crate::tls::generate_self_signed_pem("fp.h3.test").unwrap();
+        cert_resolver
+            .load_from_pem("fp.h3.test", &cert_pem, &key_pem)
+            .unwrap();
+
+        let cfg = IngressConfig {
+            rules: vec![IngressRule {
+                name: Some("h3-fp-rule".into()),
+                r#match: RuleMatch {
+                    host: Some("fp.h3.test".into()),
+                    ..Default::default()
+                },
+                service_tag: "svc-h3-fp".into(),
+                next_peer: "local".into(),
+                guard: None,
+                intercept_errors: Some(false),
+                js_fp_beacon: Some(false),
+                ..Default::default()
+            }],
+            auto_ban: AutoBanConfig::default(),
+            ..Default::default()
+        };
+
+        let server = IngressServer::new(
+            "ing-h3-fp",
+            kp,
+            cfg,
+            8,
+            fwd,
+            cert_resolver,
+            Arc::clone(&logger),
+        );
+        let bound = server
+            .start_listener(IngressListener {
+                listen_addr: "127.0.0.1:0".into(),
+                tls: true,
+                redirect_https: false,
+                http3: true,
+            })
+            .await
+            .unwrap();
+
+        let send_h3_once = |transport: quinn::TransportConfig, ua: &'static str| async move {
+            let mut tls_client_cfg =
+                rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+                    .dangerous()
+                    .with_custom_certificate_verifier(Arc::new(NoVerify))
+                    .with_no_client_auth();
+            tls_client_cfg.alpn_protocols = vec![b"h3".to_vec()];
+            let mut quic_client_cfg = quinn::ClientConfig::new(Arc::new(
+                quinn::crypto::rustls::QuicClientConfig::try_from(tls_client_cfg).unwrap(),
+            ));
+            quic_client_cfg.transport_config(Arc::new(transport));
+
+            let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+            endpoint.set_default_client_config(quic_client_cfg);
+            let conn = endpoint
+                .connect(bound, "fp.h3.test")
+                .unwrap()
+                .await
+                .unwrap();
+            let (mut driver, mut send_req) =
+                h3::client::new(h3_quinn::Connection::new(conn))
+                    .await
+                    .unwrap();
+            tokio::spawn(async move {
+                let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
+            });
+            let mut stream = send_req
+                .send_request(
+                    Request::get(format!("https://fp.h3.test:{}/ping", bound.port()))
+                        .header(header::USER_AGENT, ua)
+                        .body(())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            stream.finish().await.unwrap();
+            let resp = stream.recv_response().await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+        };
+
+        // Connection A (default transport config)
+        let mut t1 = quinn::TransportConfig::default();
+        t1.max_idle_timeout(Some(Duration::from_secs(30).try_into().unwrap()));
+        t1.max_concurrent_bidi_streams(128u32.into());
+        send_h3_once(t1, "ExposureTestAgent/1.0").await;
+        let (_, _, fps_a) = logger.drain_for_maintainer().await;
+        let obs_a = fps_a
+            .iter()
+            .find(|o| o.user_agent == "ExposureTestAgent/1.0")
+            .expect("expected FingerprintObservation for client A");
+        assert!(obs_a.tls_ja3.is_some(), "expected embedded TLS JA3 from QUIC Initial");
+        assert!(obs_a.tls_cipher_count > 0);
+        assert!(obs_a.tls_alpn);
+        assert!(obs_a.tls_alpn_h3);
+        let qfp_a = obs_a.quic_fp.as_deref().expect("expected quic_fp for client A");
+        assert!(qfp_a.starts_with("q1_"), "unexpected quic_fp: {qfp_a}");
+
+        // Connection B (identical transport config -> deterministic identical quic_fp and tls_ja3)
+        let mut t2 = quinn::TransportConfig::default();
+        t2.max_idle_timeout(Some(Duration::from_secs(30).try_into().unwrap()));
+        t2.max_concurrent_bidi_streams(128u32.into());
+        send_h3_once(t2, "ExposureTestAgent/2.0").await;
+        let (_, _, fps_b) = logger.drain_for_maintainer().await;
+        let obs_b = fps_b
+            .iter()
+            .find(|o| o.user_agent == "ExposureTestAgent/2.0")
+            .expect("expected FingerprintObservation for client B");
+        assert_eq!(obs_b.quic_fp.as_deref(), Some(qfp_a));
+        assert_eq!(obs_b.tls_ja3, obs_a.tls_ja3);
+
+        // Connection C (different TransportConfig -> distinct quic_fp)
+        let mut t3 = quinn::TransportConfig::default();
+        t3.max_idle_timeout(Some(Duration::from_secs(45).try_into().unwrap()));
+        t3.max_concurrent_bidi_streams(64u32.into());
+        send_h3_once(t3, "ExposureTestAgent/3.0").await;
+        let (_, _, fps_c) = logger.drain_for_maintainer().await;
+        let obs_c = fps_c
+            .iter()
+            .find(|o| o.user_agent == "ExposureTestAgent/3.0")
+            .expect("expected FingerprintObservation for client C");
+        let qfp_c = obs_c.quic_fp.as_deref().expect("expected quic_fp for client C");
+        assert!(qfp_c.starts_with("q1_"), "unexpected quic_fp: {qfp_c}");
+        assert_ne!(qfp_c, qfp_a, "distinct TransportConfig should yield distinct quic_fp");
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

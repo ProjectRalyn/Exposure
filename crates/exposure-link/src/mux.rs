@@ -4,18 +4,20 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use exposure_core::config::{ProbeConfig, ServiceQos};
 use exposure_core::protocol::StreamKind;
 use exposure_core::{ExposureError, Result};
 use futures::future::poll_fn;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
-use tokio_util::compat::{Compat, FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
+use tokio_util::compat::{FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
 use tracing::debug;
 
 use crate::noise::NoiseStream;
+use crate::qos::{
+    LinkBandwidthController, LinkLoadSnapshot, MuxStream, default_qos_for_stream_kind,
+};
 use crate::transport::BoxedStream;
-
-pub type MuxStream = Compat<yamux::Stream>;
 
 const STREAM_HEADER_TIMEOUT: Duration = Duration::from_secs(5);
 const PROBE_ECHO_TIMEOUT: Duration = Duration::from_secs(5);
@@ -36,9 +38,43 @@ pub struct IncomingMuxStream {
 enum MuxCommand {
     OpenStream {
         kind: StreamKind,
+        qos: ServiceQos,
         reply: oneshot::Sender<Result<MuxStream>>,
     },
     Close,
+}
+
+#[derive(Default)]
+struct PendingOpenQueue {
+    queues: [VecDeque<(StreamKind, ServiceQos, oneshot::Sender<Result<MuxStream>>)>; 4],
+}
+
+impl PendingOpenQueue {
+    fn push(
+        &mut self,
+        kind: StreamKind,
+        qos: ServiceQos,
+        reply: oneshot::Sender<Result<MuxStream>>,
+    ) {
+        self.queues[qos.as_index()].push_back((kind, qos, reply));
+    }
+
+    fn pop(&mut self) -> Option<(StreamKind, ServiceQos, oneshot::Sender<Result<MuxStream>>)> {
+        for q in self.queues.iter_mut().rev() {
+            if let Some(item) = q.pop_front() {
+                return Some(item);
+            }
+        }
+        None
+    }
+
+    fn len(&self) -> usize {
+        self.queues.iter().map(|q| q.len()).sum()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.queues.iter().all(|q| q.is_empty())
+    }
 }
 
 #[derive(Clone)]
@@ -46,6 +82,7 @@ pub struct MuxSession {
     remote_node_tag: String,
     cmd_tx: mpsc::Sender<MuxCommand>,
     closed: Arc<AtomicBool>,
+    bandwidth: Arc<LinkBandwidthController>,
 }
 
 impl MuxSession {
@@ -60,6 +97,8 @@ impl MuxSession {
         bootstrap_pending: bool,
         is_control: bool,
         incoming_tx: mpsc::Sender<IncomingMuxStream>,
+        max_bandwidth_bps: Option<u64>,
+        probe_cfg: ProbeConfig,
     ) -> Self {
         let mut cfg = yamux::Config::default();
         // Severely bound stream count on unauthenticated bootstrap sessions
@@ -70,10 +109,11 @@ impl MuxSession {
         let closed = Arc::new(AtomicBool::new(false));
         let closed_flag = closed.clone();
         let peer_tag = remote_node_tag.clone();
+        let bandwidth = LinkBandwidthController::new(max_bandwidth_bps, &probe_cfg);
+        let bw_task = Arc::clone(&bandwidth);
 
         tokio::spawn(async move {
-            let mut pending_opens: VecDeque<(StreamKind, oneshot::Sender<Result<MuxStream>>)> =
-                VecDeque::new();
+            let mut pending_opens = PendingOpenQueue::default();
             let mut prefer_inbound = true;
             let unauth_deadline = if !authenticated {
                 Some(tokio::time::Instant::now() + UNAUTH_SESSION_TTL)
@@ -82,6 +122,7 @@ impl MuxSession {
             };
 
             loop {
+                bw_task.set_pending_opens(pending_opens.len());
                 let has_pending_open = !pending_opens.is_empty();
                 let deadline_fut = async {
                     match unauth_deadline {
@@ -102,8 +143,8 @@ impl MuxSession {
                     }
                     cmd = cmd_rx.recv() => {
                         match cmd {
-                            Some(MuxCommand::OpenStream { kind, reply }) => {
-                                pending_opens.push_back((kind, reply));
+                            Some(MuxCommand::OpenStream { kind, qos, reply }) => {
+                                pending_opens.push(kind, qos, reply);
                             }
                             Some(MuxCommand::Close) | None => {
                                 let _ = tokio::time::timeout(
@@ -117,7 +158,7 @@ impl MuxSession {
                     }
                     res = poll_fn(|cx| {
                         // Alternate polling order so sustained outbound opens never starve inbound I/O & window updates
-                        let check_inbound = |conn: &mut yamux::Connection<Compat<NoiseStream<BoxedStream>>>, cx: &mut std::task::Context<'_>| {
+                        let check_inbound = |conn: &mut yamux::Connection<tokio_util::compat::Compat<NoiseStream<BoxedStream>>>, cx: &mut std::task::Context<'_>| {
                             match conn.poll_next_inbound(cx) {
                                 std::task::Poll::Ready(Some(Ok(stream))) => {
                                     Some(Ok(Some(Either::Inbound(stream))))
@@ -127,7 +168,7 @@ impl MuxSession {
                                 std::task::Poll::Pending => None,
                             }
                         };
-                        let check_outbound = |conn: &mut yamux::Connection<Compat<NoiseStream<BoxedStream>>>, cx: &mut std::task::Context<'_>| {
+                        let check_outbound = |conn: &mut yamux::Connection<tokio_util::compat::Compat<NoiseStream<BoxedStream>>>, cx: &mut std::task::Context<'_>| {
                             if has_pending_open {
                                 if let std::task::Poll::Ready(out) = conn.poll_new_outbound(cx) {
                                     return Some(Ok(Some(Either::Outbound(out))));
@@ -156,7 +197,8 @@ impl MuxSession {
                         prefer_inbound = !prefer_inbound;
                         match res {
                             Ok(Some(Either::Outbound(Ok(stream)))) => {
-                                if let Some((kind, reply)) = pending_opens.pop_front() {
+                                if let Some((kind, qos, reply)) = pending_opens.pop() {
+                                    let bw_stream = Arc::clone(&bw_task);
                                     tokio::spawn(async move {
                                         let mut compat = stream.compat();
                                         let write_res = tokio::time::timeout(
@@ -169,7 +211,9 @@ impl MuxSession {
                                         .await;
                                         match write_res {
                                             Ok(Ok(())) => {
-                                                let _ = reply.send(Ok(compat));
+                                                let _ = reply.send(Ok(MuxStream::new(
+                                                    compat, bw_stream, qos,
+                                                )));
                                             }
                                             Ok(Err(e)) => {
                                                 let _ = reply.send(Err(ExposureError::Link(format!(
@@ -186,7 +230,7 @@ impl MuxSession {
                                 }
                             }
                             Ok(Some(Either::Outbound(Err(e)))) => {
-                                if let Some((_, reply)) = pending_opens.pop_front() {
+                                if let Some((_, _, reply)) = pending_opens.pop() {
                                     let _ = reply.send(Err(ExposureError::Link(format!(
                                         "yamux open: {e}"
                                     ))));
@@ -197,6 +241,7 @@ impl MuxSession {
                                 let tx = incoming_tx.clone();
                                 let tag = peer_tag.clone();
                                 let pk = remote_public_key.clone();
+                                let bw_in = Arc::clone(&bw_task);
                                 tokio::spawn(async move {
                                     let mut compat = stream.compat();
                                     let kind_byte = match tokio::time::timeout(
@@ -232,6 +277,8 @@ impl MuxSession {
                                         .await;
                                         return;
                                     }
+                                    let qos = default_qos_for_stream_kind(kind);
+                                    let mux_stream = MuxStream::new(compat, bw_in, qos);
                                     let _ = tx
                                         .send(IncomingMuxStream {
                                             remote_node_tag: tag,
@@ -241,7 +288,7 @@ impl MuxSession {
                                             bootstrap_pending,
                                             is_control,
                                             kind,
-                                            stream: compat,
+                                            stream: mux_stream,
                                         })
                                         .await;
                                 });
@@ -259,7 +306,8 @@ impl MuxSession {
             }
 
             closed_flag.store(true, Ordering::SeqCst);
-            while let Some((_, reply)) = pending_opens.pop_front() {
+            bw_task.set_pending_opens(0);
+            while let Some((_, _, reply)) = pending_opens.pop() {
                 let _ = reply.send(Err(ExposureError::Link("yamux session closed".into())));
             }
         });
@@ -268,6 +316,7 @@ impl MuxSession {
             remote_node_tag,
             cmd_tx,
             closed,
+            bandwidth,
         }
     }
 
@@ -279,10 +328,27 @@ impl MuxSession {
         self.closed.load(Ordering::SeqCst) || self.cmd_tx.is_closed()
     }
 
+    pub fn set_max_bandwidth_bps(&self, bps: Option<u64>) {
+        self.bandwidth.set_max_bandwidth_bps(bps);
+    }
+
+    pub fn update_probe_cfg(&self, cfg: &ProbeConfig) {
+        self.bandwidth.update_probe_cfg(cfg);
+    }
+
+    pub fn load_snapshot(&self) -> LinkLoadSnapshot {
+        self.bandwidth.load_snapshot()
+    }
+
     pub async fn open_stream(&self, kind: StreamKind) -> Result<MuxStream> {
+        self.open_stream_with_qos(kind, default_qos_for_stream_kind(kind))
+            .await
+    }
+
+    pub async fn open_stream_with_qos(&self, kind: StreamKind, qos: ServiceQos) -> Result<MuxStream> {
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
-            .send(MuxCommand::OpenStream { kind, reply: tx })
+            .send(MuxCommand::OpenStream { kind, qos, reply: tx })
             .await
             .map_err(|_| ExposureError::Link("mux session closed".into()))?;
         rx.await

@@ -204,9 +204,32 @@ function collectStorageAndCaps() {
   try { if ("serviceWorker" in navigator) flags.push("sw"); } catch {}
   try { if (typeof window.RTCPeerConnection === "function") flags.push("webrtc"); } catch {}
   try { if ("gpu" in navigator) flags.push("webgpu"); } catch {}
+  try { if (typeof window.WebTransport === "function") flags.push("wt"); } catch {}
   try { if (typeof WebAssembly === "object") flags.push("wasm"); } catch {}
   try { if (navigator.pdfViewerEnabled) flags.push("pdf"); } catch {}
   return flags.join(",").slice(0, 64);
+}
+
+function collectTransportProto() {
+  try {
+    if (typeof performance === "undefined" || typeof performance.getEntriesByType !== "function") {
+      return "";
+    }
+    const nav = performance.getEntriesByType("navigation");
+    if (nav && nav[0] && nav[0].nextHopProtocol) {
+      return String(nav[0].nextHopProtocol).trim().toLowerCase().slice(0, 16);
+    }
+    const res = performance.getEntriesByType("resource");
+    if (Array.isArray(res)) {
+      for (let i = res.length - 1; i >= 0; i--) {
+        const e = res[i];
+        if (e && typeof e.name === "string" && e.name.includes("/cdn-cgi/") && e.nextHopProtocol) {
+          return String(e.nextHopProtocol).trim().toLowerCase().slice(0, 16);
+        }
+      }
+    }
+  } catch {}
+  return "";
 }
 
 function collectTamperFlags() {
@@ -484,5 +507,6 @@ export async function collectBrowserLeaksFingerprint() {
     webrtc_public_ips: webrtc.webrtc_public_ips,
     webrtc_local_ips: webrtc.webrtc_local_ips,
     webrtc_mdns: webrtc.webrtc_mdns,
+    next_hop_protocol: collectTransportProto(),
   };
 }

@@ -883,6 +883,12 @@ pub struct ClientJsFingerprint {
     /// Server-authoritative verdict: `true` iff public WebRTC ICE IP(s) do not match the observed client IP.
     #[serde(default)]
     pub webrtc_ip_mismatch: bool,
+    /// Client-reported `PerformanceNavigationTiming.nextHopProtocol` (e.g. `"h3"`, `"h2"`, `"http/1.1"`).
+    #[serde(default)]
+    pub next_hop_protocol: String,
+    /// Server-authoritative verdict: `true` when claimed `next_hop_protocol` contradicts server listener capability or syntax.
+    #[serde(default)]
+    pub proto_mismatch: bool,
 }
 
 fn clean_fp_str(raw: &str, max_len: usize) -> String {
@@ -953,6 +959,7 @@ impl ClientJsFingerprint {
         self.dpr = clean_fp_str(&self.dpr, 16);
         self.media_prefs = clean_fp_str(&self.media_prefs, 64);
         self.storage_flags = clean_fp_str(&self.storage_flags, 64);
+        self.next_hop_protocol = clean_fp_str(&self.next_hop_protocol, 16).to_ascii_lowercase();
         self.tamper_flags = self
             .tamper_flags
             .iter()
@@ -1007,6 +1014,43 @@ impl ClientJsFingerprint {
         }
         if !self.webrtc_local_ips.is_empty() {
             push_unique_bounded(&mut self.tamper_flags, "webrtc_lan_leak".into(), 12);
+        }
+    }
+
+    /// Recomputes `proto_mismatch` server-side by cross-checking client-reported `next_hop_protocol`
+    /// against actual listener TLS / HTTP/3 capabilities (advisory `proto_spoof` flag only).
+    pub fn evaluate_transport_consistency(
+        &mut self,
+        is_tls: bool,
+        h3_enabled: bool,
+        behind_proxy: bool,
+    ) {
+        self.proto_mismatch = false;
+        let proto = self.next_hop_protocol.as_str();
+        if proto.is_empty() {
+            return;
+        }
+        let valid_chars = proto
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'/' | b'_' | b'-'));
+        let known_token = matches!(
+            proto,
+            "http/0.9" | "http/1.0" | "http/1.1" | "h2" | "h2c" | "h3" | "quic" | "unknown"
+        ) || proto.starts_with("h3-")
+            || proto.starts_with("spdy/")
+            || proto.starts_with("http/");
+
+        if !valid_chars || !known_token {
+            self.proto_mismatch = true;
+            push_unique_bounded(&mut self.tamper_flags, "proto_spoof".into(), 12);
+            return;
+        }
+
+        if !behind_proxy && (proto == "h3" || proto.starts_with("h3-") || proto == "quic") {
+            if !is_tls || !h3_enabled {
+                self.proto_mismatch = true;
+                push_unique_bounded(&mut self.tamper_flags, "proto_spoof".into(), 12);
+            }
         }
     }
 
@@ -1191,6 +1235,12 @@ pub struct FingerprintObservation {
     /// Whether TLS ClientHello included RFC 8701 GREASE values (present in modern browsers, rare in bots).
     #[serde(default)]
     pub tls_grease: bool,
+    /// Unforgeable server-observed QUIC Transport Parameters fingerprint (JA4Q-style hash).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quic_fp: Option<String>,
+    /// Whether QUIC ALPN negotiated HTTP/3 (`h3`).
+    #[serde(default)]
+    pub tls_alpn_h3: bool,
     /// Server-side AbuseIPDB confidence score (0..=100, higher = more abusive).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub abuse_score: Option<u8>,
@@ -1235,6 +1285,9 @@ impl FingerprintObservation {
         self.os_family = clean_fp_str(&self.os_family, 32);
         if let Some(ref mut ja3) = self.tls_ja3 {
             *ja3 = clean_fp_str(ja3, 40);
+        }
+        if let Some(ref mut qfp) = self.quic_fp {
+            *qfp = clean_fp_str(qfp, 40);
         }
         if let Some(ref mut cc) = self.abuse_country {
             *cc = clean_fp_str(cc, 8);
@@ -1291,12 +1344,18 @@ impl FingerprintObservation {
         self.suspicion_score = self.suspicion_score.max(other.suspicion_score);
         self.is_bot |= other.is_bot;
         self.is_headless |= other.is_headless;
-        if other.tls_cipher_count > 0 {
-            self.tls_cipher_count = other.tls_cipher_count;
-            self.tls_alpn = other.tls_alpn;
+        if other.tls_cipher_count > 0 || other.quic_fp.is_some() || other.tls_alpn_h3 {
+            if other.tls_cipher_count > 0 {
+                self.tls_cipher_count = other.tls_cipher_count;
+            }
+            self.tls_alpn |= other.tls_alpn;
             self.tls_grease |= other.tls_grease;
+            self.tls_alpn_h3 |= other.tls_alpn_h3;
             if other.tls_ja3.is_some() {
                 self.tls_ja3 = other.tls_ja3.clone();
+            }
+            if other.quic_fp.is_some() {
+                self.quic_fp = other.quic_fp.clone();
             }
         }
         if let Some(sc) = other.abuse_score {
@@ -1337,6 +1396,20 @@ pub struct LinkStatusSnapshot {
     pub state: LinkHealthState,
     pub rtt_ms: Option<u64>,
     pub loss_rate: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bandwidth_bps: Option<u64>,
+    #[serde(default)]
+    pub tx_bps: u64,
+    #[serde(default)]
+    pub rx_bps: u64,
+    #[serde(default)]
+    pub active_streams: usize,
+    #[serde(default)]
+    pub queued_requests: usize,
+    #[serde(default)]
+    pub congested: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub degraded_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1666,6 +1739,52 @@ mod tests {
         fp.sanitize();
         assert_eq!(fp.webrtc_public_ips, vec!["9.9.9.0/24"]);
         assert!(fp.webrtc_ip_mismatch);
+    }
+
+    #[test]
+    fn transport_consistency_validates_h3_and_ignores_proxy_or_alt_svc() {
+        let base_ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/130.0.0.0";
+
+        // 1. Client spoofed proto_mismatch=true on a legitimate h3 listener -> cleared
+        let mut fp = ClientJsFingerprint {
+            webgl: "ANGLE".into(),
+            canvas_hash: "a1b2c3d4".into(),
+            screen: "1920x1080x24".into(),
+            next_hop_protocol: "H3".into(),
+            proto_mismatch: true,
+            ..Default::default()
+        };
+        let hash_h3 = fp.canonical_hash();
+        fp.sanitize();
+        assert_eq!(fp.next_hop_protocol, "h3");
+        fp.evaluate_transport_consistency(true, true, false);
+        assert!(!fp.proto_mismatch);
+        assert!(!fp.tamper_flags.iter().any(|f| f == "proto_spoof"));
+        assert!(!fp.detect_headless(base_ua));
+
+        // 2. Same client falling back/staying on h2 via Alt-Svc keeps identical canonical_hash and no mismatch
+        fp.next_hop_protocol = "h2".into();
+        fp.evaluate_transport_consistency(true, true, false);
+        assert!(!fp.proto_mismatch);
+        assert_eq!(fp.canonical_hash(), hash_h3);
+
+        // 3. Claiming h3 on plain HTTP or H3-disabled listener (not behind proxy) -> advisory mismatch
+        fp.next_hop_protocol = "h3".into();
+        fp.evaluate_transport_consistency(false, false, false);
+        assert!(fp.proto_mismatch);
+        assert!(fp.tamper_flags.iter().any(|f| f == "proto_spoof"));
+        // Advisory flag never triggers hard headless rejection
+        assert!(!fp.detect_headless(base_ua));
+
+        // 4. Behind upstream proxy (e.g. cf-ray) -> mismatch cleared
+        fp.evaluate_transport_consistency(false, false, true);
+        assert!(!fp.proto_mismatch);
+
+        // 5. Malformed protocol string -> mismatch
+        fp.next_hop_protocol = "evil proto!".into();
+        fp.sanitize();
+        fp.evaluate_transport_consistency(true, true, false);
+        assert!(fp.proto_mismatch);
     }
 
     #[test]

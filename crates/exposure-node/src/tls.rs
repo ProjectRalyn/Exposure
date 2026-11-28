@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::io::BufReader;
 use std::sync::Arc;
 
@@ -107,6 +107,31 @@ impl DynamicCertResolver {
         Ok(Arc::new(cfg))
     }
 
+    pub fn build_quic_server_config(self: &Arc<Self>) -> Result<quinn::ServerConfig> {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let resolver: Arc<dyn ResolvesServerCert> = self.clone();
+        let mut tls_cfg = ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+            .with_no_client_auth()
+            .with_cert_resolver(resolver);
+        tls_cfg.alpn_protocols = vec![b"h3".to_vec()];
+        tls_cfg.max_early_data_size = 0;
+
+        let quic_crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls_cfg)
+            .map_err(|e| ExposureError::Crypto(format!("quic server crypto: {e}")))?;
+        let mut server_cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_crypto));
+        let mut transport = quinn::TransportConfig::default();
+        transport.max_idle_timeout(Some(
+            std::time::Duration::from_secs(30)
+                .try_into()
+                .map_err(|e| ExposureError::Config(format!("quic idle timeout: {e}")))?,
+        ));
+        transport.keep_alive_interval(Some(std::time::Duration::from_secs(15)));
+        transport.max_concurrent_bidi_streams(128u32.into());
+        transport.max_concurrent_uni_streams(32u32.into());
+        server_cfg.transport_config(Arc::new(transport));
+        Ok(server_cfg)
+    }
+
     pub fn cert_count(&self) -> usize {
         let mut domains: HashSet<String> =
             HashSet::with_capacity(self.dynamic_certs.len() + self.file_certs.len());
@@ -146,7 +171,15 @@ impl ResolvesServerCert for DynamicCertResolver {
     }
 }
 
-/// Extracted pre-TLS ClientHello metadata for unforgeable server-side JA3/GREASE/ALPN scoring.
+/// Metadata extracted from the outer QUIC Initial long-header packet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QuicInitialMeta {
+    pub version: u32,
+    pub dcid_len: u8,
+    pub scid_len: u8,
+}
+
+/// Extracted pre-TLS ClientHello metadata for unforgeable server-side JA3/GREASE/ALPN/QUIC scoring.
 #[derive(Debug, Clone, Default)]
 pub struct ClientHelloSignal {
     pub sni: Option<String>,
@@ -155,15 +188,116 @@ pub struct ClientHelloSignal {
     pub extension_count: usize,
     pub has_alpn: bool,
     pub alpn_h2: bool,
+    pub alpn_h3: bool,
     pub has_grease: bool,
     pub supported_groups_count: usize,
     pub fingerprint: Option<String>,
+    pub quic_version: Option<u32>,
+    pub quic_fingerprint: Option<String>,
+    pub quic_tp_count: usize,
+    pub quic_has_grease_tp: bool,
 }
 
 /// Check RFC 8701 GREASE codepoint: both bytes identical and `(byte & 0x0f) == 0x0a`.
 #[inline]
 fn is_grease_value(val: u16) -> bool {
     (val & 0x0f0f) == 0x0a0a && (val >> 8) == (val & 0xff)
+}
+
+/// Check RFC 9000 §18.1 QUIC GREASE transport parameter ID (`31 * N + 27`).
+#[inline]
+fn is_quic_grease_tp(id: u64) -> bool {
+    id >= 27 && (id - 27) % 31 == 0
+}
+
+/// Check whether a QUIC transport parameter carries a stable stack-defining numeric value
+/// (excludes per-connection IDs, stateless reset tokens, and GREASE values).
+#[inline]
+fn is_stable_numeric_quic_tp(id: u64) -> bool {
+    matches!(
+        id,
+        0x01 | 0x03 | 0x04 | 0x05 | 0x06 | 0x07 | 0x08 | 0x09 | 0x0a | 0x0b | 0x0e
+    )
+}
+
+/// Parse RFC 9001 §8.2 `quic_transport_parameters` TLS extension (`0x0039`) into a stable,
+/// permutation-resistant JA4Q-style fingerprint `(fingerprint, non_grease_tp_count, has_grease_tp)`.
+pub(crate) fn parse_quic_transport_parameters(
+    ext_data: &[u8],
+    quic_version: u32,
+) -> (Option<String>, usize, bool) {
+    let mut pos = 0usize;
+    let mut tp_ids: Vec<u64> = Vec::new();
+    let mut stable_vals: BTreeMap<u64, u64> = BTreeMap::new();
+    let mut has_grease_tp = false;
+
+    while pos < ext_data.len() {
+        let Some(id) = crate::quic_fp::read_quic_varint(ext_data, &mut pos) else {
+            break;
+        };
+        let Some(val_len) = crate::quic_fp::read_quic_varint(ext_data, &mut pos) else {
+            break;
+        };
+        let Ok(val_len_usize) = usize::try_from(val_len) else {
+            break;
+        };
+        if pos.saturating_add(val_len_usize) > ext_data.len() {
+            break;
+        }
+        let val = &ext_data[pos..pos + val_len_usize];
+        pos += val_len_usize;
+
+        if is_quic_grease_tp(id) {
+            has_grease_tp = true;
+            continue;
+        }
+        if id == 0x2ab2 {
+            // RFC 9287 grease_quic_bit is a fixed, stack-identifying parameter.
+            has_grease_tp = true;
+        }
+        tp_ids.push(id);
+
+        if is_stable_numeric_quic_tp(id) {
+            let mut vpos = 0usize;
+            if let Some(num) = crate::quic_fp::read_quic_varint(val, &mut vpos) {
+                if vpos == val.len() {
+                    stable_vals.insert(id, num);
+                }
+            }
+        }
+    }
+
+    if tp_ids.is_empty() && !has_grease_tp {
+        return (None, 0, false);
+    }
+
+    let tp_count = tp_ids.len();
+    tp_ids.sort_unstable();
+    tp_ids.dedup();
+
+    let ver_tag = match quic_version {
+        0x0000_0001 => "q1".to_string(),
+        0x6b33_43cf => "q2".to_string(),
+        v => format!("q{v:08x}"),
+    };
+    let ids_str = tp_ids
+        .iter()
+        .map(|id| format!("{id:x}"))
+        .collect::<Vec<_>>()
+        .join("-");
+    let vals_str = stable_vals
+        .iter()
+        .map(|(k, v)| format!("{k:x}={v}"))
+        .collect::<Vec<_>>()
+        .join(",");
+
+    let preimage = format!("{ver_tag}|{ids_str}|{vals_str}");
+    let mut hasher = Sha256::new();
+    hasher.update(preimage.as_bytes());
+    let fp_hex = hex::encode(&hasher.finalize()[..6]);
+    let quic_fp = format!("{ver_tag}_{fp_hex}");
+
+    (Some(quic_fp), tp_count, has_grease_tp)
 }
 
 /// Non-destructively peek at the TCP stream's TLS ClientHello before rustls consumes it.
@@ -203,10 +337,25 @@ pub fn parse_client_hello_bytes(data: &[u8]) -> Option<ClientHelloSignal> {
     if data.len() < 9 || data[0] != 0x16 {
         return None;
     }
-    if data[5] != 0x01 {
+    let rec_len = u16::from_be_bytes([data[3], data[4]]) as usize;
+    let rec_end = (5usize.saturating_add(rec_len)).min(data.len());
+    parse_client_hello_handshake(&data[5..rec_end], None)
+}
+
+/// Parse a raw TLS Handshake `ClientHello` message (starting directly at handshake type `0x01`,
+/// without a 5-byte TLS record header). Used directly for QUIC `CRYPTO` frames and via
+/// [`parse_client_hello_bytes`] for TCP TLS records.
+pub fn parse_client_hello_handshake(
+    hs: &[u8],
+    quic_meta: Option<QuicInitialMeta>,
+) -> Option<ClientHelloSignal> {
+    if hs.len() < 4 || hs[0] != 0x01 {
         return None;
     }
-    let mut pos = 9;
+    let hs_len = ((hs[1] as usize) << 16) | ((hs[2] as usize) << 8) | (hs[3] as usize);
+    let data = &hs[..4usize.saturating_add(hs_len).min(hs.len())];
+
+    let mut pos = 4;
     if pos + 2 + 32 + 1 > data.len() {
         return None;
     }
@@ -248,6 +397,11 @@ pub fn parse_client_hello_bytes(data: &[u8]) -> Option<ClientHelloSignal> {
     let mut sni = None;
     let mut has_alpn = false;
     let mut alpn_h2 = false;
+    let mut alpn_h3 = false;
+    let mut supports_tls13 = false;
+    let mut quic_fingerprint = None;
+    let mut quic_tp_count = 0usize;
+    let mut quic_has_grease_tp = false;
 
     if pos + 2 <= data.len() {
         let ext_total = u16::from_be_bytes([data[pos], data[pos + 1]]) as usize;
@@ -287,6 +441,8 @@ pub fn parse_client_hello_bytes(data: &[u8]) -> Option<ClientHelloSignal> {
                     }
                     if &ext_data[ap..ap + plen] == b"h2" {
                         alpn_h2 = true;
+                    } else if &ext_data[ap..ap + plen] == b"h3" {
+                        alpn_h3 = true;
                     }
                     ap += plen;
                 }
@@ -307,10 +463,33 @@ pub fn parse_client_hello_bytes(data: &[u8]) -> Option<ClientHelloSignal> {
                 let f_len = ext_data[0] as usize;
                 let f_end = (1 + f_len).min(ext_data.len());
                 ec_point_formats.extend_from_slice(&ext_data[1..f_end]);
+            } else if ext_type == 0x002b && ext_data.len() >= 3 {
+                // supported_versions (ClientHello: 1-byte list length followed by u16 versions)
+                let v_len = ext_data[0] as usize;
+                let v_end = (1 + v_len).min(ext_data.len());
+                for chunk in ext_data[1..v_end].chunks_exact(2) {
+                    if u16::from_be_bytes([chunk[0], chunk[1]]) == 0x0304 {
+                        supports_tls13 = true;
+                    }
+                }
+            } else if ext_type == 0x0039 {
+                // quic_transport_parameters (RFC 9001 §8.2)
+                if let Some(meta) = quic_meta {
+                    let (qfp, tp_cnt, grease_tp) =
+                        parse_quic_transport_parameters(ext_data, meta.version);
+                    quic_fingerprint = qfp;
+                    quic_tp_count = tp_cnt;
+                    quic_has_grease_tp = grease_tp;
+                }
             }
             pos += ext_len;
         }
     }
+
+    // Sort non-GREASE extensions (JA4-style permutation resistance) so Chrome/Firefox/rustls
+    // per-connection extension shuffling produces a stable fingerprint.
+    let mut sorted_exts = extensions.clone();
+    sorted_exts.sort_unstable();
 
     let raw_fp = format!(
         "{},{},{},{},{}",
@@ -320,7 +499,7 @@ pub fn parse_client_hello_bytes(data: &[u8]) -> Option<ClientHelloSignal> {
             .map(|c| c.to_string())
             .collect::<Vec<_>>()
             .join("-"),
-        extensions
+        sorted_exts
             .iter()
             .map(|e| e.to_string())
             .collect::<Vec<_>>()
@@ -340,16 +519,27 @@ pub fn parse_client_hello_bytes(data: &[u8]) -> Option<ClientHelloSignal> {
     hasher.update(raw_fp.as_bytes());
     let fp = hex::encode(&hasher.finalize()[..12]);
 
+    let reported_tls_version = if quic_meta.is_some() && supports_tls13 {
+        0x0304
+    } else {
+        tls_version
+    };
+
     Some(ClientHelloSignal {
         sni,
-        tls_version,
+        tls_version: reported_tls_version,
         cipher_count: ciphers.len(),
         extension_count: extensions.len(),
         has_alpn,
         alpn_h2,
+        alpn_h3,
         has_grease,
         supported_groups_count: supported_groups.len(),
         fingerprint: Some(fp),
+        quic_version: quic_meta.map(|m| m.version),
+        quic_fingerprint,
+        quic_tp_count,
+        quic_has_grease_tp,
     })
 }
 
@@ -402,5 +592,191 @@ mod tests {
         assert_eq!(store.cert_count(), 1);
         assert!(store.resolve_exact_or_wildcard("dyn.example.com").is_some());
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    fn encode_quic_varint(v: u64, out: &mut Vec<u8>) {
+        if v < 64 {
+            out.push(v as u8);
+        } else if v < 16384 {
+            let b = ((v as u16) | 0x4000).to_be_bytes();
+            out.extend_from_slice(&b);
+        } else if v < (1 << 30) {
+            let b = ((v as u32) | 0x8000_0000).to_be_bytes();
+            out.extend_from_slice(&b);
+        } else {
+            let b = (v | 0xc000_0000_0000_0000).to_be_bytes();
+            out.extend_from_slice(&b);
+        }
+    }
+
+    fn build_synthetic_quic_client_hello(
+        sni: &str,
+        tp_entries: &[(u64, Vec<u8>)],
+    ) -> Vec<u8> {
+        let mut exts = Vec::new();
+        // SNI (0x0000)
+        let mut sni_body = Vec::new();
+        let list_len = (3 + sni.len()) as u16;
+        sni_body.extend_from_slice(&list_len.to_be_bytes());
+        sni_body.push(0x00);
+        sni_body.extend_from_slice(&(sni.len() as u16).to_be_bytes());
+        sni_body.extend_from_slice(sni.as_bytes());
+        exts.extend_from_slice(&0x0000u16.to_be_bytes());
+        exts.extend_from_slice(&(sni_body.len() as u16).to_be_bytes());
+        exts.extend_from_slice(&sni_body);
+
+        // ALPN (0x0010): "h3"
+        let alpn_body = [0x00u8, 0x03, 0x02, b'h', b'3'];
+        exts.extend_from_slice(&0x0010u16.to_be_bytes());
+        exts.extend_from_slice(&(alpn_body.len() as u16).to_be_bytes());
+        exts.extend_from_slice(&alpn_body);
+
+        // supported_versions (0x002b): TLS 1.3 (0x0304)
+        let sv_body = [0x02u8, 0x03, 0x04];
+        exts.extend_from_slice(&0x002bu16.to_be_bytes());
+        exts.extend_from_slice(&(sv_body.len() as u16).to_be_bytes());
+        exts.extend_from_slice(&sv_body);
+
+        // quic_transport_parameters (0x0039)
+        let mut tp_body = Vec::new();
+        for (id, val) in tp_entries {
+            encode_quic_varint(*id, &mut tp_body);
+            encode_quic_varint(val.len() as u64, &mut tp_body);
+            tp_body.extend_from_slice(val);
+        }
+        exts.extend_from_slice(&0x0039u16.to_be_bytes());
+        exts.extend_from_slice(&(tp_body.len() as u16).to_be_bytes());
+        exts.extend_from_slice(&tp_body);
+
+        let mut body = Vec::new();
+        body.extend_from_slice(&0x0303u16.to_be_bytes()); // legacy_version
+        body.extend_from_slice(&[0x11u8; 32]); // random
+        body.push(0); // session_id len
+        // Ciphers: TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384, TLS_CHACHA20_POLY1305_SHA256
+        body.extend_from_slice(&6u16.to_be_bytes());
+        body.extend_from_slice(&0x1301u16.to_be_bytes());
+        body.extend_from_slice(&0x1302u16.to_be_bytes());
+        body.extend_from_slice(&0x1303u16.to_be_bytes());
+        body.extend_from_slice(&[1, 0]); // compression_methods
+        body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+        body.extend_from_slice(&exts);
+
+        let mut hs = Vec::with_capacity(4 + body.len());
+        hs.push(0x01); // ClientHello
+        let len_bytes = (body.len() as u32).to_be_bytes();
+        hs.extend_from_slice(&len_bytes[1..4]);
+        hs.extend_from_slice(&body);
+        hs
+    }
+
+    #[test]
+    fn quic_transport_parameters_fingerprint_ignores_grease_and_volatile_ids_and_order() {
+        let mut varint_max_data_a = Vec::new();
+        encode_quic_varint(1_048_576, &mut varint_max_data_a);
+        let mut varint_idle = Vec::new();
+        encode_quic_varint(30_000, &mut varint_idle);
+
+        let meta = QuicInitialMeta {
+            version: 0x0000_0001,
+            dcid_len: 8,
+            scid_len: 8,
+        };
+
+        let ch_a = build_synthetic_quic_client_hello(
+            "App.Example.com",
+            &[
+                (0x01, varint_idle.clone()),
+                (0x04, varint_max_data_a.clone()),
+                (0x0f, vec![1, 2, 3, 4]), // volatile initial_scid
+                (27, vec![0xaa]),         // QUIC GREASE TP (31*0 + 27)
+                (0x2ab2, vec![]),         // grease_quic_bit
+            ],
+        );
+        // Same stack in a different connection: permuted TP order, different random SCID and different GREASE TP (31*5 + 27 = 182)
+        let ch_b = build_synthetic_quic_client_hello(
+            "App.Example.com",
+            &[
+                (0x2ab2, vec![]),
+                (182, vec![0xbb, 0xcc]),
+                (0x04, varint_max_data_a),
+                (0x0f, vec![9, 8, 7, 6, 5]),
+                (0x01, varint_idle.clone()),
+            ],
+        );
+
+        let sig_a = parse_client_hello_handshake(&ch_a, Some(meta)).unwrap();
+        let sig_b = parse_client_hello_handshake(&ch_b, Some(meta)).unwrap();
+
+        assert_eq!(sig_a.sni.as_deref(), Some("app.example.com"));
+        assert_eq!(sig_a.tls_version, 0x0304);
+        assert_eq!(sig_a.cipher_count, 3);
+        assert!(sig_a.alpn_h3);
+        assert!(sig_a.quic_has_grease_tp);
+        assert_eq!(sig_a.quic_tp_count, 4); // excludes 31*N+27 GREASE, keeps 0x2ab2
+        assert!(
+            sig_a
+                .quic_fingerprint
+                .as_deref()
+                .map(|s| s.starts_with("q1_"))
+                .unwrap_or(false)
+        );
+        assert_eq!(sig_a.quic_fingerprint, sig_b.quic_fingerprint);
+        assert_eq!(sig_a.fingerprint, sig_b.fingerprint);
+
+        // Changing a stable numeric TP (initial_max_data) must change the QUIC fingerprint
+        let mut varint_max_data_diff = Vec::new();
+        encode_quic_varint(2_097_152, &mut varint_max_data_diff);
+        let ch_diff = build_synthetic_quic_client_hello(
+            "app.example.com",
+            &[
+                (0x01, varint_idle),
+                (0x04, varint_max_data_diff),
+                (0x0f, vec![1, 2, 3, 4]),
+            ],
+        );
+        let sig_diff = parse_client_hello_handshake(&ch_diff, Some(meta)).unwrap();
+        assert!(!sig_diff.quic_has_grease_tp);
+        assert_ne!(sig_a.quic_fingerprint, sig_diff.quic_fingerprint);
+    }
+
+    #[test]
+    fn tls_fingerprint_ignores_extension_order_permutation() {
+        let build_ch_with_exts = |ordered_exts: &[(u16, Vec<u8>)]| {
+            let mut exts = Vec::new();
+            for (ty, body) in ordered_exts {
+                exts.extend_from_slice(&ty.to_be_bytes());
+                exts.extend_from_slice(&(body.len() as u16).to_be_bytes());
+                exts.extend_from_slice(body);
+            }
+            let mut body = Vec::new();
+            body.extend_from_slice(&0x0303u16.to_be_bytes());
+            body.extend_from_slice(&[0x33u8; 32]);
+            body.push(0);
+            body.extend_from_slice(&4u16.to_be_bytes());
+            body.extend_from_slice(&0x1301u16.to_be_bytes());
+            body.extend_from_slice(&0x1302u16.to_be_bytes());
+            body.extend_from_slice(&[1, 0]);
+            body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+            body.extend_from_slice(&exts);
+
+            let mut hs = Vec::with_capacity(4 + body.len());
+            hs.push(0x01);
+            let len_b = (body.len() as u32).to_be_bytes();
+            hs.extend_from_slice(&len_b[1..4]);
+            hs.extend_from_slice(&body);
+            hs
+        };
+
+        let sni = vec![0, 14, 0, 0, 11, b'e', b'x', b'a', b'm', b'p', b'l', b'e', b'.', b'c', b'o', b'm'];
+        let alpn = vec![0, 3, 2, b'h', b'3'];
+        let sv = vec![2, 3, 4];
+
+        let ch1 = build_ch_with_exts(&[(0x0000, sni.clone()), (0x0010, alpn.clone()), (0x002b, sv.clone())]);
+        let ch2 = build_ch_with_exts(&[(0x002b, sv), (0x0000, sni), (0x0010, alpn)]);
+
+        let sig1 = parse_client_hello_handshake(&ch1, None).unwrap();
+        let sig2 = parse_client_hello_handshake(&ch2, None).unwrap();
+        assert_eq!(sig1.extension_count, 3);
+        assert_eq!(sig1.fingerprint, sig2.fingerprint);
     }
 }

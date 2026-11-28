@@ -354,6 +354,8 @@ impl MaintainerDb {
                     tls_alpn INTEGER NOT NULL DEFAULT 0,
                     tls_ja3 TEXT,
                     tls_grease INTEGER NOT NULL DEFAULT 0,
+                    quic_fp TEXT,
+                    tls_alpn_h3 INTEGER NOT NULL DEFAULT 0,
                     abuse_score INTEGER,
                     abuse_country TEXT,
                     abuse_isp TEXT,
@@ -451,6 +453,31 @@ impl MaintainerDb {
                 ",
             )
             .map_err(|e| ExposureError::Storage(format!("init maintainer sqlite schema: {e}")))?;
+
+        // Idempotent schema migrations for existing SQLite databases.
+        {
+            let mut stmt = write_conn
+                .prepare("PRAGMA table_info(fingerprints)")
+                .map_err(|e| ExposureError::Storage(format!("inspect fingerprints schema: {e}")))?;
+            let cols: Vec<String> = stmt
+                .query_map([], |row| row.get::<_, String>(1))
+                .map_err(|e| ExposureError::Storage(format!("read fingerprints columns: {e}")))?
+                .filter_map(|r| r.ok())
+                .collect();
+            if !cols.iter().any(|c| c == "quic_fp") {
+                write_conn
+                    .execute("ALTER TABLE fingerprints ADD COLUMN quic_fp TEXT", [])
+                    .map_err(|e| ExposureError::Storage(format!("migrate quic_fp column: {e}")))?;
+            }
+            if !cols.iter().any(|c| c == "tls_alpn_h3") {
+                write_conn
+                    .execute(
+                        "ALTER TABLE fingerprints ADD COLUMN tls_alpn_h3 INTEGER NOT NULL DEFAULT 0",
+                        [],
+                    )
+                    .map_err(|e| ExposureError::Storage(format!("migrate tls_alpn_h3 column: {e}")))?;
+            }
+        }
 
         // One-time import from legacy maintainer-state-{tag}.json if DB is brand new
         let legacy_path = legacy_state_path(dir, &tag);
@@ -858,7 +885,8 @@ impl MaintainerDb {
                                 suspicion_score, tls_cipher_count, tls_alpn, tls_ja3, tls_grease,
                                 abuse_score, abuse_country, abuse_isp, abuse_is_tor,
                                 geo_country, geo_continent, js_fp_json, first_seen_ts,
-                                last_seen_ts, request_count, challenge_count, rate_limited_count
+                                last_seen_ts, request_count, challenge_count, rate_limited_count,
+                                quic_fp, tls_alpn_h3
                          FROM fingerprints WHERE id = ?1",
                     )
                     .map_err(|e| ExposureError::Storage(e.to_string()))?;
@@ -871,11 +899,12 @@ impl MaintainerDb {
                             suspicion_score, tls_cipher_count, tls_alpn, tls_ja3, tls_grease,
                             abuse_score, abuse_country, abuse_isp, abuse_is_tor,
                             geo_country, geo_continent, js_fp_json, first_seen_ts,
-                            last_seen_ts, request_count, challenge_count, rate_limited_count
+                            last_seen_ts, request_count, challenge_count, rate_limited_count,
+                            quic_fp, tls_alpn_h3
                         ) VALUES (
                             ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
                             ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28,
-                            ?29, ?30, ?31, ?32, ?33, ?34
+                            ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36
                         )
                         ON CONFLICT(id) DO UPDATE SET
                             ip_hmac = excluded.ip_hmac,
@@ -910,7 +939,9 @@ impl MaintainerDb {
                             last_seen_ts = excluded.last_seen_ts,
                             request_count = excluded.request_count,
                             challenge_count = excluded.challenge_count,
-                            rate_limited_count = excluded.rate_limited_count",
+                            rate_limited_count = excluded.rate_limited_count,
+                            quic_fp = excluded.quic_fp,
+                            tls_alpn_h3 = excluded.tls_alpn_h3",
                     )
                     .map_err(|e| ExposureError::Storage(e.to_string()))?;
 
@@ -973,6 +1004,8 @@ impl MaintainerDb {
                                 request_count: row.get::<_, i64>(30)?.max(0) as u64,
                                 challenge_count: row.get::<_, i64>(31)?.max(0) as u64,
                                 rate_limited_count: row.get::<_, i64>(32)?.max(0) as u64,
+                                quic_fp: row.get(33)?,
+                                tls_alpn_h3: row.get::<_, i64>(34)? != 0,
                             })
                         })
                         .optional()
@@ -1023,6 +1056,8 @@ impl MaintainerDb {
                         merged.request_count as i64,
                         merged.challenge_count as i64,
                         merged.rate_limited_count as i64,
+                        merged.quic_fp,
+                        i64::from(merged.tls_alpn_h3),
                     ])
                     .map_err(|e| ExposureError::Storage(e.to_string()))?;
                     total_accepted += 1;
@@ -2622,7 +2657,8 @@ impl MaintainerDb {
                         suspicion_score, tls_cipher_count, tls_alpn, tls_ja3, tls_grease,
                         abuse_score, abuse_country, abuse_isp, abuse_is_tor,
                         geo_country, geo_continent, js_fp_json, first_seen_ts,
-                        last_seen_ts, request_count, challenge_count, rate_limited_count
+                        last_seen_ts, request_count, challenge_count, rate_limited_count,
+                        quic_fp, tls_alpn_h3
                  FROM fingerprints{where_sql}
                  ORDER BY last_seen_ts DESC"
             );
@@ -2666,6 +2702,8 @@ impl MaintainerDb {
                         request_count: row.get::<_, i64>(31)?.max(0) as u64,
                         challenge_count: row.get::<_, i64>(32)?.max(0) as u64,
                         rate_limited_count: row.get::<_, i64>(33)?.max(0) as u64,
+                        quic_fp: row.get(34)?,
+                        tls_alpn_h3: row.get::<_, i64>(35)? != 0,
                     })
                 })
                 .map_err(|e| ExposureError::Storage(e.to_string()))?;
@@ -2714,7 +2752,8 @@ impl MaintainerDb {
                 }
                 if let Some(ref fpq) = fp_f {
                     let hash_m = obs.fp_hash.to_ascii_lowercase().contains(fpq)
-                        || obs.tls_ja3.as_deref().map(|j| j.to_ascii_lowercase().contains(fpq)).unwrap_or(false);
+                        || obs.tls_ja3.as_deref().map(|j| j.to_ascii_lowercase().contains(fpq)).unwrap_or(false)
+                        || obs.quic_fp.as_deref().map(|q| q.to_ascii_lowercase().contains(fpq)).unwrap_or(false);
                     let cv_m = obs.js_fp.as_ref().map(|j| {
                         j.canvas_hash.to_ascii_lowercase().contains(fpq)
                             || j.webgl.to_ascii_lowercase().contains(fpq)
@@ -2736,6 +2775,7 @@ impl MaintainerDb {
                         || obs.ip_hmac.to_ascii_lowercase().contains(qs)
                         || obs.fp_hash.to_ascii_lowercase().contains(qs)
                         || obs.tls_ja3.as_deref().map(|v| v.to_ascii_lowercase().contains(qs)).unwrap_or(false)
+                        || obs.quic_fp.as_deref().map(|v| v.to_ascii_lowercase().contains(qs)).unwrap_or(false)
                         || obs.abuse_country.as_deref().map(|v| v.to_ascii_lowercase().contains(qs)).unwrap_or(false)
                         || obs.geo_country.as_deref().map(|v| v.to_ascii_lowercase().contains(qs)).unwrap_or(false)
                         || obs.geo_continent.as_deref().map(|v| v.to_ascii_lowercase().contains(qs)).unwrap_or(false)

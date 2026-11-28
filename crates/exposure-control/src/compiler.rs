@@ -805,6 +805,81 @@ fn find_mesh_path_bfs(
     None
 }
 
+/// Discover up to `max_alts` alternate simple paths from `start` to `goal` using
+/// distinct first-hop neighbors from `primary_hops`.
+fn find_alternate_mesh_paths(
+    start: &str,
+    goal: &str,
+    primary_hops: &[String],
+    topo: &TopologySpec,
+    adj: &HashMap<String, Vec<String>>,
+    max_alts: usize,
+) -> Vec<Vec<String>> {
+    let mut out = Vec::new();
+    if start == goal || primary_hops.len() < 2 {
+        return out;
+    }
+    let primary_first = &primary_hops[1];
+    let Some(first_neighbors) = adj.get(start) else {
+        return out;
+    };
+
+    for nb in first_neighbors {
+        if out.len() >= max_alts {
+            break;
+        }
+        if nb == primary_first {
+            continue;
+        }
+        if nb == goal {
+            out.push(vec![start.to_string(), goal.to_string()]);
+            continue;
+        }
+        let is_relay = topo.nodes.get(nb).map(|n| n.roles.relay).unwrap_or(false);
+        if !is_relay {
+            continue;
+        }
+        // Run BFS from `nb` to `goal` while forbidding `start` so paths remain simple.
+        let mut visited: HashSet<&str> = HashSet::new();
+        visited.insert(start);
+        visited.insert(nb.as_str());
+        let mut queue: VecDeque<Vec<String>> = VecDeque::new();
+        queue.push_back(vec![start.to_string(), nb.clone()]);
+        while let Some(path) = queue.pop_front() {
+            if path.len() >= MAX_HOP_PATH_LEN {
+                continue;
+            }
+            let last = path.last().unwrap().as_str();
+            if let Some(nbs) = adj.get(last) {
+                for next_nb in nbs {
+                    if !visited.insert(next_nb.as_str()) {
+                        continue;
+                    }
+                    if next_nb != goal {
+                        let ok_relay = topo
+                            .nodes
+                            .get(next_nb)
+                            .map(|n| n.roles.relay)
+                            .unwrap_or(false);
+                        if !ok_relay {
+                            continue;
+                        }
+                    }
+                    let mut next = path.clone();
+                    next.push(next_nb.clone());
+                    if next_nb == goal {
+                        out.push(next);
+                        queue.clear();
+                        break;
+                    }
+                    queue.push_back(next);
+                }
+            }
+        }
+    }
+    out
+}
+
 fn resolve_link_peer_tag(topo: &TopologySpec, from: &str, to: &str) -> String {
     for link in &topo.links {
         if link.from == from && link.to == to {
@@ -1056,6 +1131,21 @@ fn expand_declarative_services(
             };
 
             let ov = svc.ingress.overrides.get(ig_tag);
+            let eff_qos = ov.and_then(|o| o.qos).unwrap_or(svc.qos);
+            let mut fallback_peers: Vec<String> = Vec::new();
+            let mut alt_paths: Vec<Vec<String>> = Vec::new();
+            if hops.len() > 1 && svc.routing.mode == ServiceRoutingMode::Auto {
+                alt_paths = find_alternate_mesh_paths(ig_tag, egress_node, &hops, src, &adj, 3);
+                for alt in &alt_paths {
+                    if alt.len() >= 2 {
+                        let fb_peer = resolve_link_peer_tag(src, ig_tag, &alt[1]);
+                        if fb_peer != next_peer && !fallback_peers.contains(&fb_peer) {
+                            fallback_peers.push(fb_peer);
+                        }
+                    }
+                }
+            }
+
             let eff_guard = ov
                 .and_then(|o| o.guard.clone())
                 .or_else(|| svc.guard.clone());
@@ -1093,6 +1183,8 @@ fn expand_declarative_services(
                         },
                         service_tag: svc_name.clone(),
                         next_peer: next_peer.clone(),
+                        fallback_peers: fallback_peers.clone(),
+                        qos: eff_qos,
                         guard: eff_guard.clone(),
                         bucket: eff_bucket.clone(),
                         antibot: eff_antibot.clone(),
@@ -1112,9 +1204,10 @@ fn expand_declarative_services(
                     if let Some(existing) = r_spec
                         .relay
                         .rules
-                        .iter()
+                        .iter_mut()
                         .find(|r| r.service_tag == *svc_name)
                     {
+                        existing.qos = existing.qos.max(eff_qos);
                         if existing.next_peer != hop_next {
                             errors.push(format!(
                                 "service '{svc_name}' has conflicting relay next_peer on '{relay_tag}' ('{}' vs '{}')",
@@ -1125,7 +1218,39 @@ fn expand_declarative_services(
                         r_spec.relay.rules.push(RelayRule {
                             service_tag: svc_name.clone(),
                             next_peer: hop_next,
+                            fallback_peers: Vec::new(),
+                            qos: eff_qos,
                         });
+                    }
+                }
+            }
+
+            // Register intermediate relay rules for discovered alternate offload paths
+            for alt in &alt_paths {
+                for idx in 1..alt.len().saturating_sub(1) {
+                    let relay_tag = &alt[idx];
+                    let hop_next = resolve_link_peer_tag(src, relay_tag, &alt[idx + 1]);
+                    if let Some(r_spec) = out.nodes.get_mut(relay_tag) {
+                        if let Some(existing) = r_spec
+                            .relay
+                            .rules
+                            .iter_mut()
+                            .find(|r| r.service_tag == *svc_name)
+                        {
+                            existing.qos = existing.qos.max(eff_qos);
+                            if existing.next_peer != hop_next
+                                && !existing.fallback_peers.contains(&hop_next)
+                            {
+                                existing.fallback_peers.push(hop_next);
+                            }
+                        } else {
+                            r_spec.relay.rules.push(RelayRule {
+                                service_tag: svc_name.clone(),
+                                next_peer: hop_next,
+                                fallback_peers: Vec::new(),
+                                qos: eff_qos,
+                            });
+                        }
                     }
                 }
             }
@@ -1495,6 +1620,14 @@ pub fn compile_topology_full(
             }
         }
         if let Some(ing) = resolved_ingress.get(node_tag) {
+            for listener in &ing.listeners {
+                if listener.http3 && !listener.tls {
+                    warnings.push(format!(
+                        "ingress '{}' listener '{}' sets http3: true without tls: true; HTTP/3 requires TLS 1.3 and will not start",
+                        node_tag, listener.listen_addr
+                    ));
+                }
+            }
             validate_geoip_config(
                 &ing.geoip,
                 &format!("ingress '{node_tag}'.geoip"),
@@ -1802,6 +1935,7 @@ pub fn compile_topology_full(
             tunnel_direction: link.tunnel_direction,
             expected_client_addr: link.expected_client_addr.clone(),
             endpoints: link.endpoints.clone(),
+            max_bandwidth_bps: link.max_bandwidth_bps,
         });
         if link_direction_valid {
             adj.entry(link.from.clone())
@@ -1847,6 +1981,7 @@ pub fn compile_topology_full(
                         tunnel_direction: None,
                         expected_client_addr: None,
                         endpoints: link.reverse_endpoints.clone(),
+                        max_bandwidth_bps: link.max_bandwidth_bps,
                     });
                 }
             } else {
@@ -1879,6 +2014,7 @@ pub fn compile_topology_full(
                     tunnel_direction: Some(TunnelDirection::Inbound),
                     expected_client_addr: link.expected_client_addr.clone(),
                     endpoints: vec![],
+                    max_bandwidth_bps: link.max_bandwidth_bps,
                 });
             }
         }
@@ -2043,6 +2179,15 @@ pub fn compile_topology_full(
                 break;
             }
 
+            for fb in &rule.fallback_peers {
+                if resolve_peer(ingress_tag, fb).is_none() {
+                    errors.push(format!(
+                        "ingress '{}' service '{}' fallback_peer '{}' is not a configured peer",
+                        ingress_tag, rule.service_tag, fb
+                    ));
+                }
+            }
+
             paths.push(ServiceRouteTrace {
                 ingress: ingress_tag.clone(),
                 rule_name: rule.name.clone(),
@@ -2067,6 +2212,14 @@ pub fn compile_topology_full(
                     "relay '{}' has duplicate rule for service_tag '{}'",
                     relay_tag, rr.service_tag
                 ));
+            }
+            for fb in &rr.fallback_peers {
+                if resolve_peer(relay_tag, fb).is_none() {
+                    errors.push(format!(
+                        "relay '{}' rule for '{}' references unknown fallback_peer '{}'",
+                        relay_tag, rr.service_tag, fb
+                    ));
+                }
             }
             let mut visited = HashSet::new();
             visited.insert(relay_tag.clone());
@@ -2614,6 +2767,7 @@ mod tests {
                     rules: vec![RelayRule {
                         service_tag: "web".into(),
                         next_peer: "egress-1".into(),
+                        ..Default::default()
                     }],
                 },
                 ..Default::default()
@@ -2666,9 +2820,11 @@ mod tests {
                 address: "198.51.100.1:9001".into(),
                 priority: 10,
                 weight: 100,
+                max_bandwidth_bps: None,
             }],
             reverse_endpoints: vec![],
             expected_client_addr: None,
+            max_bandwidth_bps: None,
         });
         topo.links.push(TopologyLinkSpec {
             from: "relay-1".into(),
@@ -2681,9 +2837,11 @@ mod tests {
                 address: "198.51.100.2:9002".into(),
                 priority: 10,
                 weight: 100,
+                max_bandwidth_bps: None,
             }],
             reverse_endpoints: vec![],
             expected_client_addr: None,
+            max_bandwidth_bps: None,
         });
 
         // Missing pubkeys MUST fail compilation by default
@@ -2762,9 +2920,11 @@ mod tests {
                 address: "198.51.100.3:9003".into(),
                 priority: 10,
                 weight: 100,
+                max_bandwidth_bps: None,
             }],
             reverse_endpoints: vec![],
             expected_client_addr: None,
+            max_bandwidth_bps: None,
         });
         let (loop_report, _) = compile_topology(&topo, "ctrl-pk", &pubkeys, &HashMap::new());
         assert!(!loop_report.valid);
@@ -2975,9 +3135,11 @@ mod tests {
                 address: "198.51.100.1:9443".into(),
                 priority: 10,
                 weight: 100,
+                max_bandwidth_bps: None,
             }],
             reverse_endpoints: vec![],
             expected_client_addr: None,
+            max_bandwidth_bps: None,
         });
         topo.links.push(TopologyLinkSpec {
             from: "ingress-jp".into(),
@@ -2990,9 +3152,11 @@ mod tests {
                 address: "198.51.100.1:9443".into(),
                 priority: 10,
                 weight: 100,
+                max_bandwidth_bps: None,
             }],
             reverse_endpoints: vec![],
             expected_client_addr: None,
+            max_bandwidth_bps: None,
         });
         topo.links.push(TopologyLinkSpec {
             from: "egress-home".into(),
@@ -3005,9 +3169,11 @@ mod tests {
                 address: "198.51.100.1:9443".into(),
                 priority: 10,
                 weight: 100,
+                max_bandwidth_bps: None,
             }],
             reverse_endpoints: vec![],
             expected_client_addr: None,
+            max_bandwidth_bps: None,
         });
 
         let mut overrides = BTreeMap::new();
@@ -3240,9 +3406,11 @@ mod tests {
                     address: "198.51.100.2:9443".into(),
                     priority: 10,
                     weight: 100,
+                    max_bandwidth_bps: None,
                 }],
                 reverse_endpoints: vec![],
                 expected_client_addr: None,
+                max_bandwidth_bps: None,
             });
         }
         topo.services.insert(
@@ -3341,6 +3509,7 @@ mod tests {
             endpoints: vec![],
             reverse_endpoints: vec![],
             expected_client_addr: None,
+            max_bandwidth_bps: None,
         });
         assert_eq!(
             compute_control_hops("ctrl", "ing-a", "eg-b", &tun_topo),
@@ -3401,5 +3570,145 @@ mod tests {
         let (bad_waf_rep, _) = compile_topology(&bad_waf, "ctrl-pk", &pubkeys, &HashMap::new());
         assert!(!bad_waf_rep.valid);
         assert!(bad_waf_rep.errors.iter().any(|e| e.contains("missing-waf")));
+    }
+
+    #[test]
+    fn compiler_propagates_bandwidth_qos_and_multipath_fallbacks() {
+        use exposure_core::config::{
+            ServiceEgressTarget, ServiceIngressOverride, ServiceIngressScope, ServiceQos,
+            ServiceSpec,
+        };
+
+        let mut topo = TopologySpec::default();
+        topo.defaults.ingress.clearance_secret =
+            "super-secret-global-clearance-key-0123456789".into();
+
+        for (tag, roles) in [
+            (
+                "ing-1",
+                NodeRoles {
+                    ingress: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "relay-a",
+                NodeRoles {
+                    relay: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "relay-b",
+                NodeRoles {
+                    relay: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "eg-1",
+                NodeRoles {
+                    egress: true,
+                    ..Default::default()
+                },
+            ),
+        ] {
+            topo.nodes.insert(
+                tag.into(),
+                TopologyNodeSpec {
+                    roles,
+                    link_listener: Some(LinkListenConfig {
+                        listen_addr: "0.0.0.0:9443".into(),
+                        allow_on_demand: Some(true),
+                        allow_tunnel: Some(true),
+                        allow_bootstrap: Some(false),
+                    }),
+                    ..Default::default()
+                },
+            );
+        }
+
+        // Two distinct paths from ing-1 to eg-1: ing-1 -> relay-a -> eg-1 and ing-1 -> relay-b -> eg-1
+        for (from, to, bw) in [
+            ("ing-1", "relay-a", Some(1_000_000)),
+            ("relay-a", "eg-1", None),
+            ("ing-1", "relay-b", Some(5_000_000)),
+            ("relay-b", "eg-1", None),
+        ] {
+            topo.links.push(TopologyLinkSpec {
+                from: from.into(),
+                to: to.into(),
+                peer_tag: None,
+                mode: LinkMode::Tunnel,
+                tunnel_direction: Some(TunnelDirection::Outbound),
+                bidirectional: false,
+                endpoints: vec![PeerEndpoint {
+                    address: "198.51.100.10:9443".into(),
+                    priority: 10,
+                    weight: 100,
+                    max_bandwidth_bps: bw,
+                }],
+                reverse_endpoints: vec![],
+                expected_client_addr: None,
+                max_bandwidth_bps: bw,
+            });
+        }
+
+        let mut overrides = BTreeMap::new();
+        overrides.insert(
+            "ing-1".into(),
+            ServiceIngressOverride {
+                qos: Some(ServiceQos::High),
+                ..Default::default()
+            },
+        );
+        topo.services.insert(
+            "multi-svc".into(),
+            ServiceSpec {
+                hosts: vec!["multi.example.com".into()],
+                ingress: ServiceIngressScope {
+                    overrides,
+                    ..Default::default()
+                },
+                qos: ServiceQos::Low,
+                egress: ServiceEgressTarget {
+                    node: "eg-1".into(),
+                    backend: "127.0.0.1:8080".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+
+        let mut pubkeys = HashMap::new();
+        for tag in ["ing-1", "relay-a", "relay-b", "eg-1"] {
+            pubkeys.insert(tag.into(), format!("pk-{tag}"));
+        }
+
+        let (rep, compiled) = compile_topology(&topo, "ctrl-pk", &pubkeys, &HashMap::new());
+        assert!(rep.valid, "errors: {:?}", rep.errors);
+
+        let ing_rule = &compiled["ing-1"].ingress.rules[0];
+        assert_eq!(ing_rule.qos, ServiceQos::High);
+        assert_eq!(ing_rule.next_peer, "relay-a");
+        assert_eq!(ing_rule.fallback_peers, vec!["relay-b".to_string()]);
+
+        // Both relay-a and relay-b receive relay rules for multi-svc
+        assert_eq!(compiled["relay-a"].relay.rules[0].next_peer, "eg-1");
+        assert_eq!(compiled["relay-b"].relay.rules[0].next_peer, "eg-1");
+
+        // Bandwidth caps propagated symmetrically to outbound and inbound tunnel peers
+        let ing_ra = compiled["ing-1"]
+            .peers
+            .iter()
+            .find(|p| p.peer_tag == "relay-a")
+            .unwrap();
+        assert_eq!(ing_ra.max_bandwidth_bps, Some(1_000_000));
+        let ra_ing = compiled["relay-a"]
+            .peers
+            .iter()
+            .find(|p| p.node_tag == "ing-1")
+            .unwrap();
+        assert_eq!(ra_ing.max_bandwidth_bps, Some(1_000_000));
     }
 }

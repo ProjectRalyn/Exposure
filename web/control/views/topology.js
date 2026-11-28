@@ -385,7 +385,8 @@ export function createTopologyView({ api, store, navigate }) {
       let lblText = link.mode === "tunnel" ? "tunnel ⇄" : isBidi ? "on-demand ⇄" : "on-demand";
       if (liveH) {
         const rtt = liveH.rtt_ms != null ? `${liveH.rtt_ms}ms` : "";
-        lblText = `${liveH.state}${rtt ? ` · ${rtt}` : ""}`;
+        const q = liveH.queued_requests > 0 ? ` · Q:${liveH.queued_requests}` : "";
+        lblText = `${liveH.state}${rtt ? ` · ${rtt}` : ""}${q}`;
       }
       const badgeW = Math.max(66, lblText.length * 6.5 + 14);
       const pill = document.createElementNS(ns, "rect");
@@ -673,6 +674,8 @@ export function createTopologyView({ api, store, navigate }) {
     const idx = state.selected.index;
     const link = store.spec.links?.[idx];
     if (!link) { state.selected = null; renderInspector(); return; }
+    const liveLink = findLiveLinkHealth(link);
+    const maxMbps = link.max_bandwidth_bps ? (link.max_bandwidth_bps / 125000).toFixed(2).replace(/\.?0+$/, "") : "";
     const renderEpList = (eps, kind) =>
       (eps || [])
         .map(
@@ -716,6 +719,14 @@ export function createTopologyView({ api, store, navigate }) {
             link.mode === "on-demand"
               ? `<label class="check-inline" style="margin-top:6px;"><input type="checkbox" id="lk-bidi" ${link.bidirectional ? "checked" : ""} /> Bidirectional (requires reverse endpoints)</label>`
               : `<label style="margin-top:6px;"><span>Expected Client IP/CIDR (optional)</span><input id="lk-exp-ip" value="${esc(link.expected_client_addr || "")}" placeholder="203.0.113.5" /></label>`
+          }
+          <label style="margin-top:6px;"><span>Max Bandwidth (Mbps, blank = unlimited)</span>
+            <input id="lk-max-bw" type="number" min="0" step="0.1" value="${esc(maxMbps)}" placeholder="Unlimited" />
+          </label>
+          ${
+            liveLink
+              ? `<div class="muted-sm" style="margin-top:6px;">Live: <strong>${esc(liveLink.state)}</strong>${liveLink.degraded_reason ? ` (${esc(liveLink.degraded_reason)})` : ""} · TX ${(liveLink.tx_bps / 125000).toFixed(2)} Mbps · Queued ${liveLink.queued_requests || 0}</div>`
+              : ""
           }
           <div class="btn-row" style="margin-top:8px;">
             <button type="button" id="lk-swap" class="btn sm">${esc(t("Reverse Direction"))}</button>
@@ -773,6 +784,14 @@ export function createTopologyView({ api, store, navigate }) {
     });
     el("lk-exp-ip")?.addEventListener("input", (ev) => {
       store.mutate((s) => { s.links[idx].expected_client_addr = ev.target.value.trim() || null; }, false);
+    });
+    el("lk-max-bw")?.addEventListener("input", (ev) => {
+      const mbps = Number(ev.target.value);
+      store.mutate((s) => {
+        s.links[idx].max_bandwidth_bps = ev.target.value.trim() && Number.isFinite(mbps) && mbps > 0
+          ? Math.round(mbps * 125000)
+          : null;
+      }, false);
     });
     el("lk-add-fwd")?.addEventListener("click", () => {
       store.mutate((s) => { s.links[idx].endpoints.push({ address: `${link.to}.internal:10802`, priority: 10, weight: 100 }); });

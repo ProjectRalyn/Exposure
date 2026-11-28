@@ -194,6 +194,16 @@ impl NodeRuntime {
             None
         };
 
+        let logger_for_link = Arc::clone(&logger);
+        link_manager
+            .set_alert_sink(Arc::new(move |msg| {
+                let l = Arc::clone(&logger_for_link);
+                tokio::spawn(async move {
+                    l.emit_alert("warning", msg).await;
+                });
+            }))
+            .await;
+
         let rt = Arc::new(Self {
             config_path,
             config: Arc::new(RwLock::new(config)),

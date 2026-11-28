@@ -3995,6 +3995,11 @@ async fn list_fingerprints(
                     .tls_ja3
                     .as_deref()
                     .map(|j| contains_ascii_icase(j, fpq))
+                    .unwrap_or(false)
+                || obs
+                    .quic_fp
+                    .as_deref()
+                    .map(|q| contains_ascii_icase(q, fpq))
                     .unwrap_or(false);
             let canvas_match = obs
                 .js_fp
@@ -4029,6 +4034,11 @@ async fn list_fingerprints(
                 || contains_ascii_icase(&obs.fp_hash, qs)
                 || obs
                     .tls_ja3
+                    .as_deref()
+                    .map(|v| contains_ascii_icase(v, qs))
+                    .unwrap_or(false)
+                || obs
+                    .quic_fp
                     .as_deref()
                     .map(|v| contains_ascii_icase(v, qs))
                     .unwrap_or(false)

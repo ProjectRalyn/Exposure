@@ -1,6 +1,6 @@
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
 use exposure_core::config::{NodeRoles, RelayConfig};
@@ -8,6 +8,7 @@ use exposure_core::protocol::{
     MAX_HEADER_FRAME_BYTES, MAX_TTL, ServiceStreamHeader, SpecialFrame, SpecialPayload, StreamKind,
     read_json_frame, read_json_frame_bounded, write_json_frame,
 };
+use exposure_core::routing::LinkHealthState;
 use exposure_core::{ExposureError, Result};
 use exposure_link::{IncomingMuxStream, LinkManager};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -23,6 +24,7 @@ const RELAY_COPY_TIMEOUT: Duration = Duration::from_secs(3600);
 const MAX_CONCURRENT_SERVICE_STREAMS: usize = 2048;
 const MAX_CONCURRENT_SPECIAL_STREAMS: usize = 256;
 const MAX_CONCURRENT_BOOTSTRAP_STREAMS: usize = 64;
+const OFFLOAD_WARN_COOLDOWN: Duration = Duration::from_secs(10);
 
 pub trait ServiceIo: AsyncRead + AsyncWrite + Unpin + Send + 'static {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> ServiceIo for T {}
@@ -55,6 +57,7 @@ pub struct Forwarder {
     service_sem: Arc<Semaphore>,
     special_sem: Arc<Semaphore>,
     bootstrap_sem: Arc<Semaphore>,
+    warn_cooldowns: Arc<DashMap<String, Instant>>,
 }
 
 impl Forwarder {
@@ -79,6 +82,7 @@ impl Forwarder {
             service_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_SERVICE_STREAMS)),
             special_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_SPECIAL_STREAMS)),
             bootstrap_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_BOOTSTRAP_STREAMS)),
+            warn_cooldowns: Arc::new(DashMap::new()),
         });
         (fwd, special_rx)
     }
@@ -88,12 +92,38 @@ impl Forwarder {
         *self.relay_cfg.write().await = relay_cfg;
     }
 
+    async fn emit_offload_warn(&self, key: &str, msg: String) {
+        let now = Instant::now();
+        let should_emit = match self.warn_cooldowns.get(key) {
+            Some(prev) => now.duration_since(*prev) >= OFFLOAD_WARN_COOLDOWN,
+            None => true,
+        };
+        if !should_emit {
+            return;
+        }
+        self.warn_cooldowns.insert(key.to_string(), now);
+        warn!("{msg}");
+        self.logger.emit_alert("warning", msg).await;
+    }
+
     /// Open a service stream to `next_peer`.
     /// If `next_peer` equals this node's own `node_tag` (or `"local"`), dispatches directly into
     /// local `EgressHandler` via an in-memory duplex pipe using the exact same ServiceTag + ACL path.
     pub async fn open_service_stream(
         &self,
         next_peer: &str,
+        header: ServiceStreamHeader,
+    ) -> Result<BoxedServiceIo> {
+        self.open_service_stream_with_fallbacks(next_peer, &[], header)
+            .await
+    }
+
+    /// Open a service stream to `next_peer` with optional `fallback_peers` for automatic
+    /// congestion/degraded offload across alternate mesh paths.
+    pub async fn open_service_stream_with_fallbacks(
+        &self,
+        next_peer: &str,
+        fallback_peers: &[String],
         header: ServiceStreamHeader,
     ) -> Result<BoxedServiceIo> {
         if next_peer == self.node_tag || next_peer.eq_ignore_ascii_case("local") {
@@ -117,12 +147,80 @@ impl Forwarder {
             return Ok(Box::pin(client_io));
         }
 
-        let mut stream = self
-            .link_manager
-            .open_stream_to_peer(next_peer, StreamKind::Service)
-            .await?;
-        write_json_frame(&mut stream, &header).await?;
-        Ok(Box::pin(stream))
+        let mut candidates = Vec::with_capacity(1 + fallback_peers.len());
+        candidates.push(next_peer.to_string());
+        for fb in fallback_peers {
+            if !fb.is_empty()
+                && !candidates.iter().any(|c| c == fb)
+                && !header.visited.iter().any(|v| v == fb)
+            {
+                candidates.push(fb.clone());
+            }
+        }
+
+        let ordered: Vec<String> = if candidates.len() <= 1 {
+            candidates
+        } else {
+            let mut scored = Vec::with_capacity(candidates.len());
+            for (idx, cand) in candidates.into_iter().enumerate() {
+                let (st, load) = self.link_manager.peer_health_and_load(&cand).await;
+                let st_rank = match st {
+                    LinkHealthState::Up => 0u8,
+                    LinkHealthState::Degraded => 1u8,
+                    LinkHealthState::Down => 2u8,
+                };
+                scored.push((idx, cand, st, st_rank, load));
+            }
+            let primary_status = scored[0].2;
+            let primary_congested = scored[0].4.congested;
+            let primary_tag = scored[0].1.clone();
+
+            scored.sort_by_key(|(idx, _, _, st_rank, load)| {
+                let util_milli = (load.utilization * 1000.0) as u64;
+                (*st_rank, load.queued_requests, util_milli, *idx)
+            });
+
+            if scored[0].1 != primary_tag && primary_status != LinkHealthState::Up {
+                let reason = if primary_congested {
+                    "bandwidth congestion"
+                } else {
+                    "degraded/down health"
+                };
+                self.emit_offload_warn(
+                    &format!("path_offload:{}:{}:{}->{}", self.node_tag, header.service_tag, primary_tag, scored[0].1),
+                    format!(
+                        "node {} service={} primary path peer={} is {} ({}); automatically offloading to fallback peer={}",
+                        self.node_tag, header.service_tag, primary_tag, primary_status, reason, scored[0].1
+                    ),
+                )
+                .await;
+            }
+            scored.into_iter().map(|(_, cand, _, _, _)| cand).collect()
+        };
+
+        let mut last_err = None;
+        for peer in ordered {
+            match self
+                .link_manager
+                .open_stream_to_peer_with_qos(&peer, StreamKind::Service, header.qos)
+                .await
+            {
+                Ok(mut stream) => {
+                    write_json_frame(&mut stream, &header).await?;
+                    return Ok(Box::pin(stream));
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                }
+            }
+        }
+
+        Err(last_err.unwrap_or_else(|| {
+            ExposureError::Link(format!(
+                "all candidate peers failed for service {}",
+                header.service_tag
+            ))
+        }))
     }
 
     /// Send a `SpecialFrame` along its Hop Table using `StreamKind::Special` (authenticated links only).
@@ -348,6 +446,9 @@ impl Forwarder {
         .await
         .map_err(|_| ExposureError::Protocol("service stream header read timed out".into()))??;
 
+        // Apply service QoS to the inbound stream so response bytes follow the same QoS scheduling.
+        stream.set_qos(header.qos);
+
         header.ttl = header.ttl.min(MAX_TTL);
         if header.ttl == 0 {
             let msg = format!(
@@ -382,19 +483,22 @@ impl Forwarder {
 
         // Otherwise relay according to local relay rules (`ServiceTag -> next_peer`).
         if roles.relay {
-            let next_peer = {
+            let relay_target = {
                 let relay = self.relay_cfg.read().await;
                 relay
                     .rules
                     .iter()
                     .find(|r| r.service_tag == header.service_tag)
-                    .map(|r| r.next_peer.clone())
+                    .map(|r| (r.next_peer.clone(), r.fallback_peers.clone(), r.qos))
             };
 
-            if let Some(peer) = next_peer {
+            if let Some((peer, fallbacks, rule_qos)) = relay_target {
                 header.ttl -= 1;
                 header.hop_count = header.hop_count.saturating_add(1);
-                let mut outbound = self.open_service_stream(&peer, header).await?;
+                header.qos = header.qos.max(rule_qos);
+                let mut outbound = self
+                    .open_service_stream_with_fallbacks(&peer, &fallbacks, header)
+                    .await?;
                 let _ = tokio::time::timeout(
                     RELAY_COPY_TIMEOUT,
                     tokio::io::copy_bidirectional(&mut stream, &mut outbound),

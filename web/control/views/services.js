@@ -314,6 +314,7 @@ export function createServicesView({ store, navigate }) {
                             ${effWaf ? `<span class="pill warn">W: ${esc(effWaf)}</span>` : ""}
                             ${!effBucket && !effAntibot && !effWaf && !effGuard ? `<span class="pill">${esc(t("(none)"))}</span>` : ""}
                             ${effGuard ? `<span class="pill warn">guard: ${esc(effGuard)}</span>` : ""}
+                            ${svc.qos && svc.qos !== "normal" ? `<span class="pill info">QoS: ${esc(svc.qos)}</span>` : ""}
                             ${svc.auto_tls ? `<span class="pill ok">Auto-TLS</span>` : ""}
                             ${(svc.cache?.enabled ?? igDefs.cache?.enabled) ? `<span class="pill info">Cache</span>` : ""}
                           </div>
@@ -671,6 +672,14 @@ export function createServicesView({ store, navigate }) {
                 <option value="pinned" ${draft.routing.mode === "pinned" ? "selected" : ""}>${esc(t("Pinned Custom Hop Paths"))}</option>
               </select>
             </label>
+            <label><span>Service QoS</span>
+              <select id="sd-qos">
+                <option value="low" ${draft.qos === "low" ? "selected" : ""}>low</option>
+                <option value="normal" ${!draft.qos || draft.qos === "normal" ? "selected" : ""}>normal</option>
+                <option value="high" ${draft.qos === "high" ? "selected" : ""}>high</option>
+                <option value="critical" ${draft.qos === "critical" ? "selected" : ""}>critical</option>
+              </select>
+            </label>
             ${
               draft.guard || guardNames.length
                 ? `<label><span>${esc(t("Guard Policy"))} (Legacy)</span>
@@ -779,6 +788,7 @@ export function createServicesView({ store, navigate }) {
       el("sd-antibot")?.addEventListener("change", (ev) => { draft.antibot = ev.target.value || null; });
       el("sd-waf")?.addEventListener("change", (ev) => { draft.waf = ev.target.value || null; });
       el("sd-guard")?.addEventListener("change", (ev) => { draft.guard = ev.target.value || null; });
+      el("sd-qos")?.addEventListener("change", (ev) => { draft.qos = ev.target.value || "normal"; });
       el("sd-route-mode")?.addEventListener("change", (ev) => {
         draft.routing.mode = ev.target.value;
         renderDrawerContent();

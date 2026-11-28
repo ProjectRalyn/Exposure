@@ -64,6 +64,8 @@ where
 pub struct FpServerExtras<'a> {
     pub tls_ja3: Option<&'a str>,
     pub tls_grease: bool,
+    pub quic_fp: Option<&'a str>,
+    pub tls_alpn_h3: bool,
     pub abuse_score: Option<u8>,
     pub abuse_country: Option<&'a str>,
     pub abuse_isp: Option<&'a str>,
@@ -1412,6 +1414,8 @@ impl NodeLogger {
             tls_alpn,
             tls_ja3: extras.tls_ja3.map(str::to_string),
             tls_grease: extras.tls_grease,
+            quic_fp: extras.quic_fp.map(str::to_string),
+            tls_alpn_h3: extras.tls_alpn_h3,
             abuse_score: extras.abuse_score,
             abuse_country: extras.abuse_country.map(str::to_string),
             abuse_isp: extras.abuse_isp.map(str::to_string),

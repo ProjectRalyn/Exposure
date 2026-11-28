@@ -9,6 +9,7 @@ const PROBE_LOSS_MAX_AGE: Duration = Duration::from_secs(60);
 #[derive(Debug, Clone)]
 pub struct EndpointProbeTracker {
     pub state: LinkHealthState,
+    pub congested: bool,
     pub last_rtt_ms: Option<u64>,
     pub consecutive_failures: u32,
     pub consecutive_successes: u32,
@@ -19,6 +20,7 @@ impl Default for EndpointProbeTracker {
     fn default() -> Self {
         Self {
             state: LinkHealthState::Up,
+            congested: false,
             last_rtt_ms: None,
             consecutive_failures: 0,
             consecutive_successes: 0,
@@ -28,6 +30,19 @@ impl Default for EndpointProbeTracker {
 }
 
 impl EndpointProbeTracker {
+    pub fn set_congested(&mut self, congested: bool) {
+        self.congested = congested;
+    }
+
+    pub fn effective_state(&self) -> LinkHealthState {
+        if self.state == LinkHealthState::Down {
+            LinkHealthState::Down
+        } else if self.congested || self.state == LinkHealthState::Degraded {
+            LinkHealthState::Degraded
+        } else {
+            LinkHealthState::Up
+        }
+    }
     pub fn record_success(&mut self, rtt_ms: u64, cfg: &ProbeConfig) {
         self.last_rtt_ms = Some(rtt_ms);
         self.consecutive_failures = 0;

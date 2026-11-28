@@ -967,17 +967,23 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
                     const ja3Line = obs.tls_ja3
                       ? `<div class="muted-sm">JA3: <span class="fp-code">${esc(obs.tls_ja3.slice(0, 12))}</span>${obs.tls_grease ? " · GREASE" : ""}</div>`
                       : "";
+                    const quicLine = obs.quic_fp || obs.tls_alpn_h3
+                      ? `<div class="muted-sm">${obs.tls_alpn_h3 ? `<span class="pill info">H3</span> ` : ""}${obs.quic_fp ? `QUIC: <span class="fp-code">${esc(obs.quic_fp)}</span>` : ""}</div>`
+                      : "";
+                    const protoBadge = js?.proto_mismatch
+                      ? `<span class="pill warn">${esc(t("Proto Mismatch"))}</span>`
+                      : "";
                     const geoBadge = obs.geo_country
                       ? `<span class="pill info">${esc(obs.geo_country)}${obs.geo_continent ? ` · ${esc(obs.geo_continent)}` : ""}</span>`
                       : "";
                     return `
                   <tr class="fp-table-row" data-fp-idx="${idx}">
                     <td><div><strong>${esc(ipPrimary)}</strong> ${geoBadge}</div><div class="muted-sm"><span class="fp-code">${esc(obs.ip_hmac)}</span></div></td>
-                    <td><div><span class="fp-code">${esc(obs.fp_hash)}</span> ${srcBadge}</div>${ja3Line}</td>
+                    <td><div><span class="fp-code">${esc(obs.fp_hash)}</span> ${srcBadge}</div>${ja3Line}${quicLine}</td>
                     <td><div><strong>${esc(obs.browser_family || "-")}</strong> · ${esc(obs.os_family || "-")}</div><div class="muted-sm">${esc(obs.device_type || "-")}</div></td>
                     <td><span class="muted-sm">${esc(jsSum)}</span></td>
                     <td><div><code>${esc(obs.service_tag)}</code></div><div class="muted-sm">${esc(obs.node_tag)}</div></td>
-                    <td><div style="display:flex;flex-wrap:wrap;gap:4px;"><span class="pill ${riskCls}">${esc(riskLbl)}</span>${abuseBadge}${webrtcBadge}</div></td>
+                    <td><div style="display:flex;flex-wrap:wrap;gap:4px;"><span class="pill ${riskCls}">${esc(riskLbl)}</span>${abuseBadge}${webrtcBadge}${protoBadge}</div></td>
                     <td><div><strong>${formatCompact(obs.request_count)}</strong></div><div class="muted-sm">${obs.challenge_count || 0} ch · ${obs.rate_limited_count || 0} 429</div></td>
                     <td>${esc(formatDateTime(obs.last_seen_ts))}</td>
                   </tr>`;
@@ -1069,7 +1075,7 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
               <div class="fp-kv"><div class="fp-kv-lbl">IP / GeoIP / HMAC</div><div class="fp-kv-val">${esc(obs.client_ip || obs.ip_prefix || "-")} ${obs.geo_country ? `<span class="pill info">${esc(obs.geo_country)}${obs.geo_continent ? ` · ${esc(obs.geo_continent)}` : ""}</span>` : ""}<br/><code>${esc(obs.ip_hmac)}</code></div></div>
               <div class="fp-kv"><div class="fp-kv-lbl">Route / Host</div><div class="fp-kv-val"><code>${esc(obs.service_tag)}</code> @ ${esc(obs.node_tag)}<br/><span class="muted-sm">${esc(obs.host || "-")}</span></div></div>
               <div class="fp-kv"><div class="fp-kv-lbl">${esc(t("Server Score"))}</div><div class="fp-kv-val"><strong>${Number(obs.suspicion_score) || 0}/100</strong> · bot:${obs.is_bot ? "yes" : "no"} · headless:${obs.is_headless ? "yes" : "no"}</div></div>
-              <div class="fp-kv"><div class="fp-kv-lbl">${esc(t("TLS JA3 / GREASE"))}</div><div class="fp-kv-val"><code>${esc(obs.tls_ja3 || "-")}</code><br/><span class="muted-sm">ciphers: ${Number(obs.tls_cipher_count) || 0} · GREASE: ${obs.tls_grease ? "yes" : "no"}</span></div></div>
+              <div class="fp-kv"><div class="fp-kv-lbl">${esc(t("TLS JA3 / GREASE"))}</div><div class="fp-kv-val">JA3: <code>${esc(obs.tls_ja3 || "-")}</code>${obs.quic_fp ? `<br/>QUIC: <code>${esc(obs.quic_fp)}</code>` : ""}<br/><span class="muted-sm">ciphers: ${Number(obs.tls_cipher_count) || 0} · GREASE: ${obs.tls_grease ? "yes" : "no"}${obs.tls_alpn_h3 ? " · ALPN h3" : ""}</span></div></div>
               <div class="fp-kv"><div class="fp-kv-lbl">${esc(t("AbuseIPDB Reputation"))}</div><div class="fp-kv-val">${abuseHtml}</div></div>
               <div class="fp-kv"><div class="fp-kv-lbl">Traffic</div><div class="fp-kv-val">${formatCompact(obs.request_count)} req · ${obs.challenge_count || 0} PoW · ${obs.rate_limited_count || 0} 429</div></div>
             </div>
@@ -1085,7 +1091,7 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
                 <div class="fp-kv"><div class="fp-kv-lbl">Screen &amp; Media Prefs</div><div class="fp-kv-val">${esc(js.screen || "-")} (avail ${esc(js.avail_screen || "-")}) · DPR ${esc(js.dpr || "1")}<br/><span class="muted-sm">${esc(js.media_prefs || "-")}</span></div></div>
                 <div class="fp-kv"><div class="fp-kv-lbl">Timezone &amp; Locale</div><div class="fp-kv-val">${esc(js.tz || "-")} (UTC offset ${Number(js.tz_offset) || 0}m)<br/><span class="muted-sm">intl: ${esc(js.intl_locale || "-")} · langs: ${esc(js.languages || js.lang || "-")}</span></div></div>
                 <div class="fp-kv"><div class="fp-kv-lbl">Hardware &amp; UA-CH</div><div class="fp-kv-val">${Number(js.cores) || 0} cores · ${Number(js.mem) || 0} GB · touch:${Number(js.touch) || 0} · plugins:${Number(js.plugins_count) || 0} · voices:${Number(js.speech_voices) || 0}<br/><span class="muted-sm">${esc(js.ua_brands || js.platform || "-")}</span></div></div>
-                <div class="fp-kv"><div class="fp-kv-lbl">Storage &amp; APIs / ${esc(t("Automation & Tamper Flags"))}</div><div class="fp-kv-val"><code>${esc(js.storage_flags || "-")}</code><br/><div style="margin-top:4px;">${tamperHtml}</div></div></div>
+                <div class="fp-kv"><div class="fp-kv-lbl">${esc(t("Transport Protocol"))} &amp; Storage / ${esc(t("Automation & Tamper Flags"))}</div><div class="fp-kv-val">proto: <code>${esc(js.next_hop_protocol || "-")}</code> ${js.proto_mismatch ? `<span class="pill warn">${esc(t("Proto Mismatch"))}</span>` : ""} · <code>${esc(js.storage_flags || "-")}</code><br/><div style="margin-top:4px;">${tamperHtml}</div></div></div>
               </div>`
                 : ""
             }`,

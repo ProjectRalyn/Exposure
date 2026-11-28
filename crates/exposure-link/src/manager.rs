@@ -2,10 +2,12 @@ use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
-use exposure_core::config::{LinkListenConfig, LinkMode, PeerConfig, ProbeConfig, TunnelDirection};
+use exposure_core::config::{
+    LinkListenConfig, LinkMode, PeerConfig, ProbeConfig, ServiceQos, TunnelDirection,
+};
 use exposure_core::crypto::{NodeKeyPair, pubkey_fingerprint_b64};
 use exposure_core::protocol::StreamKind;
 use exposure_core::routing::{LinkHealthState, select_endpoint};
@@ -18,15 +20,19 @@ use tracing::{debug, info, warn};
 use crate::handshake::{
     BootstrapAuthState, HandshakeOutcome, NonceReplayCache, client_hello, server_hello,
 };
-use crate::mux::{IncomingMuxStream, MuxSession, MuxStream};
+use crate::mux::{IncomingMuxStream, MuxSession};
 use crate::noise::NoiseStream;
 use crate::probe::EndpointProbeTracker;
+use crate::qos::{LinkLoadSnapshot, MuxStream, default_qos_for_stream_kind};
 use crate::transport::{TcpTransport, Transport};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_CONCURRENT_HANDSHAKES: usize = 256;
 const MAX_BOOTSTRAP_SESSIONS: usize = 128;
 const INBOUND_TUNNEL_TRACKER_KEY: &str = "inbound-tunnel";
+const WARN_COOLDOWN: Duration = Duration::from_secs(10);
+
+pub type LinkAlertSink = Arc<dyn Fn(String) + Send + Sync>;
 
 #[derive(Clone)]
 struct ActiveSession {
@@ -67,6 +73,10 @@ pub struct LinkManager {
     rr_ticket: AtomicU64,
     /// Generation counter to stop old outbound tunnel tasks on reload.
     tunnel_gen: Arc<AtomicU64>,
+    /// Optional alert callback (connected by `NodeRuntime` to `NodeLogger::emit_alert`).
+    alert_sink: Arc<RwLock<Option<LinkAlertSink>>>,
+    /// Per-key cooldown map to prevent warning/alert flooding on sustained congestion.
+    warn_cooldowns: Arc<DashMap<String, Instant>>,
 }
 
 fn is_inbound_tunnel(peer: &PeerConfig) -> bool {
@@ -164,7 +174,29 @@ impl LinkManager {
             incoming_rx: Arc::new(Mutex::new(Some(incoming_rx))),
             rr_ticket: AtomicU64::new(0),
             tunnel_gen: Arc::new(AtomicU64::new(0)),
+            alert_sink: Arc::new(RwLock::new(None)),
+            warn_cooldowns: Arc::new(DashMap::new()),
         })
+    }
+
+    pub async fn set_alert_sink(&self, sink: LinkAlertSink) {
+        *self.alert_sink.write().await = Some(sink);
+    }
+
+    async fn emit_rate_limited_warn(&self, key: &str, msg: String) {
+        let now = Instant::now();
+        let should_emit = match self.warn_cooldowns.get(key) {
+            Some(prev) => now.duration_since(*prev) >= WARN_COOLDOWN,
+            None => true,
+        };
+        if !should_emit {
+            return;
+        }
+        self.warn_cooldowns.insert(key.to_string(), now);
+        warn!("{msg}");
+        if let Some(sink) = self.alert_sink.read().await.clone() {
+            sink(msg);
+        }
     }
 
     pub fn local_tag(&self) -> &str {
@@ -270,6 +302,29 @@ impl LinkManager {
             sess.close().await;
         }
 
+        // Hot-update bandwidth caps and congestion thresholds on surviving sessions
+        let probe_now = self.probe_cfg.read().await.clone();
+        for entry in self.inbound_sessions.iter() {
+            let node_tag = entry.key();
+            let cap = peers
+                .iter()
+                .find(|p| p.node_tag == *node_tag)
+                .and_then(|p| p.effective_max_bandwidth_bps(None));
+            entry.session.set_max_bandwidth_bps(cap);
+            entry.session.update_probe_cfg(&probe_now);
+        }
+        for entry in self.outbound_sessions.iter() {
+            let addr = entry.key();
+            let cap = peers.iter().find_map(|p| {
+                p.endpoints
+                    .iter()
+                    .find(|e| e.address == *addr)
+                    .and_then(|ep| p.effective_max_bandwidth_bps(Some(ep)))
+            });
+            entry.session.set_max_bandwidth_bps(cap);
+            entry.session.update_probe_cfg(&probe_now);
+        }
+
         self.spawn_outbound_tunnels();
     }
 
@@ -367,6 +422,12 @@ impl LinkManager {
             "inbound link established"
         );
 
+        let inbound_cap = peers
+            .iter()
+            .find(|p| p.node_tag == outcome.remote_node_tag)
+            .and_then(|p| p.effective_max_bandwidth_bps(None));
+        let probe_cfg = self.probe_cfg.read().await.clone();
+
         let session = MuxSession::spawn(
             noise,
             yamux::Mode::Server,
@@ -377,6 +438,8 @@ impl LinkManager {
             outcome.bootstrap_pending,
             outcome.is_control,
             self.incoming_tx.clone(),
+            inbound_cap,
+            probe_cfg,
         );
 
         let active = ActiveSession {
@@ -457,14 +520,21 @@ impl LinkManager {
                 .unwrap_or(false);
 
             if !existing_alive {
+                let cap = peer
+                    .endpoints
+                    .iter()
+                    .find(|e| e.address == addr)
+                    .and_then(|ep| peer.effective_max_bandwidth_bps(Some(ep)))
+                    .or_else(|| peer.effective_max_bandwidth_bps(None));
                 match self
-                    .dial_endpoint(
+                    .dial_endpoint_with_limit(
                         &addr,
                         Some(&peer.node_tag),
                         peer.public_key.as_deref(),
                         peer.pubkey_fingerprint.as_deref(),
                         None,
                         false,
+                        cap,
                     )
                     .await
                 {
@@ -541,11 +611,25 @@ impl LinkManager {
                                 Some(session) => session.probe_rtt_ms(cfg2.timeout_ms).await,
                                 None => Err(ExposureError::Link("inbound tunnel disconnected".into())),
                             };
+                            let load = sess_opt.as_ref().map(|s| s.load_snapshot());
+                            let is_congested = load.as_ref().map(|l| l.congested).unwrap_or(false);
+                            if let Some(ref l) = load {
+                                if l.congested {
+                                    mgr2.emit_rate_limited_warn(
+                                        &format!("congestion:{}:{}", peer.peer_tag, INBOUND_TUNNEL_TRACKER_KEY),
+                                        format!(
+                                            "link peer={} endpoint=inbound-tunnel degraded due to bandwidth congestion (tx_bps={}, cap_bps={:?}, queued_requests={})",
+                                            peer.peer_tag, l.tx_bps, l.max_bandwidth_bps, l.queued_requests
+                                        ),
+                                    ).await;
+                                }
+                            }
                             let should_evict = {
                                 let mut tr = mgr2
                                     .probe_trackers
                                     .entry((peer.peer_tag.clone(), INBOUND_TUNNEL_TRACKER_KEY.to_string()))
                                     .or_default();
+                                tr.set_congested(is_congested);
                                 match res {
                                     Ok(rtt) => {
                                         tr.record_success(rtt, &cfg2);
@@ -603,11 +687,25 @@ impl LinkManager {
                                 Err(ExposureError::Link("tunnel disconnected".into()))
                             };
 
+                            let load = probed_sess.as_ref().map(|s| s.load_snapshot());
+                            let is_congested = load.as_ref().map(|l| l.congested).unwrap_or(false);
+                            if let Some(ref l) = load {
+                                if l.congested {
+                                    mgr2.emit_rate_limited_warn(
+                                        &format!("congestion:{}:{}", peer_tag, ep.address),
+                                        format!(
+                                            "link peer={} endpoint={} degraded due to bandwidth congestion (tx_bps={}, cap_bps={:?}, queued_requests={})",
+                                            peer_tag, ep.address, l.tx_bps, l.max_bandwidth_bps, l.queued_requests
+                                        ),
+                                    ).await;
+                                }
+                            }
                             let should_evict = {
                                 let mut tr = mgr2
                                     .probe_trackers
                                     .entry((peer_tag.clone(), ep.address.clone()))
                                     .or_default();
+                                tr.set_congested(is_congested);
                                 match res {
                                     Ok(rtt) => {
                                         tr.record_success(rtt, &cfg2);
@@ -648,6 +746,30 @@ impl LinkManager {
         bootstrap_proof: Option<(Vec<u8>, String)>,
         allow_unauthenticated: bool,
     ) -> Result<(MuxSession, HandshakeOutcome)> {
+        self.dial_endpoint_with_limit(
+            addr,
+            expected_node_tag,
+            expected_pubkey,
+            expected_fp,
+            bootstrap_proof,
+            allow_unauthenticated,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn dial_endpoint_with_limit(
+        &self,
+        addr: &str,
+        expected_node_tag: Option<&str>,
+        expected_pubkey: Option<&str>,
+        expected_fp: Option<&str>,
+        bootstrap_proof: Option<(Vec<u8>, String)>,
+        allow_unauthenticated: bool,
+        max_bandwidth_bps: Option<u64>,
+    ) -> Result<(MuxSession, HandshakeOutcome)> {
+        let probe_cfg = self.probe_cfg.read().await.clone();
         let fut = async {
             let raw = self.transport.connect(addr).await?;
             let mut noise = NoiseStream::handshake_initiator(raw).await?;
@@ -676,6 +798,8 @@ impl LinkManager {
                 outcome.bootstrap_pending,
                 false,
                 self.incoming_tx.clone(),
+                max_bandwidth_bps,
+                probe_cfg,
             );
             Ok((session, outcome))
         };
@@ -714,9 +838,124 @@ impl LinkManager {
         }
     }
 
-    /// Open a stream to a Peer Tag (used by the Forwarding Layer for service traffic).
-    /// Applies priority, weight, weight-0 backup, live probe health states, and automatic multi-endpoint failover.
+    /// Live health + load snapshot for an outbound endpoint combining probe tracker and active session congestion.
+    pub fn effective_endpoint_load(
+        &self,
+        peer_tag: &str,
+        addr: &str,
+    ) -> (LinkHealthState, LinkLoadSnapshot) {
+        let tracker = self
+            .probe_trackers
+            .get(&(peer_tag.to_string(), addr.to_string()))
+            .map(|t| (t.state, t.congested));
+        let (probe_state, tracker_congested) = tracker.unwrap_or((LinkHealthState::Up, false));
+        let live_load = self
+            .outbound_sessions
+            .get(addr)
+            .filter(|s| s.authenticated && !s.session.is_closed())
+            .map(|s| s.session.load_snapshot());
+        let load = live_load.unwrap_or_default();
+        let congested = load.congested || tracker_congested;
+        let state = if probe_state == LinkHealthState::Down {
+            LinkHealthState::Down
+        } else if congested || probe_state == LinkHealthState::Degraded {
+            LinkHealthState::Degraded
+        } else {
+            LinkHealthState::Up
+        };
+        (state, load)
+    }
+
+    /// Aggregate health + load snapshot for a peer (used by Forwarder for multi-path offload decisions).
+    pub async fn peer_health_and_load(&self, peer_tag: &str) -> (LinkHealthState, LinkLoadSnapshot) {
+        let peers = self.peers.read().await.clone();
+        let Some(peer) = peers
+            .iter()
+            .find(|p| p.peer_tag == peer_tag)
+            .or_else(|| peers.iter().find(|p| p.node_tag == peer_tag))
+            .cloned()
+        else {
+            return (LinkHealthState::Down, LinkLoadSnapshot::default());
+        };
+
+        if is_inbound_tunnel(&peer) {
+            let Some(sess) = self
+                .inbound_sessions
+                .get(&peer.node_tag)
+                .filter(|s| s.authenticated && !s.session.is_closed())
+                .map(|s| s.session.clone())
+            else {
+                return (LinkHealthState::Down, LinkLoadSnapshot::default());
+            };
+            let load = sess.load_snapshot();
+            let (probe_state, tracker_congested) = self
+                .probe_trackers
+                .get(&(
+                    peer.peer_tag.clone(),
+                    INBOUND_TUNNEL_TRACKER_KEY.to_string(),
+                ))
+                .map(|t| (t.state, t.congested))
+                .unwrap_or((LinkHealthState::Up, false));
+            let congested = load.congested || tracker_congested;
+            let state = if probe_state == LinkHealthState::Down {
+                LinkHealthState::Down
+            } else if congested || probe_state == LinkHealthState::Degraded {
+                LinkHealthState::Degraded
+            } else {
+                LinkHealthState::Up
+            };
+            return (state, load);
+        }
+
+        if peer.endpoints.is_empty() {
+            return (LinkHealthState::Down, LinkLoadSnapshot::default());
+        }
+
+        let mut best_state = LinkHealthState::Down;
+        let mut best_load: Option<LinkLoadSnapshot> = None;
+        for ep in &peer.endpoints {
+            let (st, ld) = self.effective_endpoint_load(&peer.peer_tag, &ep.address);
+            let rank_new = match st {
+                LinkHealthState::Up => 0,
+                LinkHealthState::Degraded => 1,
+                LinkHealthState::Down => 2,
+            };
+            let rank_old = match best_state {
+                LinkHealthState::Up => 0,
+                LinkHealthState::Degraded => 1,
+                LinkHealthState::Down => 2,
+            };
+            if best_load.is_none()
+                || rank_new < rank_old
+                || (rank_new == rank_old
+                    && (ld.queued_requests, (ld.utilization * 1000.0) as u64)
+                        < best_load
+                            .as_ref()
+                            .map(|b| (b.queued_requests, (b.utilization * 1000.0) as u64))
+                            .unwrap_or((usize::MAX, u64::MAX)))
+            {
+                best_state = st;
+                best_load = Some(ld);
+            }
+        }
+        (best_state, best_load.unwrap_or_default())
+    }
+
+    /// Open a stream to a Peer Tag using default QoS for `StreamKind`.
     pub async fn open_stream_to_peer(&self, peer_tag: &str, kind: StreamKind) -> Result<MuxStream> {
+        self.open_stream_to_peer_with_qos(peer_tag, kind, default_qos_for_stream_kind(kind))
+            .await
+    }
+
+    /// Open a stream to a Peer Tag with explicit QoS scheduling class.
+    /// Applies priority, weight, weight-0 backup, live probe + congestion health states,
+    /// automatic offload from degraded/congested endpoints, and multi-endpoint failover.
+    pub async fn open_stream_to_peer_with_qos(
+        &self,
+        peer_tag: &str,
+        kind: StreamKind,
+        qos: ServiceQos,
+    ) -> Result<MuxStream> {
         let peers = self.peers.read().await.clone();
         // Prioritize exact peer_tag match before falling back to node_tag match
         let peer = peers
@@ -737,7 +976,18 @@ impl LinkManager {
                     }
                     let sess = entry.session.clone();
                     drop(entry);
-                    return sess.open_stream(kind).await;
+                    let load = sess.load_snapshot();
+                    if load.congested {
+                        self.emit_rate_limited_warn(
+                            &format!("congestion:{}:{}", peer.peer_tag, INBOUND_TUNNEL_TRACKER_KEY),
+                            format!(
+                                "link peer={} endpoint=inbound-tunnel degraded due to bandwidth congestion (tx_bps={}, cap_bps={:?}, queued_requests={})",
+                                peer.peer_tag, load.tx_bps, load.max_bandwidth_bps, load.queued_requests
+                            ),
+                        )
+                        .await;
+                    }
+                    return sess.open_stream_with_qos(kind, qos).await;
                 }
             }
             return Err(ExposureError::Link(format!(
@@ -753,33 +1003,86 @@ impl LinkManager {
             )));
         }
 
-        // Build health map for this peer's endpoints
+        // Build health + load map for this peer's endpoints
         let mut health_map = HashMap::new();
+        let mut load_map: HashMap<String, LinkLoadSnapshot> = HashMap::new();
         for ep in &peer.endpoints {
-            let st = self
-                .probe_trackers
-                .get(&(peer.peer_tag.clone(), ep.address.clone()))
-                .map(|t| t.state)
-                .unwrap_or(LinkHealthState::Up);
+            let (st, ld) = self.effective_endpoint_load(&peer.peer_tag, &ep.address);
+            if ld.congested {
+                self.emit_rate_limited_warn(
+                    &format!("congestion:{}:{}", peer.peer_tag, ep.address),
+                    format!(
+                        "link peer={} endpoint={} degraded due to bandwidth congestion (tx_bps={}, cap_bps={:?}, queued_requests={})",
+                        peer.peer_tag, ep.address, ld.tx_bps, ld.max_bandwidth_bps, ld.queued_requests
+                    ),
+                )
+                .await;
+            }
             health_map.insert(ep.address.clone(), st);
+            load_map.insert(ep.address.clone(), ld);
         }
 
         let ticket = self.rr_ticket.fetch_add(1, Ordering::Relaxed);
         let mut ordered_addrs: Vec<String> = Vec::with_capacity(peer.endpoints.len());
-        if let Some(primary) = select_endpoint(&peer.endpoints, &health_map, ticket) {
+        let all_degraded_or_down = health_map.values().all(|&s| s != LinkHealthState::Up);
+
+        if all_degraded_or_down {
+            // When no UP endpoint remains, spread load across the least congested DEGRADED endpoints first.
+            let mut ranked = peer.endpoints.clone();
+            ranked.sort_by_key(|e| {
+                let st = health_map
+                    .get(&e.address)
+                    .copied()
+                    .unwrap_or(LinkHealthState::Up);
+                let ld = load_map.get(&e.address);
+                let down_rank = if st == LinkHealthState::Down { 1u8 } else { 0u8 };
+                let queued = ld.map(|l| l.queued_requests).unwrap_or(0);
+                let util = ld.map(|l| (l.utilization * 1000.0) as u64).unwrap_or(0);
+                (down_rank, queued, util, e.weight == 0, e.priority)
+            });
+            for ep in ranked {
+                if !ordered_addrs.contains(&ep.address) {
+                    ordered_addrs.push(ep.address);
+                }
+            }
+        } else if let Some(primary) = select_endpoint(&peer.endpoints, &health_map, ticket) {
+            if let Some(congested_ep) = peer.endpoints.iter().find(|e| {
+                e.address != primary.address
+                    && load_map.get(&e.address).map(|l| l.congested).unwrap_or(false)
+            }) {
+                self.emit_rate_limited_warn(
+                    &format!("offload:{}:{}->{}", peer.peer_tag, congested_ep.address, primary.address),
+                    format!(
+                        "link peer={} endpoint={} degraded due to bandwidth congestion; automatically offloading traffic to endpoint={}",
+                        peer.peer_tag, congested_ep.address, primary.address
+                    ),
+                )
+                .await;
+            }
             ordered_addrs.push(primary.address.clone());
-        }
-        let mut remaining = peer.endpoints.clone();
-        remaining.sort_by_key(|e| (e.weight == 0, e.priority));
-        for ep in remaining {
-            if !ordered_addrs.contains(&ep.address) {
-                ordered_addrs.push(ep.address);
+            let mut remaining = peer.endpoints.clone();
+            remaining.sort_by_key(|e| {
+                let st = health_map
+                    .get(&e.address)
+                    .copied()
+                    .unwrap_or(LinkHealthState::Up);
+                let st_rank = match st {
+                    LinkHealthState::Up => 0u8,
+                    LinkHealthState::Degraded => 1u8,
+                    LinkHealthState::Down => 2u8,
+                };
+                (st_rank, e.weight == 0, e.priority)
+            });
+            for ep in remaining {
+                if !ordered_addrs.contains(&ep.address) {
+                    ordered_addrs.push(ep.address);
+                }
             }
         }
 
         let mut last_err = None;
         for addr in ordered_addrs {
-            match self.open_stream_to_endpoint(&peer, &addr, kind).await {
+            match self.open_stream_to_endpoint(&peer, &addr, kind, qos).await {
                 Ok(stream) => return Ok(stream),
                 Err(e) => {
                     let cfg = self.probe_cfg.read().await.clone();
@@ -802,12 +1105,13 @@ impl LinkManager {
         peer: &PeerConfig,
         addr: &str,
         kind: StreamKind,
+        qos: ServiceQos,
     ) -> Result<MuxStream> {
         if let Some(entry) = self.outbound_sessions.get(addr) {
             if entry.authenticated && !entry.session.is_closed() {
                 let sess = entry.session.clone();
                 drop(entry);
-                if let Ok(stream) = sess.open_stream(kind).await {
+                if let Ok(stream) = sess.open_stream_with_qos(kind, qos).await {
                     return Ok(stream);
                 }
             }
@@ -826,20 +1130,23 @@ impl LinkManager {
             if entry.authenticated && !entry.session.is_closed() {
                 let sess = entry.session.clone();
                 drop(entry);
-                if let Ok(stream) = sess.open_stream(kind).await {
+                if let Ok(stream) = sess.open_stream_with_qos(kind, qos).await {
                     return Ok(stream);
                 }
             }
         }
 
+        let ep = peer.endpoints.iter().find(|e| e.address == addr);
+        let cap = peer.effective_max_bandwidth_bps(ep);
         let (session, outcome) = self
-            .dial_endpoint(
+            .dial_endpoint_with_limit(
                 addr,
                 Some(&peer.node_tag),
                 peer.public_key.as_deref(),
                 peer.pubkey_fingerprint.as_deref(),
                 None,
                 false,
+                cap,
             )
             .await?;
 
@@ -855,17 +1162,18 @@ impl LinkManager {
         ) {
             old.session.close().await;
         }
-        session.open_stream(kind).await
+        session.open_stream_with_qos(kind, qos).await
     }
 
     /// Open a stream to a target `node_tag` (used for Hop Table routing, including Control replies).
     pub async fn open_stream_to_node(&self, node_tag: &str, kind: StreamKind) -> Result<MuxStream> {
+        let qos = default_qos_for_stream_kind(kind);
         // Check authenticated inbound/registered sessions first
         if let Some(entry) = self.inbound_sessions.get(node_tag) {
             if entry.authenticated && !entry.session.is_closed() {
                 let sess = entry.session.clone();
                 drop(entry);
-                if let Ok(stream) = sess.open_stream(kind).await {
+                if let Ok(stream) = sess.open_stream_with_qos(kind, qos).await {
                     return Ok(stream);
                 }
             }
@@ -876,13 +1184,13 @@ impl LinkManager {
                 if !entry.session.is_closed() {
                     let sess = entry.session.clone();
                     drop(entry);
-                    if let Ok(stream) = sess.open_stream(StreamKind::Bootstrap).await {
+                    if let Ok(stream) = sess.open_stream_with_qos(StreamKind::Bootstrap, qos).await {
                         return Ok(stream);
                     }
                 }
             }
         }
-        self.open_stream_to_peer(node_tag, kind).await
+        self.open_stream_to_peer_with_qos(node_tag, kind, qos).await
     }
 
     /// Returns true if an active authenticated session exists directly for `node_tag` (even when `peers` is empty, e.g. Control).
@@ -935,31 +1243,45 @@ impl LinkManager {
         let mut out = Vec::new();
         for peer in peers {
             if is_inbound_tunnel(&peer) {
-                let (state, ep, rtt, loss) =
+                let mut load = LinkLoadSnapshot {
+                    max_bandwidth_bps: peer.effective_max_bandwidth_bps(None),
+                    ..Default::default()
+                };
+                let (state, ep, rtt, loss, probe_state, tracker_congested) =
                     if let Some(sess) = self.inbound_sessions.get(&peer.node_tag) {
                         let ep = sess.endpoint.clone();
                         let alive = sess.authenticated && !sess.session.is_closed();
+                        if alive {
+                            load = sess.session.load_snapshot();
+                        }
                         let tr = self
                             .probe_trackers
                             .get(&(
                                 peer.peer_tag.clone(),
                                 INBOUND_TUNNEL_TRACKER_KEY.to_string(),
                             ))
-                            .map(|t| (t.state, t.last_rtt_ms, t.loss_rate()));
+                            .map(|t| (t.state, t.congested, t.last_rtt_ms, t.loss_rate()));
                         match tr {
-                            Some((st, r, l)) => {
-                                (if alive { st } else { LinkHealthState::Down }, ep, r, l)
-                            }
-                            None => (
-                                if alive {
-                                    LinkHealthState::Up
-                                } else {
+                            Some((st, t_cong, r, l)) => {
+                                let eff = if !alive || st == LinkHealthState::Down {
                                     LinkHealthState::Down
-                                },
-                                ep,
-                                None,
-                                0.0,
-                            ),
+                                } else if load.congested || t_cong || st == LinkHealthState::Degraded {
+                                    LinkHealthState::Degraded
+                                } else {
+                                    LinkHealthState::Up
+                                };
+                                (eff, ep, r, l, st, t_cong)
+                            }
+                            None => {
+                                let eff = if !alive {
+                                    LinkHealthState::Down
+                                } else if load.congested {
+                                    LinkHealthState::Degraded
+                                } else {
+                                    LinkHealthState::Up
+                                };
+                                (eff, ep, None, 0.0, LinkHealthState::Up, false)
+                            }
                         }
                     } else {
                         (
@@ -967,8 +1289,23 @@ impl LinkManager {
                             INBOUND_TUNNEL_TRACKER_KEY.into(),
                             None,
                             1.0,
+                            LinkHealthState::Down,
+                            false,
                         )
                     };
+                let congested = load.congested || tracker_congested;
+                let degraded_reason = if state == LinkHealthState::Degraded {
+                    if congested {
+                        Some("bandwidth_congested".to_string())
+                    } else if probe_state == LinkHealthState::Degraded {
+                        Some("high_rtt_or_loss".to_string())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let default_cap = peer.effective_max_bandwidth_bps(None);
                 out.push(LinkStatusSnapshot {
                     node_tag: self.local_tag.clone(),
                     peer_tag: peer.peer_tag,
@@ -976,21 +1313,65 @@ impl LinkManager {
                     state,
                     rtt_ms: rtt,
                     loss_rate: loss,
+                    max_bandwidth_bps: load.max_bandwidth_bps.or(default_cap),
+                    tx_bps: load.tx_bps,
+                    rx_bps: load.rx_bps,
+                    active_streams: load.active_streams,
+                    queued_requests: load.queued_requests,
+                    congested,
+                    degraded_reason,
                 });
             } else {
-                for ep in peer.endpoints {
+                for ep in &peer.endpoints {
+                    let cap = peer.effective_max_bandwidth_bps(Some(ep));
+                    let mut load = LinkLoadSnapshot {
+                        max_bandwidth_bps: cap,
+                        ..Default::default()
+                    };
+                    if let Some(sess) = self.outbound_sessions.get(&ep.address) {
+                        if sess.authenticated && !sess.session.is_closed() {
+                            load = sess.session.load_snapshot();
+                        }
+                    }
                     let tr = self
                         .probe_trackers
                         .get(&(peer.peer_tag.clone(), ep.address.clone()))
-                        .map(|t| (t.state, t.last_rtt_ms, t.loss_rate()));
-                    let (state, rtt_ms, loss_rate) = tr.unwrap_or((LinkHealthState::Up, None, 0.0));
+                        .map(|t| (t.state, t.congested, t.last_rtt_ms, t.loss_rate()));
+                    let (probe_state, tracker_congested, rtt_ms, loss_rate) =
+                        tr.unwrap_or((LinkHealthState::Up, false, None, 0.0));
+                    let congested = load.congested || tracker_congested;
+                    let state = if probe_state == LinkHealthState::Down {
+                        LinkHealthState::Down
+                    } else if congested || probe_state == LinkHealthState::Degraded {
+                        LinkHealthState::Degraded
+                    } else {
+                        LinkHealthState::Up
+                    };
+                    let degraded_reason = if state == LinkHealthState::Degraded {
+                        if congested {
+                            Some("bandwidth_congested".to_string())
+                        } else if probe_state == LinkHealthState::Degraded {
+                            Some("high_rtt_or_loss".to_string())
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
                     out.push(LinkStatusSnapshot {
                         node_tag: self.local_tag.clone(),
                         peer_tag: peer.peer_tag.clone(),
-                        endpoint: ep.address,
+                        endpoint: ep.address.clone(),
                         state,
                         rtt_ms,
                         loss_rate,
+                        max_bandwidth_bps: load.max_bandwidth_bps.or(cap),
+                        tx_bps: load.tx_bps,
+                        rx_bps: load.rx_bps,
+                        active_streams: load.active_streams,
+                        queued_requests: load.queued_requests,
+                        congested,
+                        degraded_reason,
                     });
                 }
             }

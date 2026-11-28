@@ -1046,6 +1046,7 @@ impl GuardEngine {
             host,
             client_ip,
             is_tls,
+            tls_signal.map(|s| s.alpn_h3).unwrap_or(false),
             tls_signal,
             profile,
             clearance_secret,
@@ -1067,6 +1068,7 @@ impl GuardEngine {
         host: &str,
         client_ip: IpAddr,
         is_tls: bool,
+        h3_enabled: bool,
         tls_signal: Option<&ClientHelloSignal>,
         profile: Option<&GuardProfile>,
         clearance_secret: &str,
@@ -1272,6 +1274,11 @@ impl GuardEngine {
 
             req.fp.sanitize();
             req.fp.evaluate_webrtc_against_client_ip(client_ip);
+            let behind_proxy = headers.contains_key("x-forwarded-for")
+                || headers.contains_key("cf-ray")
+                || headers.contains_key("via");
+            req.fp
+                .evaluate_transport_consistency(is_tls, h3_enabled, behind_proxy);
             let is_headless = req.fp.detect_headless(ua);
             let fp_hash = req.fp.canonical_hash();
             let ttl = profile
@@ -1466,6 +1473,10 @@ impl GuardEngine {
             let fp_hash = if let Some(ref mut cfp) = req.client_fp {
                 cfp.sanitize();
                 cfp.evaluate_webrtc_against_client_ip(client_ip);
+                let behind_proxy = headers.contains_key("x-forwarded-for")
+                    || headers.contains_key("cf-ray")
+                    || headers.contains_key("via");
+                cfp.evaluate_transport_consistency(is_tls, h3_enabled, behind_proxy);
                 let is_headless = cfp.detect_headless(ua);
                 if block_headless && is_headless {
                     self.record_verify_failure(client_ip);
@@ -1836,11 +1847,17 @@ pub fn compute_server_suspicion_score_for_mode(
         }
     }
 
-    // Unforgeable TLS ClientHello consistency signals:
+    // Unforgeable TLS ClientHello / QUIC Initial consistency signals:
     // Applied when the client claims to be a browser (catching TLS-impersonating bots) or in `browser_only` mode.
     if let Some(sig) = tls {
+        let is_quic_or_h3 = sig.alpn_h3 || sig.quic_version.is_some();
         if claims_browser || browser_only {
-            if sig.cipher_count > 0 && sig.cipher_count < 4 {
+            if is_quic_or_h3 {
+                // TLS 1.3 over QUIC only defines 3 standard cipher suites (0x1301..0x1303).
+                if sig.cipher_count > 0 && sig.cipher_count < 2 {
+                    score += 20;
+                }
+            } else if sig.cipher_count > 0 && sig.cipher_count < 4 {
                 score += 20;
             }
             if !sig.has_alpn {
@@ -1852,7 +1869,14 @@ pub fn compute_server_suspicion_score_for_mode(
             if sig.extension_count > 0 && !sig.has_grease && sig.extension_count < 8 {
                 score += 15;
             }
-            if sig.has_alpn && !sig.alpn_h2 {
+            if sig.quic_version.is_some()
+                && sig.quic_tp_count > 0
+                && sig.quic_tp_count < 4
+                && !sig.quic_has_grease_tp
+            {
+                score += 15;
+            }
+            if sig.has_alpn && !sig.alpn_h2 && !sig.alpn_h3 {
                 score += 10;
             }
             let has_sec_ch_ua = headers
@@ -2144,6 +2168,7 @@ mod tests {
             "example.com",
             ip,
             true,
+            false,
             None,
             None,
             "sec",
@@ -2166,6 +2191,7 @@ mod tests {
             "example.com",
             ip,
             true,
+            false,
             None,
             None,
             "sec",
@@ -2969,9 +2995,11 @@ mod tests {
             extension_count: 14,
             has_alpn: true,
             alpn_h2: true,
+            alpn_h3: false,
             has_grease: true,
             supported_groups_count: 4,
             fingerprint: Some("deadbeef".into()),
+            ..Default::default()
         };
         let clean_score = compute_server_suspicion_score(&h, Some(&genuine_tls), Some(0));
         assert!(
@@ -2987,9 +3015,11 @@ mod tests {
             extension_count: 4,
             has_alpn: false,
             alpn_h2: false,
+            alpn_h3: false,
             has_grease: false,
             supported_groups_count: 1,
             fingerprint: Some("cafebabe".into()),
+            ..Default::default()
         };
         let mut spoof_h = h.clone();
         spoof_h.insert("sec-ch-ua-platform", "\"Linux\"".parse().unwrap());
@@ -2997,6 +3027,71 @@ mod tests {
         assert!(
             high_score >= 70,
             "spoofed TLS + AbuseIPDB 85 scored only {high_score}"
+        );
+    }
+
+    #[test]
+    fn h3_quic_scoring_does_not_penalize_three_tls13_ciphers_and_flags_minimal_quic_bot() {
+        let mut h = HeaderMap::new();
+        h.insert(
+            header::USER_AGENT,
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36"
+                .parse()
+                .unwrap(),
+        );
+        h.insert(
+            header::ACCEPT,
+            "text/html,application/xhtml+xml".parse().unwrap(),
+        );
+        h.insert(header::ACCEPT_LANGUAGE, "en-US,en;q=0.9".parse().unwrap());
+        h.insert("sec-fetch-mode", "navigate".parse().unwrap());
+        h.insert("sec-ch-ua", "\"Chromium\";v=\"130\"".parse().unwrap());
+        h.insert("sec-ch-ua-platform", "\"Windows\"".parse().unwrap());
+
+        // Real Chrome/Firefox over QUIC/H3 only advertises the 3 standard TLS 1.3 cipher suites.
+        let genuine_h3 = crate::tls::ClientHelloSignal {
+            sni: Some("app.example.com".into()),
+            tls_version: 0x0304,
+            cipher_count: 3,
+            extension_count: 14,
+            has_alpn: true,
+            alpn_h2: false,
+            alpn_h3: true,
+            has_grease: true,
+            supported_groups_count: 4,
+            fingerprint: Some("deadbeefh3".into()),
+            quic_version: Some(0x0000_0001),
+            quic_fingerprint: Some("q1_abcdef123456".into()),
+            quic_tp_count: 9,
+            quic_has_grease_tp: true,
+        };
+        assert_eq!(
+            compute_server_suspicion_score(&h, Some(&genuine_h3), Some(0)),
+            0,
+            "genuine H3 Chrome with 3 TLS 1.3 ciphers must score 0"
+        );
+
+        // Minimal QUIC bot impersonating Chrome/130 without QUIC GREASE TPs and tiny TP count.
+        let bot_h3 = crate::tls::ClientHelloSignal {
+            sni: Some("app.example.com".into()),
+            tls_version: 0x0304,
+            cipher_count: 1,
+            extension_count: 6,
+            has_alpn: true,
+            alpn_h2: false,
+            alpn_h3: true,
+            has_grease: false,
+            supported_groups_count: 2,
+            fingerprint: Some("botbeefh3".into()),
+            quic_version: Some(0x0000_0001),
+            quic_fingerprint: Some("q1_000000111111".into()),
+            quic_tp_count: 3,
+            quic_has_grease_tp: false,
+        };
+        let bot_score = compute_server_suspicion_score(&h, Some(&bot_h3), Some(0));
+        assert!(
+            bot_score >= 50,
+            "minimal QUIC bot impersonating Chrome should cross challenge threshold, got {bot_score}"
         );
     }
 }

@@ -594,16 +594,19 @@ mod tests {
                 address: "a:1".into(),
                 priority: 10,
                 weight: 70,
+                max_bandwidth_bps: None,
             },
             PeerEndpoint {
                 address: "b:1".into(),
                 priority: 10,
                 weight: 30,
+                max_bandwidth_bps: None,
             },
             PeerEndpoint {
                 address: "backup:1".into(),
                 priority: 1,
                 weight: 0,
+                max_bandwidth_bps: None,
             },
         ];
         let mut health = HashMap::new();

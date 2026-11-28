@@ -151,6 +151,9 @@ pub struct ServiceStreamHeader {
     /// Ed25519 signature by `origin_node_tag` authenticating origin identity to Egress ACLs.
     #[serde(default)]
     pub origin_signature: Option<String>,
+    /// Service QoS scheduling class propagated across hops.
+    #[serde(default)]
+    pub qos: crate::config::ServiceQos,
 }
 
 impl ServiceStreamHeader {

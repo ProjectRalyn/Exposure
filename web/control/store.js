@@ -551,6 +551,7 @@ export function defaultServiceSpec(egressNode = "") {
     },
     routing: { mode: "auto", pinned_paths: {} },
     auto_tls: false,
+    qos: "normal",
     enabled: true,
   };
 }
@@ -608,6 +609,7 @@ export function normalizeServiceSpec(raw) {
       pinned_paths,
     },
     auto_tls: Boolean(src.auto_tls),
+    qos: ["low", "normal", "high", "critical"].includes(src.qos) ? src.qos : "normal",
     enabled: src.enabled !== false,
   };
 }
@@ -704,6 +706,7 @@ export function normalizeNode(n) {
         listen_addr: l.listen_addr || "",
         tls: Boolean(l.tls),
         redirect_https: Boolean(l.redirect_https),
+        http3: Boolean(l.http3),
       }))
     : [];
   out.ingress.rules = Array.isArray(out.ingress.rules)
@@ -866,6 +869,7 @@ export function normalizeSpec(raw) {
         tunnel_direction: l.tunnel_direction || (l.mode === "tunnel" ? "outbound" : null),
         bidirectional: l.bidirectional ?? true,
         expected_client_addr: l.expected_client_addr || null,
+        max_bandwidth_bps: l.max_bandwidth_bps > 0 ? Number(l.max_bandwidth_bps) : null,
         endpoints: Array.isArray(l.endpoints) ? l.endpoints : [],
         reverse_endpoints: Array.isArray(l.reverse_endpoints) ? l.reverse_endpoints : [],
       }))
