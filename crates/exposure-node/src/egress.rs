@@ -39,6 +39,45 @@ const WS_IDLE_TIMEOUT: Duration = Duration::from_secs(3600);
 const ERROR_SNIPPET_MAX_BYTES: usize = 4096;
 const ERROR_SNIPPET_READ_TIMEOUT: Duration = Duration::from_millis(500);
 const ERROR_SUMMARY_MAX_CHARS: usize = 240;
+const BACKEND_POOL_IDLE_TTL: Duration = Duration::from_secs(60);
+const BACKEND_H1_POOL_MAX_IDLE: usize = 64;
+
+#[derive(Debug, Clone, Hash, PartialEq, Eq)]
+struct BackendPoolKey {
+    backend: String,
+    use_tls: bool,
+    protocol_kind: u8,
+    insecure_skip_verify: Option<bool>,
+    ca_cert_path: Option<String>,
+}
+
+impl BackendPoolKey {
+    fn from_svc(svc: &EgressServiceConfig, use_tls: bool) -> Self {
+        let protocol_kind = match svc.protocol {
+            BackendProtocol::Auto => 0,
+            BackendProtocol::Http1 => 1,
+            BackendProtocol::H2 => 2,
+        };
+        Self {
+            backend: svc.backend.clone(),
+            use_tls,
+            protocol_kind,
+            insecure_skip_verify: svc.insecure_skip_verify,
+            ca_cert_path: svc.ca_cert_path.clone(),
+        }
+    }
+}
+
+struct PooledH1Sender {
+    sender: hyper::client::conn::http1::SendRequest<ProxyBody>,
+    last_used: Instant,
+}
+
+#[derive(Clone)]
+struct PooledH2Sender {
+    sender: hyper::client::conn::http2::SendRequest<ProxyBody>,
+    last_used: Instant,
+}
 
 pub(crate) const RAY_ID_HEADER: &str = "x-ray-id";
 pub(crate) const INTERNAL_UPSTREAM_ERR_HEADER: &str = "x-edge-upstream-error";
@@ -390,6 +429,9 @@ pub struct EgressHandler {
     tls_client_configs: Arc<DashMap<(bool, Option<String>, bool), Arc<ClientConfig>>>,
     /// Multi-hop origin signature replay guard keyed by `(origin_node_tag, request_id) -> expires_at`.
     origin_replay_cache: Arc<DashMap<(String, String), i64>>,
+    /// Keepalive connection pools for upstream backends.
+    h1_pool: Arc<DashMap<BackendPoolKey, Arc<std::sync::Mutex<Vec<PooledH1Sender>>>>>,
+    h2_pool: Arc<DashMap<BackendPoolKey, PooledH2Sender>>,
 }
 
 impl EgressHandler {
@@ -415,6 +457,8 @@ impl EgressHandler {
             last_hc_run: Arc::new(DashMap::new()),
             tls_client_configs: Arc::new(DashMap::new()),
             origin_replay_cache: Arc::new(DashMap::new()),
+            h1_pool: Arc::new(DashMap::new()),
+            h2_pool: Arc::new(DashMap::new()),
         })
     }
 
@@ -429,6 +473,8 @@ impl EgressHandler {
         self.tls_client_configs.clear();
         self.local_health.clear();
         self.last_hc_run.clear();
+        self.h1_pool.clear();
+        self.h2_pool.clear();
     }
 
     pub(crate) async fn get_tls_client_config(
@@ -753,17 +799,42 @@ impl EgressHandler {
         error_html_tpl: Option<&str>,
     ) -> Response<ProxyBody> {
         let start = Instant::now();
-        let client_ip = hdr.client_ip.as_deref().unwrap_or("0.0.0.0");
+        let ray_id = req
+            .headers()
+            .get(RAY_ID_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| hdr.request_id.clone());
+        let client_ip_owned = req
+            .headers()
+            .get("x-real-ip")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| hdr.client_ip.clone())
+            .unwrap_or_else(|| "0.0.0.0".to_string());
+        let client_ip = client_ip_owned.as_str();
         let method_str = req.method().as_str().to_string();
-        let host_str = hdr
-            .sni
-            .clone()
+        let host_str = req
+            .headers()
+            .get("x-forwarded-host")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
             .or_else(|| {
                 req.headers()
                     .get(header::HOST)
                     .and_then(|v| v.to_str().ok())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
                     .map(str::to_string)
             })
+            .or_else(|| req.uri().authority().map(|a| a.to_string()))
+            .or_else(|| hdr.sni.clone())
             .unwrap_or_default();
         let path_str = req.uri().path().to_string();
         let query_opt = req.uri().query().map(str::to_string);
@@ -803,7 +874,7 @@ impl EgressHandler {
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
         let make_meta = |action: &'static str, protocol: &'static str| AccessLogMeta {
-            ray_id: Some(&hdr.request_id),
+            ray_id: Some(&ray_id),
             method: Some(&method_str),
             host: (!host_str.is_empty()).then_some(host_str.as_str()),
             path: Some(&path_str),
@@ -849,7 +920,7 @@ impl EgressHandler {
                 "The upstream backend failed local health checks.",
                 svc.effective_intercept_errors(),
                 error_html_tpl,
-                &hdr.request_id,
+                &ray_id,
                 &accept_enc,
                 Some(msg),
             );
@@ -863,167 +934,225 @@ impl EgressHandler {
             .unwrap_or_else(|| req.body().size_hint().lower());
 
         let timeout = Duration::from_millis(svc.timeout_ms.max(1000));
-        let tcp = match tokio::time::timeout(timeout, TcpStream::connect(&svc.backend)).await {
-            Ok(Ok(s)) => {
-                let _ = s.set_nodelay(true);
-                s
-            }
-            Ok(Err(e)) => {
-                let msg = format!(
-                    "egress backend connect failed service={} backend={}: {}",
-                    hdr.service_tag, svc.backend, e
-                );
-                if let Some(suppressed) = self
-                    .logger
-                    .should_log_warn(&format!("egress:conn_err:{}", hdr.service_tag))
-                {
-                    warn!(suppressed, "{msg}");
-                }
-                self.logger.emit_alert("error", msg.clone()).await;
-                self.logger
-                    .record_access_log(
-                        "egress",
-                        &hdr.service_tag,
-                        client_ip,
-                        502,
-                        start.elapsed().as_secs_f64() * 1000.0,
-                        req_bytes_in,
-                        0,
-                        false,
-                        false,
-                        false,
-                        Some(msg.clone()),
-                        None,
-                        None,
-                        None,
-                        false,
-                        make_meta("upstream_error", proto_hint),
-                    )
-                    .await;
-                return self.build_error_response(
-                    StatusCode::BAD_GATEWAY,
-                    "Bad Gateway",
-                    "Could not connect to the upstream server.",
-                    svc.effective_intercept_errors(),
-                    error_html_tpl,
-                    &hdr.request_id,
-                    &accept_enc,
-                    Some(&msg),
-                );
-            }
-            Err(_) => {
-                let msg = format!(
-                    "egress backend connect timeout service={} backend={}",
-                    hdr.service_tag, svc.backend
-                );
-                if let Some(suppressed) = self
-                    .logger
-                    .should_log_warn(&format!("egress:conn_to:{}", hdr.service_tag))
-                {
-                    warn!(suppressed, "{msg}");
-                }
-                self.logger.emit_alert("error", msg.clone()).await;
-                self.logger
-                    .record_access_log(
-                        "egress",
-                        &hdr.service_tag,
-                        client_ip,
-                        504,
-                        start.elapsed().as_secs_f64() * 1000.0,
-                        req_bytes_in,
-                        0,
-                        false,
-                        false,
-                        false,
-                        Some(msg.clone()),
-                        None,
-                        None,
-                        None,
-                        false,
-                        make_meta("upstream_error", proto_hint),
-                    )
-                    .await;
-                return self.build_error_response(
-                    StatusCode::GATEWAY_TIMEOUT,
-                    "Gateway Timeout",
-                    "The upstream server did not respond in time.",
-                    svc.effective_intercept_errors(),
-                    error_html_tpl,
-                    &hdr.request_id,
-                    &accept_enc,
-                    Some(&msg),
-                );
-            }
-        };
-
-        // Protocol label for the access log; refined once TLS ALPN negotiation has happened.
         let mut upstream_proto: &'static str = proto_hint;
-        let resp_res: std::result::Result<Response<ProxyBody>, (StatusCode, String)> = if backend_tls
-        {
-            match self.get_tls_client_config(svc, offer_h2_alpn).await {
-                Ok(tls_cfg) => {
-                    match tokio::time::timeout(timeout, connect_backend_tls(tcp, svc, &tls_cfg))
-                        .await
-                    {
-                        Ok(Ok(tls_stream)) => {
-                            let negotiated_h2 =
-                                tls_stream.get_ref().1.alpn_protocol() == Some(b"h2".as_slice());
-                            let actual_use_h2 = negotiated_h2 && !is_upgrade;
-                            upstream_proto = if is_upgrade {
-                                "WS"
-                            } else if actual_use_h2 {
-                                "HTTP/2"
-                            } else {
-                                "HTTP/1.1"
-                            };
-                            if svc.protocol == BackendProtocol::H2
-                                && !is_upgrade
-                                && !negotiated_h2
-                            {
-                                // `protocol: h2` is an explicit requirement; never downgrade it
-                                // silently (the pre-fix code sent h2 frames over an http/1.1
-                                // connection, which surfaced as an opaque upstream error).
-                                Err((
-                                    StatusCode::BAD_GATEWAY,
-                                    format!(
-                                        "backend {} did not negotiate h2 via ALPN although service protocol is h2",
-                                        svc.backend
-                                    ),
-                                ))
-                            } else {
-                                forward_http_stream(
-                                    tls_stream,
-                                    req,
-                                    actual_use_h2,
-                                    is_upgrade,
-                                    true,
-                                    &svc.backend,
-                                    timeout,
-                                )
-                                .await
-                            }
-                        }
-                        Ok(Err(e)) => Err((StatusCode::BAD_GATEWAY, e)),
-                        Err(_) => Err((
-                            StatusCode::GATEWAY_TIMEOUT,
-                            format!("tls handshake timeout with backend {}", svc.backend),
-                        )),
+        let pool_key = BackendPoolKey::from_svc(svc, backend_tls);
+
+        let mut req_opt = Some(req.map(|b| b.boxed()));
+        let mut pooled_res: Option<std::result::Result<Response<ProxyBody>, (StatusCode, String)>> =
+            None;
+
+        if !is_upgrade {
+            if backend_tls || h2c_upstream {
+                match self
+                    .try_send_pooled_h2(
+                        &pool_key,
+                        req_opt.take().unwrap(),
+                        backend_tls,
+                        &svc.backend,
+                        timeout,
+                    )
+                    .await
+                {
+                    Ok(res) => {
+                        upstream_proto = "HTTP/2";
+                        pooled_res = Some(res);
+                    }
+                    Err(returned_req) => {
+                        req_opt = Some(returned_req);
                     }
                 }
-                Err(e) => Err((StatusCode::BAD_GATEWAY, e)),
             }
-        } else {
-            forward_http_stream(
-                tcp,
-                req,
-                h2c_upstream,
-                is_upgrade,
-                false,
-                &svc.backend,
-                timeout,
-            )
-            .await
-        };
+            if pooled_res.is_none() && !h2c_upstream && svc.protocol != BackendProtocol::H2 {
+                match self
+                    .try_send_pooled_h1(
+                        &pool_key,
+                        req_opt.take().unwrap(),
+                        &svc.backend,
+                        timeout,
+                    )
+                    .await
+                {
+                    Ok(res) => {
+                        upstream_proto = "HTTP/1.1";
+                        pooled_res = Some(res);
+                    }
+                    Err(returned_req) => {
+                        req_opt = Some(returned_req);
+                    }
+                }
+            }
+        }
+
+        let resp_res: std::result::Result<Response<ProxyBody>, (StatusCode, String)> =
+            if let Some(res) = pooled_res {
+                res
+            } else {
+                let req = req_opt.take().unwrap();
+                let tcp = match tokio::time::timeout(timeout, TcpStream::connect(&svc.backend)).await
+                {
+                    Ok(Ok(s)) => {
+                        let _ = s.set_nodelay(true);
+                        s
+                    }
+                    Ok(Err(e)) => {
+                        let msg = format!(
+                            "egress backend connect failed service={} backend={}: {}",
+                            hdr.service_tag, svc.backend, e
+                        );
+                        if let Some(suppressed) = self
+                            .logger
+                            .should_log_warn(&format!("egress:conn_err:{}", hdr.service_tag))
+                        {
+                            warn!(suppressed, "{msg}");
+                        }
+                        self.logger.emit_alert("error", msg.clone()).await;
+                        self.logger
+                            .record_access_log(
+                                "egress",
+                                &hdr.service_tag,
+                                client_ip,
+                                502,
+                                start.elapsed().as_secs_f64() * 1000.0,
+                                req_bytes_in,
+                                0,
+                                false,
+                                false,
+                                false,
+                                Some(msg.clone()),
+                                None,
+                                None,
+                                None,
+                                false,
+                                make_meta("upstream_error", proto_hint),
+                            )
+                            .await;
+                        return self.build_error_response(
+                            StatusCode::BAD_GATEWAY,
+                            "Bad Gateway",
+                            "Could not connect to the upstream server.",
+                            svc.effective_intercept_errors(),
+                            error_html_tpl,
+                            &ray_id,
+                            &accept_enc,
+                            Some(&msg),
+                        );
+                    }
+                    Err(_) => {
+                        let msg = format!(
+                            "egress backend connect timeout service={} backend={}",
+                            hdr.service_tag, svc.backend
+                        );
+                        if let Some(suppressed) = self
+                            .logger
+                            .should_log_warn(&format!("egress:conn_to:{}", hdr.service_tag))
+                        {
+                            warn!(suppressed, "{msg}");
+                        }
+                        self.logger.emit_alert("error", msg.clone()).await;
+                        self.logger
+                            .record_access_log(
+                                "egress",
+                                &hdr.service_tag,
+                                client_ip,
+                                504,
+                                start.elapsed().as_secs_f64() * 1000.0,
+                                req_bytes_in,
+                                0,
+                                false,
+                                false,
+                                false,
+                                Some(msg.clone()),
+                                None,
+                                None,
+                                None,
+                                false,
+                                make_meta("upstream_error", proto_hint),
+                            )
+                            .await;
+                        return self.build_error_response(
+                            StatusCode::GATEWAY_TIMEOUT,
+                            "Gateway Timeout",
+                            "The upstream server did not respond in time.",
+                            svc.effective_intercept_errors(),
+                            error_html_tpl,
+                            &ray_id,
+                            &accept_enc,
+                            Some(&msg),
+                        );
+                    }
+                };
+
+                if backend_tls {
+                    match self.get_tls_client_config(svc, offer_h2_alpn).await {
+                        Ok(tls_cfg) => {
+                            match tokio::time::timeout(
+                                timeout,
+                                connect_backend_tls(tcp, svc, &tls_cfg),
+                            )
+                            .await
+                            {
+                                Ok(Ok(tls_stream)) => {
+                                    let negotiated_h2 = tls_stream.get_ref().1.alpn_protocol()
+                                        == Some(b"h2".as_slice());
+                                    let actual_use_h2 = negotiated_h2 && !is_upgrade;
+                                    upstream_proto = if is_upgrade {
+                                        "WS"
+                                    } else if actual_use_h2 {
+                                        "HTTP/2"
+                                    } else {
+                                        "HTTP/1.1"
+                                    };
+                                    if svc.protocol == BackendProtocol::H2
+                                        && !is_upgrade
+                                        && !negotiated_h2
+                                    {
+                                        // `protocol: h2` is an explicit requirement; never downgrade it
+                                        // silently (the pre-fix code sent h2 frames over an http/1.1
+                                        // connection, which surfaced as an opaque upstream error).
+                                        Err((
+                                            StatusCode::BAD_GATEWAY,
+                                            format!(
+                                                "backend {} did not negotiate h2 via ALPN although service protocol is h2",
+                                                svc.backend
+                                            ),
+                                        ))
+                                    } else {
+                                        self.forward_http_stream_pooled(
+                                            tls_stream,
+                                            req,
+                                            &pool_key,
+                                            actual_use_h2,
+                                            is_upgrade,
+                                            true,
+                                            &svc.backend,
+                                            timeout,
+                                        )
+                                        .await
+                                    }
+                                }
+                                Ok(Err(e)) => Err((StatusCode::BAD_GATEWAY, e)),
+                                Err(_) => Err((
+                                    StatusCode::GATEWAY_TIMEOUT,
+                                    format!("tls handshake timeout with backend {}", svc.backend),
+                                )),
+                            }
+                        }
+                        Err(e) => Err((StatusCode::BAD_GATEWAY, e)),
+                    }
+                } else {
+                    self.forward_http_stream_pooled(
+                        tcp,
+                        req,
+                        &pool_key,
+                        h2c_upstream,
+                        is_upgrade,
+                        false,
+                        &svc.backend,
+                        timeout,
+                    )
+                    .await
+                }
+            };
 
         let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
         match resp_res {
@@ -1042,12 +1171,12 @@ impl EgressHandler {
                             detail,
                             true,
                             error_html_tpl,
-                            &hdr.request_id,
+                            &ray_id,
                             &accept_enc,
                             Some(&err_summary),
                         );
                     } else {
-                        attach_ray_id_header(&mut rebuilt_resp, &hdr.request_id);
+                        attach_ray_id_header(&mut rebuilt_resp, &ray_id);
                         attach_internal_upstream_error(&mut rebuilt_resp, &err_summary);
                     }
                     (rebuilt_resp, Some(err_summary))
@@ -1124,7 +1253,7 @@ impl EgressHandler {
                     detail,
                     svc.effective_intercept_errors(),
                     error_html_tpl,
-                    &hdr.request_id,
+                    &ray_id,
                     &accept_enc,
                     Some(&err_msg),
                 )
@@ -1255,6 +1384,319 @@ pub(crate) fn normalize_request_for_http1<B>(req: &mut Request<B>) {
     }
 }
 
+fn prepare_h2_request<B>(req: &mut Request<B>, use_tls: bool, backend_addr: &str) {
+    *req.version_mut() = http::Version::HTTP_2;
+    strip_hop_by_hop_headers(req.headers_mut(), true, false);
+    let authority = req
+        .uri()
+        .authority()
+        .map(|a| a.to_string())
+        .or_else(|| {
+            req.headers()
+                .get(header::HOST)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| backend_addr.to_string());
+    let path_q = req
+        .uri()
+        .path_and_query()
+        .map(|pq| pq.as_str())
+        .unwrap_or("/");
+    let scheme = if use_tls { "https" } else { "http" };
+    if let Ok(new_uri) = format!("{scheme}://{authority}{path_q}").parse() {
+        *req.uri_mut() = new_uri;
+    }
+    req.headers_mut().remove(header::HOST);
+}
+
+fn prepare_h1_request<B>(req: &mut Request<B>, backend_addr: &str, is_upgrade: bool) {
+    *req.version_mut() = http::Version::HTTP_11;
+    normalize_request_for_http1(req);
+    if !req.headers().contains_key(header::HOST) {
+        if let Ok(hv) = backend_addr.parse() {
+            req.headers_mut().insert(header::HOST, hv);
+        }
+    }
+    strip_hop_by_hop_headers(req.headers_mut(), false, is_upgrade);
+}
+
+fn response_requests_close(resp: &Response<Incoming>) -> bool {
+    if resp.version() == http::Version::HTTP_10 {
+        return true;
+    }
+    resp.headers()
+        .get_all(header::CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|s| {
+            s.split(',')
+                .any(|tok| tok.trim().eq_ignore_ascii_case("close"))
+        })
+}
+
+impl EgressHandler {
+    async fn try_send_pooled_h2(
+        &self,
+        key: &BackendPoolKey,
+        mut req: Request<ProxyBody>,
+        use_tls: bool,
+        backend_addr: &str,
+        timeout: Duration,
+    ) -> std::result::Result<
+        std::result::Result<Response<ProxyBody>, (StatusCode, String)>,
+        Request<ProxyBody>,
+    > {
+        let mut sender = match self.h2_pool.get(key) {
+            Some(entry)
+                if !entry.sender.is_closed()
+                    && entry.last_used.elapsed() < BACKEND_POOL_IDLE_TTL =>
+            {
+                entry.sender.clone()
+            }
+            Some(_) => {
+                drop(self.h2_pool.remove(key));
+                return Err(req);
+            }
+            None => return Err(req),
+        };
+
+        if !matches!(
+            tokio::time::timeout(timeout, sender.ready()).await,
+            Ok(Ok(()))
+        ) {
+            self.h2_pool.remove(key);
+            return Err(req);
+        }
+
+        prepare_h2_request(&mut req, use_tls, backend_addr);
+        match tokio::time::timeout(timeout, sender.send_request(req)).await {
+            Ok(Ok(mut resp)) => {
+                strip_hop_by_hop_headers(resp.headers_mut(), true, false);
+                if let Some(mut entry) = self.h2_pool.get_mut(key) {
+                    entry.last_used = Instant::now();
+                }
+                Ok(Ok(resp.map(|b| b.boxed())))
+            }
+            Ok(Err(e)) => {
+                self.h2_pool.remove(key);
+                Ok(Err((StatusCode::BAD_GATEWAY, format!("h2 upstream error: {e}"))))
+            }
+            Err(_) => Ok(Err((
+                StatusCode::GATEWAY_TIMEOUT,
+                "h2 upstream timeout".into(),
+            ))),
+        }
+    }
+
+    async fn try_send_pooled_h1(
+        &self,
+        key: &BackendPoolKey,
+        mut req: Request<ProxyBody>,
+        backend_addr: &str,
+        timeout: Duration,
+    ) -> std::result::Result<
+        std::result::Result<Response<ProxyBody>, (StatusCode, String)>,
+        Request<ProxyBody>,
+    > {
+        loop {
+            let popped = {
+                let Some(bucket) = self.h1_pool.get(key) else {
+                    return Err(req);
+                };
+                let mut guard = bucket.lock().unwrap_or_else(|e| e.into_inner());
+                let mut found = None;
+                while let Some(item) = guard.pop() {
+                    if !item.sender.is_closed()
+                        && item.last_used.elapsed() < BACKEND_POOL_IDLE_TTL
+                    {
+                        found = Some(item.sender);
+                        break;
+                    }
+                }
+                found
+            };
+
+            let Some(mut sender) = popped else {
+                return Err(req);
+            };
+
+            if !matches!(
+                tokio::time::timeout(timeout, sender.ready()).await,
+                Ok(Ok(()))
+            ) {
+                continue;
+            }
+
+            prepare_h1_request(&mut req, backend_addr, false);
+            return match tokio::time::timeout(timeout, sender.send_request(req)).await {
+                Ok(Ok(mut resp)) => {
+                    let close = response_requests_close(&resp);
+                    strip_hop_by_hop_headers(resp.headers_mut(), false, false);
+                    if !close && !sender.is_closed() {
+                        self.push_h1_pool(key, sender);
+                    }
+                    Ok(Ok(resp.map(|b| b.boxed())))
+                }
+                Ok(Err(e)) => Ok(Err((
+                    StatusCode::BAD_GATEWAY,
+                    format!("http1 upstream error: {e}"),
+                ))),
+                Err(_) => Ok(Err((
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "http1 upstream timeout".into(),
+                ))),
+            };
+        }
+    }
+
+    fn push_h1_pool(
+        &self,
+        key: &BackendPoolKey,
+        sender: hyper::client::conn::http1::SendRequest<ProxyBody>,
+    ) {
+        let bucket = self
+            .h1_pool
+            .entry(key.clone())
+            .or_insert_with(|| Arc::new(std::sync::Mutex::new(Vec::new())))
+            .clone();
+        let mut guard = bucket.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|item| {
+            !item.sender.is_closed() && item.last_used.elapsed() < BACKEND_POOL_IDLE_TTL
+        });
+        if guard.len() < BACKEND_H1_POOL_MAX_IDLE {
+            guard.push(PooledH1Sender {
+                sender,
+                last_used: Instant::now(),
+            });
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn forward_http_stream_pooled<S>(
+        &self,
+        stream: S,
+        mut req: Request<ProxyBody>,
+        pool_key: &BackendPoolKey,
+        use_h2: bool,
+        is_upgrade: bool,
+        use_tls: bool,
+        backend_addr: &str,
+        timeout: Duration,
+    ) -> std::result::Result<Response<ProxyBody>, (StatusCode, String)>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        if use_h2 {
+            prepare_h2_request(&mut req, use_tls, backend_addr);
+            let hs = tokio::time::timeout(
+                timeout,
+                hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream)),
+            )
+            .await;
+            match hs {
+                Ok(Ok((mut sender, conn))) => {
+                    tokio::spawn(async move {
+                        let _ = conn.await;
+                    });
+                    self.h2_pool.insert(
+                        pool_key.clone(),
+                        PooledH2Sender {
+                            sender: sender.clone(),
+                            last_used: Instant::now(),
+                        },
+                    );
+                    match tokio::time::timeout(timeout, sender.send_request(req)).await {
+                        Ok(Ok(mut resp)) => {
+                            strip_hop_by_hop_headers(resp.headers_mut(), true, false);
+                            Ok(resp.map(|b| b.boxed()))
+                        }
+                        Ok(Err(e)) => {
+                            self.h2_pool.remove(pool_key);
+                            Err((StatusCode::BAD_GATEWAY, format!("h2 upstream error: {e}")))
+                        }
+                        Err(_) => Err((StatusCode::GATEWAY_TIMEOUT, "h2 upstream timeout".into())),
+                    }
+                }
+                Ok(Err(e)) => Err((StatusCode::BAD_GATEWAY, format!("h2 handshake failed: {e}"))),
+                Err(_) => Err((StatusCode::GATEWAY_TIMEOUT, "h2 handshake timeout".into())),
+            }
+        } else {
+            prepare_h1_request(&mut req, backend_addr, is_upgrade);
+            let client_upgrade = if is_upgrade {
+                Some(hyper::upgrade::on(&mut req))
+            } else {
+                None
+            };
+            let hs = tokio::time::timeout(
+                timeout,
+                hyper::client::conn::http1::Builder::new()
+                    .preserve_header_case(true)
+                    .handshake(TokioIo::new(stream)),
+            )
+            .await;
+            match hs {
+                Ok(Ok((mut sender, conn))) => {
+                    tokio::spawn(async move {
+                        let _ = conn.with_upgrades().await;
+                    });
+                    match tokio::time::timeout(timeout, sender.send_request(req)).await {
+                        Ok(Ok(mut resp)) => {
+                            if resp.status() == StatusCode::SWITCHING_PROTOCOLS {
+                                if let Some(in_upg) = client_upgrade {
+                                    let out_upg = hyper::upgrade::on(&mut resp);
+                                    tokio::spawn(async move {
+                                        if let Ok((u_in, u_out)) =
+                                            tokio::try_join!(in_upg, out_upg)
+                                        {
+                                            let mut io_in = TokioIo::new(u_in);
+                                            let mut io_out = TokioIo::new(u_out);
+                                            let _ = tokio::time::timeout(
+                                                WS_IDLE_TIMEOUT,
+                                                tokio::io::copy_bidirectional(
+                                                    &mut io_in,
+                                                    &mut io_out,
+                                                ),
+                                            )
+                                            .await;
+                                        }
+                                    });
+                                }
+                            } else {
+                                let close = response_requests_close(&resp);
+                                strip_hop_by_hop_headers(resp.headers_mut(), false, false);
+                                if !is_upgrade && !close && !sender.is_closed() {
+                                    self.push_h1_pool(pool_key, sender);
+                                }
+                            }
+                            Ok(resp.map(|b| b.boxed()))
+                        }
+                        Ok(Err(e)) => Err((
+                            StatusCode::BAD_GATEWAY,
+                            format!("http1 upstream error: {e}"),
+                        )),
+                        Err(_) => Err((
+                            StatusCode::GATEWAY_TIMEOUT,
+                            "http1 upstream timeout".into(),
+                        )),
+                    }
+                }
+                Ok(Err(e)) => Err((
+                    StatusCode::BAD_GATEWAY,
+                    format!("http1 handshake failed: {e}"),
+                )),
+                Err(_) => Err((
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "http1 handshake timeout".into(),
+                )),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 async fn forward_http_stream<S, B>(
     stream: S,
     mut req: Request<B>,
@@ -1708,5 +2150,159 @@ mod tests {
         assert!(body.contains("HTTP/2.0"), "expected HTTP/2 upstream: {body}");
         assert!(body.contains("/to-h2c-backend"), "{body}");
         assert!(body.contains("vhost.test"), "expected :authority vhost: {body}");
+    }
+
+    async fn spawn_counting_echo_backend(
+        h2: bool,
+    ) -> (std::net::SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_bg = Arc::clone(&accepts);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = listener.accept().await else {
+                    break;
+                };
+                accepts_bg.fetch_add(1, Ordering::Relaxed);
+                let svc = service_fn(|req: Request<Incoming>| async move {
+                    Ok::<_, std::convert::Infallible>(Response::new(full_body(format!(
+                        "{:?} {}",
+                        req.version(),
+                        req.uri()
+                    ))))
+                });
+                tokio::spawn(async move {
+                    if h2 {
+                        let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                            .serve_connection(TokioIo::new(tcp), svc)
+                            .await;
+                    } else {
+                        let _ = hyper::server::conn::http1::Builder::new()
+                            .serve_connection(TokioIo::new(tcp), svc)
+                            .await;
+                    }
+                });
+            }
+        });
+        (addr, accepts)
+    }
+
+    fn test_egress_handler(addr: std::net::SocketAddr, protocol: BackendProtocol) -> Arc<EgressHandler> {
+        let mut services = std::collections::BTreeMap::new();
+        services.insert(
+            "svc".to_string(),
+            EgressServiceConfig {
+                backend: addr.to_string(),
+                protocol,
+                tls: Some(false),
+                ca_cert_path: None,
+                insecure_skip_verify: None,
+                allow_from: vec!["ing".into()],
+                allow_any_origin: Some(true),
+                timeout_ms: 5000,
+                local_health_check: None,
+                intercept_errors: Some(false),
+            },
+        );
+        let dir = std::env::temp_dir().join(format!("exp-eg-pool-{}", uuid::Uuid::new_v4()));
+        let logger = NodeLogger::new(
+            "eg",
+            exposure_core::config::LoggerConfig {
+                hmac_key: exposure_core::crypto::generate_random_secret_hex(32),
+                segment: exposure_core::config::SegmentConfig {
+                    dir: dir.to_string_lossy().to_string(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        EgressHandler::new(
+            "eg",
+            EgressConfig {
+                services,
+                ..Default::default()
+            },
+            vec![],
+            logger,
+        )
+    }
+
+    #[tokio::test]
+    async fn backend_h1_pool_reuses_tcp_connection() {
+        use std::sync::atomic::Ordering;
+        let (addr, accepts) = spawn_counting_echo_backend(false).await;
+        let handler = test_egress_handler(addr, BackendProtocol::Http1);
+        let svc = handler.cfg.read().await.services.get("svc").unwrap().clone();
+        let key = BackendPoolKey::from_svc(&svc, false);
+        let timeout = Duration::from_secs(5);
+
+        // First request dials TCP and populates h1_pool.
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let req1 = Request::builder()
+            .uri("/one")
+            .body(Empty::<Bytes>::new().map_err(|never| match never {}).boxed())
+            .unwrap();
+        let resp1 = handler
+            .forward_http_stream_pooled(tcp, req1, &key, false, false, false, &svc.backend, timeout)
+            .await
+            .expect("first pooled h1 request");
+        assert_eq!(resp1.status(), StatusCode::OK);
+        let _ = resp1.into_body().collect().await.unwrap();
+
+        // Subsequent requests hit h1_pool without dialing a new TCP connection.
+        for path in ["/two", "/three"] {
+            let req = Request::builder()
+                .uri(path)
+                .body(Empty::<Bytes>::new().map_err(|never| match never {}).boxed())
+                .unwrap();
+            let res = handler
+                .try_send_pooled_h1(&key, req, &svc.backend, timeout)
+                .await
+                .expect("expected h1_pool hit");
+            let resp = res.expect("pooled h1 response");
+            assert_eq!(resp.status(), StatusCode::OK);
+            let _ = resp.into_body().collect().await.unwrap();
+        }
+        assert_eq!(accepts.load(Ordering::Relaxed), 1, "expected exactly 1 backend TCP accept");
+    }
+
+    #[tokio::test]
+    async fn backend_h2_pool_reuses_tcp_connection() {
+        use std::sync::atomic::Ordering;
+        let (addr, accepts) = spawn_counting_echo_backend(true).await;
+        let handler = test_egress_handler(addr, BackendProtocol::H2);
+        let svc = handler.cfg.read().await.services.get("svc").unwrap().clone();
+        let key = BackendPoolKey::from_svc(&svc, false);
+        let timeout = Duration::from_secs(5);
+
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let req1 = Request::builder()
+            .uri("/one")
+            .body(Empty::<Bytes>::new().map_err(|never| match never {}).boxed())
+            .unwrap();
+        let resp1 = handler
+            .forward_http_stream_pooled(tcp, req1, &key, true, false, false, &svc.backend, timeout)
+            .await
+            .expect("first pooled h2 request");
+        assert_eq!(resp1.status(), StatusCode::OK);
+        let _ = resp1.into_body().collect().await.unwrap();
+
+        for path in ["/two", "/three"] {
+            let req = Request::builder()
+                .uri(path)
+                .body(Empty::<Bytes>::new().map_err(|never| match never {}).boxed())
+                .unwrap();
+            let res = handler
+                .try_send_pooled_h2(&key, req, false, &svc.backend, timeout)
+                .await
+                .expect("expected h2_pool hit");
+            let resp = res.expect("pooled h2 response");
+            assert_eq!(resp.status(), StatusCode::OK);
+            let _ = resp.into_body().collect().await.unwrap();
+        }
+        assert_eq!(accepts.load(Ordering::Relaxed), 1, "expected exactly 1 backend TCP accept");
     }
 }

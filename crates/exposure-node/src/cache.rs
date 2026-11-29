@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -135,6 +135,7 @@ pub struct CacheStatsSnapshot {
 struct StoredItem {
     entry: Arc<CachedEntry>,
     lru_seq: u64,
+    last_used: AtomicU64,
 }
 
 struct CacheState {
@@ -142,7 +143,6 @@ struct CacheState {
     max_entries: usize,
     total_bytes: u64,
     total_entries: usize,
-    next_seq: u64,
     /// base_key -> (vary_signature -> StoredItem)
     buckets: HashMap<String, HashMap<String, StoredItem>>,
     /// Ordered LRU index: lru_seq -> (base_key, vary_signature)
@@ -156,16 +156,9 @@ impl CacheState {
             max_entries: max_entries.max(1),
             total_bytes: 0,
             total_entries: 0,
-            next_seq: 1,
             buckets: HashMap::new(),
             lru_index: BTreeMap::new(),
         }
-    }
-
-    fn alloc_seq(&mut self) -> u64 {
-        let s = self.next_seq;
-        self.next_seq = self.next_seq.wrapping_add(1).max(1);
-        s
     }
 
     fn remove_entry(&mut self, base_key: &str, vary_sig: &str) -> bool {
@@ -187,20 +180,36 @@ impl CacheState {
     }
 
     fn evict_one_lru(&mut self) -> bool {
-        let Some((&seq, _)) = self.lru_index.iter().next() else {
-            return false;
-        };
-        if let Some((base_key, vary_sig)) = self.lru_index.remove(&seq) {
+        while let Some((&seq, _)) = self.lru_index.iter().next() {
+            let Some((base_key, vary_sig)) = self.lru_index.remove(&seq) else {
+                continue;
+            };
+            let mut promote_to: Option<u64> = None;
+            let mut evicted = false;
             if let Some(variants) = self.buckets.get_mut(&base_key) {
-                if let Some(item) = variants.remove(&vary_sig) {
-                    self.total_bytes = self.total_bytes.saturating_sub(item.entry.size_bytes);
-                    self.total_entries = self.total_entries.saturating_sub(1);
+                if let Some(item) = variants.get_mut(&vary_sig) {
+                    let recent = item.last_used.load(Ordering::Relaxed);
+                    if recent > item.lru_seq {
+                        item.lru_seq = recent;
+                        promote_to = Some(recent);
+                    } else if let Some(removed) = variants.remove(&vary_sig) {
+                        self.total_bytes =
+                            self.total_bytes.saturating_sub(removed.entry.size_bytes);
+                        self.total_entries = self.total_entries.saturating_sub(1);
+                        evicted = true;
+                    }
                 }
                 if variants.is_empty() {
                     self.buckets.remove(&base_key);
                 }
             }
-            return true;
+            if let Some(new_seq) = promote_to {
+                self.lru_index.insert(new_seq, (base_key, vary_sig));
+                continue;
+            }
+            if evicted {
+                return true;
+            }
         }
         false
     }
@@ -228,7 +237,8 @@ impl CacheState {
 
 /// Thread-safe, memory-bounded, Vary-aware HTTP edge response cache for Ingress nodes.
 pub struct EdgeCache {
-    state: Mutex<CacheState>,
+    state: RwLock<CacheState>,
+    lru_clock: AtomicU64,
     hits: AtomicU64,
     misses: AtomicU64,
     stales: AtomicU64,
@@ -240,7 +250,8 @@ pub struct EdgeCache {
 impl EdgeCache {
     pub fn new(max_memory_bytes: u64, max_entries: usize) -> Self {
         Self {
-            state: Mutex::new(CacheState::new(max_memory_bytes, max_entries)),
+            state: RwLock::new(CacheState::new(max_memory_bytes, max_entries)),
+            lru_clock: AtomicU64::new(1),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             stales: AtomicU64::new(0),
@@ -250,8 +261,12 @@ impl EdgeCache {
         }
     }
 
+    fn alloc_seq(&self) -> u64 {
+        self.lru_clock.fetch_add(1, Ordering::Relaxed)
+    }
+
     pub fn reconfigure(&self, max_memory_bytes: u64, max_entries: usize, clear_existing: bool) {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
         st.max_memory_bytes = max_memory_bytes.max(1024);
         st.max_entries = max_entries.max(1);
         if clear_existing {
@@ -262,12 +277,12 @@ impl EdgeCache {
     }
 
     pub fn clear(&self) {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
         st.clear();
     }
 
     pub fn stats(&self) -> CacheStatsSnapshot {
-        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let st = self.state.read().unwrap_or_else(|e| e.into_inner());
         CacheStatsSnapshot {
             hits: self.hits.load(Ordering::Relaxed),
             misses: self.misses.load(Ordering::Relaxed),
@@ -327,45 +342,37 @@ impl EdgeCache {
         let force_revalidate = req_cc.no_cache || pragma_no_cache || req_cc.max_age == Some(0);
 
         let now = Instant::now();
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-
-        let mut matched_sig: Option<String> = None;
-        let mut expired_to_prune: Vec<String> = Vec::new();
-        if let Some(variants) = st.buckets.get(&base_key) {
-            for (sig, item) in variants {
-                if now >= item.entry.stale_until {
-                    expired_to_prune.push(sig.clone());
-                    continue;
-                }
-                let expected_sig = compute_vary_signature(&item.entry.vary_headers, req_headers);
-                if expected_sig == *sig {
-                    matched_sig = Some(sig.clone());
-                    break;
+        let (matched_entry, expired_to_prune) = {
+            let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+            let mut found: Option<Arc<CachedEntry>> = None;
+            let mut expired = Vec::new();
+            if let Some(variants) = st.buckets.get(&base_key) {
+                for (sig, item) in variants {
+                    if now >= item.entry.stale_until {
+                        expired.push(sig.clone());
+                        continue;
+                    }
+                    let expected_sig = compute_vary_signature(&item.entry.vary_headers, req_headers);
+                    if expected_sig == *sig {
+                        item.last_used.store(self.alloc_seq(), Ordering::Relaxed);
+                        found = Some(Arc::clone(&item.entry));
+                        break;
+                    }
                 }
             }
-        }
-        for dead in expired_to_prune {
-            st.remove_entry(&base_key, &dead);
+            (found, expired)
+        };
+
+        if !expired_to_prune.is_empty() {
+            let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
+            for dead in expired_to_prune {
+                st.remove_entry(&base_key, &dead);
+            }
         }
 
-        let Some(sig) = matched_sig else {
+        let Some(entry_arc) = matched_entry else {
             return CacheLookup::Miss { base_key };
         };
-
-        // Touch LRU sequence
-        let new_seq = st.alloc_seq();
-        let (entry_arc, old_seq) = {
-            let item = st
-                .buckets
-                .get_mut(&base_key)
-                .and_then(|v| v.get_mut(&sig))
-                .unwrap();
-            let old = item.lru_seq;
-            item.lru_seq = new_seq;
-            (Arc::clone(&item.entry), old)
-        };
-        st.lru_index.remove(&old_seq);
-        st.lru_index.insert(new_seq, (base_key.clone(), sig));
 
         if !force_revalidate && entry_arc.is_fresh(now) {
             CacheLookup::Hit {
@@ -504,7 +511,7 @@ impl EdgeCache {
             size_bytes,
         });
 
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
         if size_bytes > st.max_memory_bytes {
             return false;
         }
@@ -517,7 +524,7 @@ impl EdgeCache {
             if variants.len() >= MAX_VARIANTS_PER_KEY {
                 if let Some(oldest_sig) = variants
                     .iter()
-                    .min_by_key(|(_, item)| item.lru_seq)
+                    .min_by_key(|(_, item)| item.last_used.load(Ordering::Relaxed))
                     .map(|(k, _)| k.clone())
                 {
                     st.remove_entry(base_key, &oldest_sig);
@@ -527,12 +534,13 @@ impl EdgeCache {
         }
 
         st.enforce_limits(size_bytes, &self.evictions);
-        let seq = st.alloc_seq();
+        let seq = self.alloc_seq();
         st.buckets.entry(base_key.to_string()).or_default().insert(
             vary_signature.clone(),
             StoredItem {
                 entry,
                 lru_seq: seq,
+                last_used: AtomicU64::new(seq),
             },
         );
         st.lru_index
@@ -555,7 +563,7 @@ impl EdgeCache {
         if not_modified_headers.contains_key(header::SET_COOKIE)
             || parse_vary_headers(not_modified_headers).is_none()
         {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
             st.remove_entry(base_key, &old_entry.vary_signature);
             return None;
         }
@@ -577,7 +585,7 @@ impl EdgeCache {
             }
         }
         let Some(ttl_secs) = resolve_ttl_secs(policy, &merged_headers) else {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
             st.remove_entry(base_key, &old_entry.vary_signature);
             return None;
         };
@@ -608,8 +616,8 @@ impl EdgeCache {
             size_bytes: old_entry.size_bytes,
         });
 
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let new_seq = st.alloc_seq();
+        let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
+        let new_seq = self.alloc_seq();
         if let Some(item) = st
             .buckets
             .get_mut(base_key)
@@ -618,6 +626,7 @@ impl EdgeCache {
             let old_seq = item.lru_seq;
             item.entry = Arc::clone(&refreshed);
             item.lru_seq = new_seq;
+            item.last_used.store(new_seq, Ordering::Relaxed);
             st.lru_index.remove(&old_seq);
             st.lru_index.insert(
                 new_seq,

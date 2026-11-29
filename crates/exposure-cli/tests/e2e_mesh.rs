@@ -1729,3 +1729,154 @@ async fn e2e_bandwidth_congestion_degraded_offload_and_control_qos() {
 
     hog_task.abort();
 }
+
+#[tokio::test]
+async fn e2e_h1_to_h2_mesh_reuse_and_local_sni_isolation() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    let backend_accepts = Arc::new(AtomicUsize::new(0));
+    let backend_accepts_bg = Arc::clone(&backend_accepts);
+    let backend_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend_addr = backend_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = backend_listener.accept().await else {
+                break;
+            };
+            backend_accepts_bg.fetch_add(1, Ordering::Relaxed);
+            tokio::spawn(async move {
+                let svc = service_fn(|req: Request<Incoming>| async move {
+                    let host = req
+                        .headers()
+                        .get(http::header::HOST)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    let body = format!("host={host}:path={}", req.uri().path());
+                    Ok::<_, hyper::Error>(
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .body(Full::new(Bytes::from(body)))
+                            .unwrap(),
+                    )
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    let kp = NodeKeyPair::generate();
+    let hmac = generate_random_secret_hex(32);
+
+    let ing_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ing_addr = ing_listener.local_addr().unwrap();
+    drop(ing_listener);
+
+    let mut services = BTreeMap::new();
+    services.insert(
+        "local-web".into(),
+        EgressServiceConfig {
+            backend: backend_addr.to_string(),
+            protocol: BackendProtocol::Http1,
+            tls: Some(false),
+            ca_cert_path: None,
+            insecure_skip_verify: None,
+            allow_from: vec!["edge-local".into()],
+            allow_any_origin: Some(false),
+            timeout_ms: 5000,
+            local_health_check: None,
+            intercept_errors: Some(false),
+        },
+    );
+
+    let cfg = NodeConfig {
+        node_tag: "edge-local".into(),
+        identity_secret_key: kp.secret_key_b64(),
+        control_public_key: None,
+        control_link_public_key: None,
+        roles: NodeRoles {
+            ingress: true,
+            egress: true,
+            ..Default::default()
+        },
+        link_listener: None,
+        peers: vec![],
+        probe: ProbeConfig::default(),
+        default_ttl: 8,
+        maintainer_hops: vec![],
+        trusted_maintainers: vec![],
+        trusted_origins: vec![],
+        logger: temp_seg_cfg("h1-h2-reuse", &hmac),
+        ingress: IngressConfig {
+            listeners: vec![IngressListener {
+                listen_addr: ing_addr.to_string(),
+                tls: false,
+                redirect_https: false,
+                http3: false,
+            }],
+            rules: vec![IngressRule {
+                name: Some("r1".into()),
+                r#match: RuleMatch {
+                    host: Some("*.example.test".into()),
+                    ..Default::default()
+                },
+                service_tag: "local-web".into(),
+                next_peer: "local".into(),
+                fallback_peers: vec![],
+                qos: ServiceQos::Low,
+                intercept_errors: Some(false),
+                ..Default::default()
+            }],
+            clearance_secret: generate_random_secret_hex(32),
+            ..Default::default()
+        },
+        egress: EgressConfig {
+            services: services.into_iter().collect(),
+            ..Default::default()
+        },
+        relay: Default::default(),
+        maintainer: None,
+        bootstrap_tunnel_addr: None,
+        config_revision: String::new(),
+        config_sequence: 0,
+    };
+
+    let rt = NodeRuntime::new(cfg, None, None).await.expect("init local node");
+    rt.start().await.expect("start local node");
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    for (host, path) in [
+        ("alpha.example.test", "/one"),
+        ("beta.example.test", "/two"),
+        ("gamma.example.test", "/three"),
+    ] {
+        let mut s = TcpStream::connect(ing_addr).await.unwrap();
+        let raw_req = format!(
+            "GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
+        );
+        s.write_all(raw_req.as_bytes()).await.unwrap();
+        let mut buf = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), s.read_to_end(&mut buf))
+            .await
+            .expect("h1->h2->h1 response")
+            .unwrap();
+        let resp = String::from_utf8_lossy(&buf);
+        assert!(resp.contains("200 OK"), "unexpected status for {host}: {resp}");
+        assert!(
+            resp.contains(&format!("host={host}:path={path}")),
+            "host/path mismatch for {host}: {resp}"
+        );
+    }
+
+    assert_eq!(
+        backend_accepts.load(Ordering::Relaxed),
+        1,
+        "expected backend TCP connection to be reused across all 3 requests"
+    );
+    drop(rt);
+}

@@ -285,6 +285,18 @@ impl<'a> RequestLogCtx<'a> {
     }
 }
 
+#[derive(Debug, Clone, Hash, PartialEq, Eq)]
+struct MeshPoolKey {
+    next_peer: String,
+    service_tag: String,
+    qos_class: u8,
+}
+
+#[inline]
+fn is_local_mesh_peer(next_peer: &str, node_tag: &str) -> bool {
+    next_peer == node_tag || next_peer.eq_ignore_ascii_case("local")
+}
+
 pub struct IngressServer {
     node_tag: String,
     keypair: NodeKeyPair,
@@ -305,6 +317,7 @@ pub struct IngressServer {
     buffer_sem: Arc<Semaphore>,
     waf_body_sem: Arc<Semaphore>,
     per_ip_conns: Arc<DashMap<IpAddr, usize>>,
+    mesh_h2_pool: Arc<DashMap<MeshPoolKey, hyper::client::conn::http2::SendRequest<ProxyBody>>>,
 }
 
 impl IngressServer {
@@ -392,6 +405,7 @@ impl IngressServer {
             buffer_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_RESPONSE_BUFFERS)),
             waf_body_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_WAF_BODY_BUFFERS)),
             per_ip_conns: Arc::new(DashMap::new()),
+            mesh_h2_pool: Arc::new(DashMap::new()),
         })
     }
 
@@ -482,6 +496,7 @@ impl IngressServer {
         self.auto_ban
             .set_exempt_ips(build_exempt_matcher(&self.node_tag, &cfg.exempt_ips));
         self.abuseipdb.reconfigure(cfg.abuseipdb.clone()).await;
+        self.mesh_h2_pool.clear();
         self.geoip
             .update_config(cfg.geoip.clone(), self.logger.segment_dir().join("geoip"))
             .await;
@@ -3754,8 +3769,7 @@ impl IngressServer {
             sent_cache_revalidation = false;
         }
 
-        let use_h2_mesh =
-            matches!(req.version(), Version::HTTP_2 | Version::HTTP_3) && !is_upgrade;
+        let use_h2_mesh = !is_upgrade;
 
         // Strip untrusted client-supplied forwarding headers BEFORE injecting authoritative values.
         for h in [
@@ -3783,9 +3797,39 @@ impl IngressServer {
             "x-forwarded-proto",
             HeaderValue::from_static(if is_tls { "https" } else { "http" }),
         );
+        if let Ok(hv) = HeaderValue::from_str(&ray_id) {
+            req.headers_mut()
+                .insert(crate::egress::RAY_ID_HEADER, hv);
+        }
+        if let Some(sni) = auth_sni {
+            if let Ok(hv) = HeaderValue::from_str(sni) {
+                req.headers_mut().insert("x-forwarded-host", hv);
+            }
+        }
         if let Ok(hv) = HeaderValue::from_str(&host) {
             if !req.headers().contains_key(header::HOST) {
                 req.headers_mut().insert(header::HOST, hv);
+            }
+        }
+        if use_h2_mesh {
+            *req.version_mut() = Version::HTTP_2;
+            if req.uri().authority().is_none() {
+                let authority = req
+                    .headers()
+                    .get(header::HOST)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(host.as_str());
+                let path_q = req
+                    .uri()
+                    .path_and_query()
+                    .map(|pq| pq.as_str())
+                    .unwrap_or("/");
+                let scheme = if is_tls { "https" } else { "http" };
+                if let Ok(new_uri) = format!("{scheme}://{authority}{path_q}").parse() {
+                    *req.uri_mut() = new_uri;
+                }
             }
         }
 
@@ -3796,15 +3840,67 @@ impl IngressServer {
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or_else(|| req.body().size_hint().lower());
 
-        let request_id = ray_id.clone();
-        let now_ts = Utc::now().timestamp();
-        let origin_signing = ServiceStreamHeader::origin_signing_bytes(
-            &rule.service_tag,
-            &self.node_tag,
-            &request_id,
-            now_ts,
-        );
-        let origin_signature = Some(self.keypair.sign_b64(&origin_signing));
+        let mesh_key = MeshPoolKey {
+            next_peer: rule.next_peer.clone(),
+            service_tag: rule.service_tag.clone(),
+            qos_class: rule.qos as u8,
+        };
+
+        let mut req_opt = Some(req);
+        let mut pooled_mesh_res: Option<
+            std::result::Result<Response<ProxyBody>, (StatusCode, String)>,
+        > = None;
+        if use_h2_mesh {
+            let pooled_sender = self
+                .mesh_h2_pool
+                .get(&mesh_key)
+                .filter(|s| !s.is_closed())
+                .map(|s| s.clone());
+            if let Some(mut sender) = pooled_sender {
+                if matches!(
+                    tokio::time::timeout(MESH_PROXY_TIMEOUT, sender.ready()).await,
+                    Ok(Ok(()))
+                ) {
+                    let req = req_opt.take().unwrap();
+                    pooled_mesh_res = Some(
+                        match tokio::time::timeout(MESH_PROXY_TIMEOUT, sender.send_request(req))
+                            .await
+                        {
+                            Ok(Ok(resp)) => Ok(resp.map(|b| b.boxed())),
+                            Ok(Err(e)) => {
+                                self.mesh_h2_pool.remove(&mesh_key);
+                                Err((StatusCode::BAD_GATEWAY, format!("mesh h2 send: {e}")))
+                            }
+                            Err(_) => Err((
+                                StatusCode::GATEWAY_TIMEOUT,
+                                "mesh h2 request timed out".into(),
+                            )),
+                        },
+                    );
+                } else {
+                    self.mesh_h2_pool.remove(&mesh_key);
+                }
+            }
+        }
+
+        let proxy_res: std::result::Result<Response<ProxyBody>, (StatusCode, String)> =
+            if let Some(res) = pooled_mesh_res {
+                res
+            } else {
+                let mut req = req_opt.take().unwrap();
+                let request_id = ray_id.clone();
+                let now_ts = Utc::now().timestamp();
+                let origin_signature = if is_local_mesh_peer(&rule.next_peer, &self.node_tag) {
+                    None
+                } else {
+                    let origin_signing = ServiceStreamHeader::origin_signing_bytes(
+                        &rule.service_tag,
+                        &self.node_tag,
+                        &request_id,
+                        now_ts,
+                    );
+                    Some(self.keypair.sign_b64(&origin_signing))
+                };
 
         let stream_hdr = ServiceStreamHeader {
             service_tag: rule.service_tag.clone(),
@@ -3979,7 +4075,6 @@ impl IngressServer {
             }
         };
 
-        let proxy_res: std::result::Result<Response<ProxyBody>, (StatusCode, String)> =
             if use_h2_mesh {
                 *req.version_mut() = Version::HTTP_2;
                 match tokio::time::timeout(
@@ -3995,11 +4090,13 @@ impl IngressServer {
                         tokio::spawn(async move {
                             let _ = conn.await;
                         });
+                        self.mesh_h2_pool.insert(mesh_key.clone(), sender.clone());
                         match tokio::time::timeout(MESH_PROXY_TIMEOUT, sender.send_request(req))
                             .await
                         {
                             Ok(Ok(resp)) => Ok(resp.map(|b| b.boxed())),
                             Ok(Err(e)) => {
+                                self.mesh_h2_pool.remove(&mesh_key);
                                 Err((StatusCode::BAD_GATEWAY, format!("mesh h2 send: {e}")))
                             }
                             Err(_) => Err((
@@ -4081,7 +4178,8 @@ impl IngressServer {
                         "mesh http1 handshake timed out".into(),
                     )),
                 }
-            };
+            }
+        };
 
         let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
         match proxy_res {
@@ -7338,5 +7436,13 @@ mod tests {
         assert_ne!(qfp_c, qfp_a, "distinct TransportConfig should yield distinct quic_fp");
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn local_peer_detection_covers_self_tag_and_local_literal() {
+        assert!(is_local_mesh_peer("local", "edge-1"));
+        assert!(is_local_mesh_peer("LOCAL", "edge-1"));
+        assert!(is_local_mesh_peer("edge-1", "edge-1"));
+        assert!(!is_local_mesh_peer("relay-1", "edge-1"));
     }
 }
