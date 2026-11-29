@@ -411,6 +411,10 @@ pub struct SessionSummary {
     pub waf_category: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suspicion_score: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abuse_score: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_reason: Option<String>,
     #[serde(default = "default_repeat_one", skip_serializing_if = "is_repeat_one")]
     pub repeat_count: u32,
 }
@@ -452,6 +456,8 @@ impl Default for SessionSummary {
             waf_rule_id: None,
             waf_category: None,
             suspicion_score: None,
+            abuse_score: None,
+            block_reason: None,
             repeat_count: 1,
         }
     }
@@ -505,6 +511,7 @@ impl SessionSummary {
         sanitize_opt(&mut self.cache_status, 16);
         sanitize_opt(&mut self.tls_ja3, 32);
         sanitize_opt(&mut self.waf_category, 48);
+        sanitize_opt(&mut self.block_reason, 160);
         if self.repeat_count == 0 {
             self.repeat_count = 1;
         }
@@ -533,7 +540,8 @@ pub fn is_security_block_action(action: Option<&str>) -> bool {
                 | "evilpot"
                 | "evilpot_canary"
                 | "guard_reject"
-                | "abuseipdb"
+                | "abuse_block"
+                | "abuse_evilpot"
                 | "geo_block"
                 | "geo_evilpot"
         )
@@ -550,10 +558,12 @@ pub fn is_mitigated_record(rec: &SessionSummary) -> bool {
     match rec.action.as_deref() {
         Some(a) => {
             is_security_block_action(Some(a))
-                || matches!(a, "rate_limit" | "challenge" | "geo_challenge")
+                || matches!(
+                    a,
+                    "rate_limit" | "challenge" | "geo_challenge" | "abuse_challenge"
+                )
         }
-        // Legacy pre-`action` segment logs fallback
-        None => rec.status == 403 || rec.status == 429,
+        None => false,
     }
 }
 
@@ -564,7 +574,10 @@ pub fn is_cache_served_status(cache_status: Option<&str>) -> bool {
 
 /// Whether an access log `action` represents diverting traffic into Evilpot.
 pub fn is_evilpot_action(action: Option<&str>) -> bool {
-    matches!(action, Some("evilpot" | "evilpot_canary" | "geo_evilpot"))
+    matches!(
+        action,
+        Some("evilpot" | "evilpot_canary" | "geo_evilpot" | "abuse_evilpot")
+    )
 }
 
 /// Whether an access log `action` represents dropping a request via AutoBan.

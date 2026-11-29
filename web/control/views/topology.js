@@ -476,7 +476,7 @@ export function createTopologyView({ api, store, navigate }) {
           </div>
           <span class="topo-node-seq">${
             live
-              ? `<span class="rev-badge ${store.latestRevision && live.config_revision !== store.latestRevision ? "drift" : ""}">${esc(live.config_revision || `#${live.config_seq}`)}</span>`
+              ? `<span class="rev-badge ${store.latestRevision && live.config_revision !== store.latestRevision ? "drift" : ""}">${esc(live.config_revision || "—")}</span>`
               : "draft"
           }</span>
         </div>

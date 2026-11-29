@@ -295,6 +295,8 @@ impl MaintainerDb {
                     waf_rule_id INTEGER,
                     waf_category TEXT,
                     suspicion_score INTEGER,
+                    abuse_score INTEGER,
+                    block_reason TEXT,
                     repeat_count INTEGER NOT NULL DEFAULT 1
                 );
                 CREATE INDEX IF NOT EXISTS idx_access_ts ON access_logs(timestamp_ms DESC, id DESC);
@@ -476,6 +478,26 @@ impl MaintainerDb {
                         [],
                     )
                     .map_err(|e| ExposureError::Storage(format!("migrate tls_alpn_h3 column: {e}")))?;
+            }
+        }
+        {
+            let mut stmt = write_conn
+                .prepare("PRAGMA table_info(access_logs)")
+                .map_err(|e| ExposureError::Storage(e.to_string()))?;
+            let cols: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(1))
+                .map_err(|e| ExposureError::Storage(e.to_string()))?
+                .filter_map(|r| r.ok())
+                .collect();
+            if !cols.iter().any(|c| c == "abuse_score") {
+                write_conn
+                    .execute("ALTER TABLE access_logs ADD COLUMN abuse_score INTEGER", [])
+                    .map_err(|e| ExposureError::Storage(format!("migrate abuse_score column: {e}")))?;
+            }
+            if !cols.iter().any(|c| c == "block_reason") {
+                write_conn
+                    .execute("ALTER TABLE access_logs ADD COLUMN block_reason TEXT", [])
+                    .map_err(|e| ExposureError::Storage(format!("migrate block_reason column: {e}")))?;
             }
         }
 
@@ -670,11 +692,11 @@ impl MaintainerDb {
                             challenged, challenge_passed, error, device_type, browser_family,
                             os_family, client_fp_verified, ray_id, method, host, path, query,
                             protocol, scheme, user_agent, referer, action, cache_status, tls_ja3,
-                            waf_rule_id, waf_category, suspicion_score, repeat_count
+                            waf_rule_id, waf_category, suspicion_score, abuse_score, block_reason, repeat_count
                         ) VALUES (
                             ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
                             ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28,
-                            ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36
+                            ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38
                         )
                         ON CONFLICT(dedup_key) DO UPDATE SET
                             repeat_count = MAX(access_logs.repeat_count, excluded.repeat_count)",
@@ -730,6 +752,8 @@ impl MaintainerDb {
                         r.waf_rule_id.map(i64::from),
                         r.waf_category,
                         r.suspicion_score.map(i64::from),
+                        r.abuse_score.map(i64::from),
+                        r.block_reason,
                         i64::from(r.repeat_count.max(1)),
                     ])
                     .map_err(|e| ExposureError::Storage(e.to_string()))?;
@@ -2206,20 +2230,40 @@ impl MaintainerDb {
             }
             if let Some(act) = clean_opt_str(action.as_deref()) {
                 let al = act.to_ascii_lowercase();
-                if al == "blocked" {
-                    where_sql.push_str(
-                        " AND (rate_limited = 1 OR challenged = 1
-                            OR LOWER(COALESCE(action,'')) IN ('autoban','waf_block','evilpot','evilpot_canary','guard_reject','abuseipdb','geo_block','geo_evilpot','rate_limit','challenge','geo_challenge')
-                            OR (action IS NULL AND status IN (403, 429)))",
-                    );
-                } else if al == "allow" {
-                    where_sql.push_str(
-                        " AND (LOWER(COALESCE(action,'')) = 'allow'
-                            OR (action IS NULL AND rate_limited = 0 AND challenged = 0 AND status NOT IN (403, 429)))",
-                    );
-                } else {
-                    where_sql.push_str(" AND LOWER(COALESCE(action,'')) = ?");
-                    args.push(Value::Text(al));
+                match al.as_str() {
+                    "blocked" | "mitigated" => {
+                        where_sql.push_str(
+                            " AND (rate_limited = 1 OR challenged = 1
+                                OR LOWER(COALESCE(action,'')) IN ('autoban','waf_block','evilpot','evilpot_canary','guard_reject','abuse_block','abuse_challenge','abuse_evilpot','geo_block','geo_evilpot','rate_limit','challenge','geo_challenge'))",
+                        );
+                    }
+                    "abuseipdb" => {
+                        where_sql.push_str(
+                            " AND LOWER(COALESCE(action,'')) IN ('abuse_block','abuse_challenge','abuse_evilpot','abuse_monitor')",
+                        );
+                    }
+                    "challenge_all" => {
+                        where_sql.push_str(
+                            " AND (challenged = 1 OR LOWER(COALESCE(action,'')) IN ('challenge','geo_challenge','abuse_challenge'))",
+                        );
+                    }
+                    "cached" => {
+                        where_sql.push_str(
+                            " AND (cache_status IN ('HIT','STALE','REVALIDATED') OR LOWER(COALESCE(action,'')) IN ('cache_hit','cache_stale'))",
+                        );
+                    }
+                    "errors" => {
+                        where_sql.push_str(
+                            " AND status >= 500 AND LOWER(COALESCE(action,'')) NOT IN ('evilpot','evilpot_canary','geo_evilpot','abuse_evilpot')",
+                        );
+                    }
+                    "allow" => {
+                        where_sql.push_str(" AND LOWER(COALESCE(action,'')) = 'allow'");
+                    }
+                    _ => {
+                        where_sql.push_str(" AND LOWER(COALESCE(action,'')) = ?");
+                        args.push(Value::Text(al));
+                    }
                 }
             }
             if let Some(st) = clean_opt_str(status.as_deref()) {
@@ -2269,6 +2313,7 @@ impl MaintainerDb {
                     "LOWER(COALESCE(user_agent,'')) LIKE ? ESCAPE '\\'",
                     "LOWER(COALESCE(referer,'')) LIKE ? ESCAPE '\\'",
                     "LOWER(COALESCE(error,'')) LIKE ? ESCAPE '\\'",
+                    "LOWER(COALESCE(block_reason,'')) LIKE ? ESCAPE '\\'",
                     "LOWER(COALESCE(waf_category,'')) LIKE ? ESCAPE '\\'",
                     "CAST(COALESCE(waf_rule_id,'') AS TEXT) LIKE ? ESCAPE '\\'",
                     "LOWER(COALESCE(action,'')) LIKE ? ESCAPE '\\'",
@@ -2337,7 +2382,7 @@ impl MaintainerDb {
                         COALESCE(SUM(MAX(repeat_count, 1)), 0),
                         COALESCE(SUM(MAX(repeat_count - 1, 0)), 0),
                         COALESCE(SUM(CASE WHEN status >= 500
-                            AND LOWER(COALESCE(action, '')) NOT IN ('evilpot','evilpot_canary','geo_evilpot')
+                            AND LOWER(COALESCE(action, '')) NOT IN ('evilpot','evilpot_canary','geo_evilpot','abuse_evilpot')
                             THEN MAX(repeat_count, 1) ELSE 0 END), 0),
                         COALESCE(SUM(CASE WHEN cache_status IN ('HIT','STALE','REVALIDATED') THEN MAX(repeat_count, 1) ELSE 0 END), 0),
                         COUNT(DISTINCT ip_hmac),
@@ -2364,8 +2409,7 @@ impl MaintainerDb {
                 "{cte} SELECT COALESCE(SUM(MAX(repeat_count, 1)), 0)
                  FROM primary_rows
                  WHERE (rate_limited = 1 OR challenged = 1
-                      OR LOWER(COALESCE(action,'')) IN ('autoban','waf_block','evilpot','evilpot_canary','guard_reject','abuseipdb','geo_block','geo_evilpot','rate_limit','challenge','geo_challenge')
-                      OR (action IS NULL AND status IN (403, 429)))"
+                      OR LOWER(COALESCE(action,'')) IN ('autoban','waf_block','evilpot','evilpot_canary','guard_reject','abuse_block','abuse_challenge','abuse_evilpot','geo_block','geo_evilpot','rate_limit','challenge','geo_challenge'))"
             );
             let blocked_requests: i64 = conn
                 .query_row(&blocked_sql, rusqlite::params_from_iter(args.clone()), |r| r.get(0))
@@ -2413,10 +2457,9 @@ impl MaintainerDb {
                 "{cte} SELECT COALESCE(host,''), path,
                         COALESCE(SUM(MAX(repeat_count, 1)), 0) AS hits,
                         COALESCE(SUM(CASE WHEN (rate_limited = 1 OR challenged = 1
-                            OR LOWER(COALESCE(action,'')) IN ('autoban','waf_block','evilpot','evilpot_canary','guard_reject','abuseipdb','geo_block','geo_evilpot','rate_limit','challenge','geo_challenge')
-                            OR (action IS NULL AND status IN (403, 429))) THEN MAX(repeat_count, 1) ELSE 0 END), 0) AS blk,
+                            OR LOWER(COALESCE(action,'')) IN ('autoban','waf_block','evilpot','evilpot_canary','guard_reject','abuse_block','abuse_challenge','abuse_evilpot','geo_block','geo_evilpot','rate_limit','challenge','geo_challenge')) THEN MAX(repeat_count, 1) ELSE 0 END), 0) AS blk,
                         COALESCE(SUM(CASE WHEN status >= 500
-                            AND LOWER(COALESCE(action, '')) NOT IN ('evilpot','evilpot_canary','geo_evilpot')
+                            AND LOWER(COALESCE(action, '')) NOT IN ('evilpot','evilpot_canary','geo_evilpot','abuse_evilpot')
                             THEN MAX(repeat_count, 1) ELSE 0 END), 0) AS e5
                  FROM primary_rows
                  WHERE path IS NOT NULL AND path != ''
@@ -2453,7 +2496,7 @@ impl MaintainerDb {
                         challenged, challenge_passed, error, device_type, browser_family,
                         os_family, client_fp_verified, ray_id, method, host, path, query,
                         protocol, scheme, user_agent, referer, action, cache_status, tls_ja3,
-                        waf_rule_id, waf_category, suspicion_score, repeat_count,
+                        waf_rule_id, waf_category, suspicion_score, abuse_score, block_reason, repeat_count,
                         hop_count, ingress_ts_ms, first_ts_ms,
                         egress_node_tag, egress_status, egress_latency_ms, egress_protocol
                  FROM primary_rows
@@ -2500,15 +2543,17 @@ impl MaintainerDb {
                             waf_rule_id: r.get::<_, Option<i64>>(31)?.map(|v| v.clamp(0, u32::MAX as i64) as u32),
                             waf_category: r.get(32)?,
                             suspicion_score: r.get::<_, Option<i64>>(33)?.map(|v| v.clamp(0, 255) as u8),
-                            repeat_count: r.get::<_, i64>(34)?.clamp(1, u32::MAX as i64) as u32,
+                            abuse_score: r.get::<_, Option<i64>>(34)?.map(|v| v.clamp(0, 100) as u8),
+                            block_reason: r.get(35)?,
+                            repeat_count: r.get::<_, i64>(36)?.clamp(1, u32::MAX as i64) as u32,
                         };
-                        let hop_rows = r.get::<_, i64>(35)?.max(1) as u32;
-                        let ingress_ts_ms: Option<i64> = r.get(36)?;
-                        let first_ts_ms: Option<i64> = r.get(37)?;
-                        let egress_node_tag: Option<String> = r.get(38)?;
-                        let egress_status: Option<i64> = r.get(39)?;
-                        let egress_latency_ms: Option<f64> = r.get(40)?;
-                        let egress_protocol: Option<String> = r.get(41)?;
+                        let hop_rows = r.get::<_, i64>(37)?.max(1) as u32;
+                        let ingress_ts_ms: Option<i64> = r.get(38)?;
+                        let first_ts_ms: Option<i64> = r.get(39)?;
+                        let egress_node_tag: Option<String> = r.get(40)?;
+                        let egress_status: Option<i64> = r.get(41)?;
+                        let egress_latency_ms: Option<f64> = r.get(42)?;
+                        let egress_protocol: Option<String> = r.get(43)?;
 
                         // Only a real egress row is a second proxy hop. Any other row sharing the
                         // Ray ID (e.g. a folded repeat aggregate) must not inflate the hop count.
@@ -2590,6 +2635,7 @@ impl MaintainerDb {
         country: Option<String>,
         verified: Option<String>,
         risk: Option<String>,
+        sort: Option<String>,
         ip: Option<String>,
         ip_hmac: Option<String>,
         fp: Option<String>,
@@ -2606,6 +2652,7 @@ impl MaintainerDb {
             let country_f = clean_opt_str(country.as_deref()).map(|s| s.to_ascii_uppercase());
             let verified_f = clean_opt_str(verified.as_deref()).unwrap_or_else(|| "all".into()).to_ascii_lowercase();
             let risk_f = clean_opt_str(risk.as_deref()).unwrap_or_else(|| "all".into()).to_ascii_lowercase();
+            let sort_f = clean_opt_str(sort.as_deref()).unwrap_or_else(|| "last_seen".into()).to_ascii_lowercase();
             let ip_f = clean_opt_str(ip.as_deref()).map(|s| s.to_ascii_lowercase());
             let fp_f = clean_opt_str(fp.as_deref()).map(|s| s.to_ascii_lowercase());
             let q_f = clean_opt_str(q.as_deref()).map(|s| s.to_ascii_lowercase());
@@ -2716,6 +2763,8 @@ impl MaintainerDb {
             let mut pow_count = 0usize;
             let mut bot_count = 0usize;
             let mut headless_count = 0usize;
+            let mut high_abuse_count = 0usize;
+            let mut tor_count = 0usize;
             let mut webrtc_leak_count = 0usize;
             let mut webrtc_lan_leak_count = 0usize;
             let mut device_counts: BTreeMap<String, u64> = BTreeMap::new();
@@ -2727,6 +2776,8 @@ impl MaintainerDb {
                 match risk_f.as_str() {
                     "bot" if !obs.is_bot => continue,
                     "headless" if !obs.is_headless => continue,
+                    "high_abuse" if obs.abuse_score.unwrap_or(0) < 75 => continue,
+                    "tor" if !obs.abuse_is_tor => continue,
                     "webrtc_leak"
                         if !obs
                             .js_fp
@@ -2821,6 +2872,12 @@ impl MaintainerDb {
                 if obs.is_headless {
                     headless_count += 1;
                 }
+                if obs.abuse_score.unwrap_or(0) >= 75 {
+                    high_abuse_count += 1;
+                }
+                if obs.abuse_is_tor {
+                    tor_count += 1;
+                }
                 if let Some(ref js) = obs.js_fp {
                     if js.webrtc_ip_mismatch {
                         webrtc_leak_count += 1;
@@ -2839,6 +2896,31 @@ impl MaintainerDb {
                     *os_counts.entry(obs.os_family.clone()).or_insert(0) += 1;
                 }
                 matched.push(obs);
+            }
+
+            match sort_f.as_str() {
+                "suspicion" => matched.sort_by(|a, b| {
+                    b.suspicion_score
+                        .cmp(&a.suspicion_score)
+                        .then_with(|| b.last_seen_ts.cmp(&a.last_seen_ts))
+                }),
+                "abuse" => matched.sort_by(|a, b| {
+                    b.abuse_score
+                        .unwrap_or(0)
+                        .cmp(&a.abuse_score.unwrap_or(0))
+                        .then_with(|| b.last_seen_ts.cmp(&a.last_seen_ts))
+                }),
+                "requests" => matched.sort_by(|a, b| {
+                    b.request_count
+                        .cmp(&a.request_count)
+                        .then_with(|| b.last_seen_ts.cmp(&a.last_seen_ts))
+                }),
+                "anomalies" => matched.sort_by(|a, b| {
+                    (b.rate_limited_count + b.challenge_count)
+                        .cmp(&(a.rate_limited_count + a.challenge_count))
+                        .then_with(|| b.last_seen_ts.cmp(&a.last_seen_ts))
+                }),
+                _ => {}
             }
 
             let total_matched = matched.len();
@@ -2860,6 +2942,8 @@ impl MaintainerDb {
                     "pow_count": pow_count,
                     "bots": bot_count,
                     "headless": headless_count,
+                    "high_abuse": high_abuse_count,
+                    "tor_count": tor_count,
                     "webrtc_leaks": webrtc_leak_count,
                     "webrtc_lan_leaks": webrtc_lan_leak_count,
                 },

@@ -92,6 +92,8 @@ pub struct AccessLogMeta<'a> {
     pub waf_rule_id: Option<u32>,
     pub waf_category: Option<&'a str>,
     pub suspicion_score: Option<u8>,
+    pub abuse_score: Option<u8>,
+    pub block_reason: Option<&'a str>,
     pub client_country: Option<&'a str>,
 }
 
@@ -107,7 +109,7 @@ impl LogPriority {
         if status >= 500
             || matches!(
                 action,
-                Some("evilpot" | "evilpot_canary" | "geo_evilpot" | "upstream_error")
+                Some("evilpot" | "evilpot_canary" | "geo_evilpot" | "abuse_evilpot" | "upstream_error")
             )
         {
             return Self::High;
@@ -120,7 +122,8 @@ impl LogPriority {
                         | "unmatched"
                         | "waf_block"
                         | "guard_reject"
-                        | "abuseipdb"
+                        | "abuse_block"
+                        | "abuse_challenge"
                         | "geo_block"
                         | "geo_challenge"
                         | "challenge"
@@ -1033,6 +1036,8 @@ impl NodeLogger {
                     waf_rule_id: meta.waf_rule_id,
                     waf_category: meta.waf_category.map(str::to_string),
                     suspicion_score: meta.suspicion_score,
+                    abuse_score: meta.abuse_score,
+                    block_reason: meta.block_reason.map(str::to_string),
                     repeat_count: 1,
                 };
                 rec.sanitize();

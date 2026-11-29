@@ -279,6 +279,7 @@ impl<'a> RequestLogCtx<'a> {
             waf_category,
             suspicion_score: self.suspicion_score,
             client_country: self.client_country,
+            ..Default::default()
         }
     }
 }
@@ -1332,6 +1333,7 @@ impl IngressServer {
                     waf_category: Some("canary"),
                     suspicion_score: Some(suspicion_score),
                     client_country: fp_extras.geo_country,
+                    ..Default::default()
                 },
             )
             .await;
@@ -1889,6 +1891,7 @@ impl IngressServer {
                             waf_category: None,
                             suspicion_score: None,
                             client_country: None,
+                            ..Default::default()
                         },
                     )
                     .await;
@@ -2219,6 +2222,7 @@ impl IngressServer {
                             waf_category: None,
                             suspicion_score: Some(score),
                             client_country: local_country.as_deref(),
+                            ..Default::default()
                         },
                     )
                     .await;
@@ -2285,6 +2289,7 @@ impl IngressServer {
                             waf_category: None,
                             suspicion_score: Some(susp),
                             client_country: local_country.as_deref(),
+                            ..Default::default()
                         },
                     )
                     .await;
@@ -2381,6 +2386,7 @@ impl IngressServer {
                                     waf_category: None,
                                     suspicion_score: None,
                                     client_country: local_country.as_deref(),
+                                    ..Default::default()
                                 },
                             )
                             .await;

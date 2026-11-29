@@ -332,7 +332,7 @@ export function createSystemView({ api, store }) {
         </div>
         <div class="kpi-grid" style="margin-bottom:12px;">
           <div class="kpi"><div class="kpi-label">DB</div><div class="kpi-val">${formatBytes(cs.db_bytes || 0)}</div><div class="kpi-sub">WAL ${formatBytes(cs.wal_bytes || 0)}</div></div>
-          <div class="kpi"><div class="kpi-label">Releases</div><div class="kpi-val">${formatCompact(cs.config_releases_rows || 0)}</div><div class="kpi-sub">legacy versions: ${formatCompact(cs.config_versions_rows || 0)}</div></div>
+          <div class="kpi"><div class="kpi-label">Releases</div><div class="kpi-val">${formatCompact(cs.config_releases_rows || 0)}</div><div class="kpi-sub">cluster history</div></div>
           <div class="kpi"><div class="kpi-label">Audit Logs</div><div class="kpi-val">${formatCompact(cs.audit_logs_rows || 0)}</div><div class="kpi-sub">Nodes: ${formatCompact(cs.nodes_rows || 0)}</div></div>
           <div class="kpi"><div class="kpi-label">Last Cleanup</div><div class="kpi-val" style="font-size:14px;">${esc(cs.last_cleanup_at ? formatDateTime(cs.last_cleanup_at) : "never")}</div><div class="kpi-sub">interval: ${esc(c.control_cleanup_interval_mins ?? 60)}m</div></div>
         </div>
@@ -491,7 +491,7 @@ export function createSystemView({ api, store }) {
         </div>
         <div class="table-scroll">
           <table class="table">
-            <thead><tr><th>Revision</th><th>Seq</th><th>Parent</th><th>Time</th><th>Actor</th><th>Trigger</th><th>Nodes</th><th>Actions</th></tr></thead>
+            <thead><tr><th>Revision</th><th>Parent</th><th>Time</th><th>Actor</th><th>Trigger</th><th>Nodes</th><th>Actions</th></tr></thead>
             <tbody>
               ${
                 list
@@ -507,7 +507,6 @@ export function createSystemView({ api, store }) {
                     return `
                 <tr>
                   <td><span class="rev-badge">${esc(r.revision)}</span>${r.revision === latestRev ? ` <span class="pill ok">latest</span>` : ""}</td>
-                  <td>#${esc(r.release_seq)}</td>
                   <td>${r.parent_revision ? `<span class="rev-badge">${esc(r.parent_revision)}</span>` : "—"}</td>
                   <td class="muted-sm">${esc(formatDateTime(r.created_at))}</td>
                   <td>${esc(r.pushed_by || "-")}</td>
@@ -534,7 +533,7 @@ export function createSystemView({ api, store }) {
                   </td>
                 </tr>`;
                   })
-                  .join("") || `<tr><td colspan="8" class="muted">${esc(t("No releases yet — deploy a topology to create the first one"))}</td></tr>`
+                  .join("") || `<tr><td colspan="7" class="muted">${esc(t("No releases yet — deploy a topology to create the first one"))}</td></tr>`
               }
             </tbody>
           </table>
@@ -548,10 +547,10 @@ export function createSystemView({ api, store }) {
         const rec = list.find((r) => r.revision === btn.dataset.relDetails);
         if (!rec) return;
         const rows = (rec.nodes || [])
-          .map((n) => `<tr><td><code>${esc(n.node_tag)}</code></td><td><span class="pill ${n.status === "applied" ? "ok" : n.status === "failed" ? "err" : "warn"}">${esc(n.status)}</span></td><td class="muted-sm">${esc(n.updated_at || "-")}</td><td>${esc(n.error || "-")}</td></tr>`)
+          .map((n) => `<tr><td><code>${esc(n.node_tag)}</code></td><td><span class="pill ${n.status === "applied" ? "ok" : n.status === "failed" ? "err" : "warn"}">${esc(n.status)}</span></td><td class="muted-sm">${esc(n.updated_at ? formatDateTime(n.updated_at) : "-")}</td><td>${esc(n.error || "-")}</td></tr>`)
           .join("");
         openModal({
-          title: `Release ${rec.revision} (#${rec.release_seq})`,
+          title: `Release ${rec.revision}`,
           bodyHtml: `
             <div class="fp-detail-grid">
               <div class="fp-kv"><div class="fp-kv-lbl">Full Hash</div><div class="fp-kv-val"><code style="word-break:break-all;">${esc(rec.revision_full)}</code></div></div>

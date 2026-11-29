@@ -14,7 +14,7 @@ use dashmap::DashMap;
 use exposure_core::assets::{WebApp, load_web_asset_negotiated};
 use exposure_core::config::{
     ControlConfig, ControlRetentionConfig, ControlRole, DnsProviderAccountConfig,
-    MaintainerRetentionConfig, NodeConfig, TopologySpec,
+    MaintainerRetentionConfig, TopologySpec,
 };
 use exposure_core::crypto::{
     ct_eq_hashed, generate_random_secret_hex, hmac_ip, validate_identifier, verify_password,
@@ -109,8 +109,6 @@ pub fn build_router(state: ApiState) -> Router {
         )
         .route("/api/topology/validate", post(validate_topology))
         .route("/api/topology/preflight", post(preflight_topology))
-        .route("/api/config-versions", get(list_config_versions))
-        .route("/api/config-versions/{id}/rollback", post(rollback_version))
         .route("/api/config-releases", get(list_config_releases))
         .route(
             "/api/config-releases/{rev}/rollback",
@@ -763,43 +761,6 @@ fn restore_redacted_secrets(
         }
     }
     Ok(incoming)
-}
-
-/// Redact secret fields from serialized `NodeConfig` JSON returned by `/api/config-versions`.
-fn redact_node_config_json(raw_json: &str) -> String {
-    let Ok(mut cfg) = serde_json::from_str::<NodeConfig>(raw_json) else {
-        return "{}".into();
-    };
-    if !cfg.identity_secret_key.is_empty() {
-        cfg.identity_secret_key = REDACTED_SECRET.into();
-    }
-    if !cfg.ingress.clearance_secret.is_empty() {
-        cfg.ingress.clearance_secret = REDACTED_SECRET.into();
-    }
-    if !cfg.ingress.abuseipdb.api_key.is_empty() {
-        cfg.ingress.abuseipdb.api_key = REDACTED_SECRET.into();
-    }
-    for g in cfg.ingress.guards.values_mut() {
-        redact_api_bypass_headers(&mut g.api_bypass_headers);
-    }
-    for ab in cfg.ingress.antibot_sets.values_mut() {
-        redact_api_bypass_headers(&mut ab.api_bypass_headers);
-    }
-    if !cfg.logger.hmac_key.is_empty() {
-        cfg.logger.hmac_key = REDACTED_SECRET.into();
-    }
-    if let Some(ref mut m) = cfg.maintainer {
-        if m.cert_signing_secret_key.is_some() {
-            m.cert_signing_secret_key = Some(REDACTED_SECRET.into());
-        }
-        if !m.logger.hmac_key.is_empty() {
-            m.logger.hmac_key = REDACTED_SECRET.into();
-        }
-        for prov in m.dns_providers.values_mut() {
-            redact_dns_provider_account(prov);
-        }
-    }
-    serde_json::to_string(&cfg).unwrap_or_else(|_| "{}".into())
 }
 
 #[derive(Deserialize)]
@@ -2012,68 +1973,6 @@ async fn rollback_release(
         }))
         .into_response(),
         Err(e) => json_err(StatusCode::BAD_REQUEST, e.to_string()),
-    }
-}
-
-async fn list_config_versions(State(state): State<ApiState>, headers: HeaderMap) -> Response {
-    if let Err(r) = verify_admin_auth(&state, &headers) {
-        return *r;
-    }
-    let versions = match state.client.db().list_config_versions(50).await {
-        Ok(v) => v,
-        Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-    };
-    let redacted: Vec<serde_json::Value> = versions
-        .into_iter()
-        .map(|v| {
-            serde_json::json!({
-                "id": v.id,
-                "sequence": v.sequence,
-                "node_tag": v.node_tag,
-                "config_json": redact_node_config_json(&v.config_json),
-                "status": v.status,
-                "created_at": v.created_at,
-            })
-        })
-        .collect();
-    Json(serde_json::json!({ "versions": redacted })).into_response()
-}
-
-async fn rollback_version(
-    State(state): State<ApiState>,
-    headers: HeaderMap,
-    Path(id): Path<i64>,
-) -> Response {
-    let actor = match verify_admin_auth(&state, &headers) {
-        Ok(u) => u,
-        Err(r) => return *r,
-    };
-    if let Err(r) = require_active_role(&state) {
-        return *r;
-    }
-    let rec = match state.client.db().get_config_version(id).await {
-        Ok(Some(r)) => r,
-        Ok(None) => return json_err(StatusCode::NOT_FOUND, "version not found"),
-        Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-    };
-    let cfg: NodeConfig = match serde_json::from_str(&rec.config_json) {
-        Ok(c) => c,
-        Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-    };
-    let yaml = state
-        .client
-        .db()
-        .get_topology_yaml()
-        .await
-        .unwrap_or_default();
-    let topo = serde_yaml::from_str(&yaml).unwrap_or_default();
-    match state
-        .client
-        .push_node_config(&actor, &topo, &rec.node_tag, cfg)
-        .await
-    {
-        Ok(seq) => Json(serde_json::json!({ "ok": true, "new_sequence": seq })).into_response(),
-        Err(e) => json_err(StatusCode::BAD_GATEWAY, e.to_string()),
     }
 }
 
@@ -3593,9 +3492,12 @@ struct FingerprintQuery {
     /// `"all" | "js" | "ua" | "beacon" | "pow"`
     #[serde(default)]
     verified: Option<String>,
-    /// `"all" | "bot" | "headless" | "suspicious" | "clean"`
+    /// `"all" | "bot" | "headless" | "suspicious" | "high_abuse" | "tor" | "webrtc_leak" | "clean"`
     #[serde(default)]
     risk: Option<String>,
+    /// `"last_seen" | "suspicion" | "abuse" | "requests" | "anomalies"`
+    #[serde(default)]
+    sort: Option<String>,
     #[serde(default)]
     from_ms: Option<i64>,
     #[serde(default)]
@@ -3677,6 +3579,7 @@ async fn list_fingerprints(
             country: q.country.clone(),
             verified: q.verified.clone(),
             risk: q.risk.clone(),
+            sort: q.sort.clone(),
             ip: q.ip.clone(),
             ip_hmac: ip_hmac.clone(),
             fp: q.fp.clone(),
@@ -4519,25 +4422,29 @@ fn build_logs_response_json(
         }
         let is_blocked_rec = is_mitigated_record(rec);
         if let Some(ref af) = action_f {
-            if af == "blocked" {
-                if !is_blocked_rec {
-                    continue;
+            let act_lower = rec.action.as_deref().unwrap_or("").to_ascii_lowercase();
+            let keep = match af.as_str() {
+                "blocked" | "mitigated" => is_blocked_rec,
+                "abuseipdb" => matches!(
+                    act_lower.as_str(),
+                    "abuse_block" | "abuse_challenge" | "abuse_evilpot" | "abuse_monitor"
+                ),
+                "challenge_all" => {
+                    rec.challenged
+                        || matches!(
+                            act_lower.as_str(),
+                            "challenge" | "geo_challenge" | "abuse_challenge"
+                        )
                 }
-            } else if af == "allow" {
-                let allowed_rec = rec
-                    .action
-                    .as_deref()
-                    .map(|a| a.eq_ignore_ascii_case("allow"))
-                    .unwrap_or(!is_blocked_rec);
-                if !allowed_rec {
-                    continue;
+                "cached" => {
+                    is_cache_served_status(rec.cache_status.as_deref())
+                        || matches!(act_lower.as_str(), "cache_hit" | "cache_stale")
                 }
-            } else if !rec
-                .action
-                .as_deref()
-                .map(|a| a.eq_ignore_ascii_case(af))
-                .unwrap_or(false)
-            {
+                "errors" => rec.status >= 500 && !is_evilpot_action(rec.action.as_deref()),
+                "allow" => act_lower == "allow",
+                _ => act_lower == *af,
+            };
+            if !keep {
                 continue;
             }
         }

@@ -987,29 +987,6 @@ impl ControlClient {
         }
     }
 
-    pub async fn push_node_config(
-        &self,
-        actor: &str,
-        topo: &TopologySpec,
-        node_tag: &str,
-        cfg: NodeConfig,
-    ) -> Result<u64> {
-        let cfg_json = serde_json::to_string(&cfg)
-            .map_err(|e| ExposureError::Config(format!("serialize node config: {e}")))?;
-        let (seq, ver_id) = self
-            .db
-            .allocate_and_record_config_version(node_tag, &cfg_json)
-            .await?;
-        let res = self
-            .send_config_push_with_seq(actor, topo, node_tag, cfg, seq, None)
-            .await;
-        let _ = self
-            .db
-            .update_config_version_status(ver_id, if res.is_ok() { "applied" } else { "failed" })
-            .await;
-        res.map(|()| seq)
-    }
-
     /// Deploy a single global Git-style `(release_seq, revision)` to all compiled nodes concurrently.
     pub async fn deploy_topology_release(
         self: &Arc<Self>,

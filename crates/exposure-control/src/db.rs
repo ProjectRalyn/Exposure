@@ -46,16 +46,6 @@ pub struct PassphraseRecord {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ConfigVersionRecord {
-    pub id: i64,
-    pub sequence: u64,
-    pub node_tag: String,
-    pub config_json: String,
-    pub status: String,
-    pub created_at: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConfigReleaseNodeRecord {
     pub release_seq: u64,
     pub node_tag: String,
@@ -88,7 +78,6 @@ pub struct ControlStorageStats {
     pub wal_bytes: u64,
     pub nodes_rows: u64,
     pub config_releases_rows: u64,
-    pub config_versions_rows: u64,
     pub audit_logs_rows: u64,
     pub last_cleanup_at: Option<String>,
 }
@@ -97,7 +86,6 @@ pub struct ControlStorageStats {
 pub struct ControlCleanupReport {
     pub deleted_audit_logs: usize,
     pub deleted_releases: usize,
-    pub deleted_legacy_versions: usize,
     pub deleted_passphrases: usize,
     pub storage_stats: ControlStorageStats,
 }
@@ -171,15 +159,7 @@ impl ControlDb {
                 failed_attempts INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL
             );
-            CREATE TABLE IF NOT EXISTS config_versions (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                sequence INTEGER NOT NULL,
-                node_tag TEXT NOT NULL,
-                config_json TEXT NOT NULL,
-                status TEXT NOT NULL,
-                created_at TEXT NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS idx_config_versions_seq ON config_versions(sequence);
+            DROP TABLE IF EXISTS config_versions;
             CREATE TABLE IF NOT EXISTS config_releases (
                 release_seq INTEGER PRIMARY KEY,
                 revision TEXT NOT NULL UNIQUE,
@@ -371,13 +351,6 @@ impl ControlDb {
 
     pub async fn latest_config_sequence(&self) -> Result<u64> {
         self.run(|conn| {
-            let max_ver: i64 = conn
-                .query_row(
-                    "SELECT COALESCE(MAX(sequence), 0) FROM config_versions",
-                    [],
-                    |r| r.get(0),
-                )
-                .map_err(|e| ExposureError::Storage(e.to_string()))?;
             let max_rel: i64 = conn
                 .query_row(
                     "SELECT COALESCE(MAX(release_seq), 0) FROM config_releases",
@@ -399,62 +372,7 @@ impl ControlDb {
                     r.get(0)
                 })
                 .map_err(|e| ExposureError::Storage(e.to_string()))?;
-            Ok(u64::try_from(max_ver.max(max_rel).max(kv_seq).max(node_max)).unwrap_or(0))
-        })
-        .await
-    }
-
-    /// Atomically allocate the next monotonic config sequence and insert a `"pending"` version record
-    /// inside a single `IMMEDIATE` SQLite transaction (eliminating sequence TOCTOU races).
-    pub async fn allocate_and_record_config_version(
-        &self,
-        node_tag: &str,
-        config_json: &str,
-    ) -> Result<(u64, i64)> {
-        let node_tag = node_tag.to_string();
-        let config_json = config_json.to_string();
-        self.run(move |conn| {
-            let tx = conn
-                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-                .map_err(|e| ExposureError::Storage(e.to_string()))?;
-            let max_ver: i64 = tx
-                .query_row(
-                    "SELECT COALESCE(MAX(sequence), 0) FROM config_versions",
-                    [],
-                    |r| r.get(0),
-                )
-                .map_err(|e| ExposureError::Storage(e.to_string()))?;
-            let kv_seq: i64 = tx
-                .query_row(
-                    "SELECT CAST(v AS INTEGER) FROM kv_store WHERE k = 'last_config_sequence'",
-                    [],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(|e| ExposureError::Storage(e.to_string()))?
-                .unwrap_or(0);
-            let node_max: i64 = tx
-                .query_row("SELECT COALESCE(MAX(config_seq), 0) FROM nodes", [], |r| {
-                    r.get(0)
-                })
-                .map_err(|e| ExposureError::Storage(e.to_string()))?;
-            let next_seq = max_ver.max(kv_seq).max(node_max).saturating_add(1);
-            tx.execute(
-                "INSERT INTO kv_store (k, v) VALUES ('last_config_sequence', ?1)
-                 ON CONFLICT(k) DO UPDATE SET v = excluded.v",
-                params![next_seq.to_string()],
-            )
-            .map_err(|e| ExposureError::Storage(e.to_string()))?;
-            tx.execute(
-                "INSERT INTO config_versions (sequence, node_tag, config_json, status, created_at)
-                 VALUES (?1, ?2, ?3, 'pending', ?4)",
-                params![next_seq, node_tag, config_json, Utc::now().to_rfc3339()],
-            )
-            .map_err(|e| ExposureError::Storage(e.to_string()))?;
-            let row_id = tx.last_insert_rowid();
-            tx.commit()
-                .map_err(|e| ExposureError::Storage(e.to_string()))?;
-            Ok((u64::try_from(next_seq).unwrap_or(1), row_id))
+            Ok(u64::try_from(max_rel.max(kv_seq).max(node_max)).unwrap_or(0))
         })
         .await
     }
@@ -918,53 +836,6 @@ impl ControlDb {
         .await
     }
 
-    pub async fn update_config_version_status(&self, id: i64, status: &str) -> Result<()> {
-        let status = status.to_string();
-        self.run(move |conn| {
-            conn.execute(
-                "UPDATE config_versions SET status = ?2 WHERE id = ?1",
-                params![id, status],
-            )
-            .map_err(|e| ExposureError::Storage(e.to_string()))?;
-            Ok(())
-        })
-        .await
-    }
-
-    pub async fn list_config_versions(&self, limit: i64) -> Result<Vec<ConfigVersionRecord>> {
-        self.run(move |conn| {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT id, sequence, node_tag, config_json, status, created_at
-                     FROM config_versions ORDER BY id DESC LIMIT ?1",
-                )
-                .map_err(|e| ExposureError::Storage(e.to_string()))?;
-            let rows = stmt
-                .query_map(params![limit], row_to_config_version)
-                .map_err(|e| ExposureError::Storage(e.to_string()))?;
-            let mut out = Vec::new();
-            for row in rows {
-                out.push(row.map_err(|e| ExposureError::Storage(e.to_string()))?);
-            }
-            Ok(out)
-        })
-        .await
-    }
-
-    pub async fn get_config_version(&self, id: i64) -> Result<Option<ConfigVersionRecord>> {
-        self.run(move |conn| {
-            conn.query_row(
-                "SELECT id, sequence, node_tag, config_json, status, created_at
-                 FROM config_versions WHERE id = ?1",
-                params![id],
-                row_to_config_version,
-            )
-            .optional()
-            .map_err(|e| ExposureError::Storage(e.to_string()))
-        })
-        .await
-    }
-
     pub async fn append_audit(
         &self,
         actor: &str,
@@ -1210,9 +1081,6 @@ impl ControlDb {
                 .optional()
                 .map_err(|e| ExposureError::Storage(e.to_string()))?;
 
-            let max_ver: i64 = tx
-                .query_row("SELECT COALESCE(MAX(sequence), 0) FROM config_versions", [], |r| r.get(0))
-                .map_err(|e| ExposureError::Storage(e.to_string()))?;
             let kv_seq: i64 = tx
                 .query_row(
                     "SELECT CAST(v AS INTEGER) FROM kv_store WHERE k = 'last_config_sequence'",
@@ -1228,7 +1096,7 @@ impl ControlDb {
 
             let rel_max = last_rel.as_ref().map(|x| x.0).unwrap_or(0);
             let parent_revision = last_rel.map(|x| x.1);
-            let next_seq_i64 = rel_max.max(max_ver).max(kv_seq).max(node_max).saturating_add(1);
+            let next_seq_i64 = rel_max.max(kv_seq).max(node_max).saturating_add(1);
             let next_seq = u64::try_from(next_seq_i64).unwrap_or(1);
 
             let now = Utc::now();
@@ -1496,7 +1364,6 @@ impl ControlDb {
             wal_bytes,
             nodes_rows: count_tbl("nodes"),
             config_releases_rows: count_tbl("config_releases"),
-            config_versions_rows: count_tbl("config_versions"),
             audit_logs_rows: count_tbl("audit_logs"),
             last_cleanup_at,
         }
@@ -1579,12 +1446,6 @@ impl ControlDb {
                 [],
             );
 
-            rep.deleted_legacy_versions = conn
-                .execute(
-                    "DELETE FROM config_versions WHERE id NOT IN (SELECT id FROM config_versions ORDER BY id DESC LIMIT 200)",
-                    [],
-                )
-                .map_err(|e| ExposureError::Storage(e.to_string()))?;
             rep.deleted_passphrases = conn
                 .execute(
                     "DELETE FROM passphrases WHERE revoked = 1 OR expires_ts < ?1",
@@ -1628,17 +1489,6 @@ fn row_to_node_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<NodeRecord> {
         online: r.get::<_, i64>(7)? != 0,
         maintainer_signing_secret: r.get(8)?,
         maintainer_signing_pubkey: r.get(9)?,
-    })
-}
-
-fn row_to_config_version(r: &rusqlite::Row<'_>) -> rusqlite::Result<ConfigVersionRecord> {
-    Ok(ConfigVersionRecord {
-        id: r.get(0)?,
-        sequence: u64::try_from(r.get::<_, i64>(1)?).unwrap_or(0),
-        node_tag: r.get(2)?,
-        config_json: r.get(3)?,
-        status: r.get(4)?,
-        created_at: r.get(5)?,
     })
 }
 

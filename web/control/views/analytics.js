@@ -4,6 +4,7 @@ import {
   formatCompact,
   formatDateTime,
   formatMinute,
+  getBrowserTimeZoneLabel,
   renderAreaLineChart,
   renderBarList,
   renderDonutChart,
@@ -126,6 +127,7 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
     country: "all",
     verified: "all",
     risk: "all",
+    sort: "last_seen",
     offset: 0,
     limit: 50,
   });
@@ -497,6 +499,7 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
             )
             .join("")}
         </div>
+        <span class="muted-sm" style="padding-bottom:4px;" title="${esc(t("Browser local timezone"))}">${esc(getBrowserTimeZoneLabel())}</span>
       </div>
     `;
   }
@@ -531,13 +534,64 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
     const totalMatched = Number(data.total_matched ?? items.length) || 0;
 
     const actionPillCls = (act, status) => {
-      // Evilpot decoys intentionally return fake 5xx; they are a mitigation, not a backend error.
-      if (act === "evilpot" || act === "evilpot_canary" || act === "geo_evilpot") return "warn";
+      if (act === "evilpot" || act === "evilpot_canary" || act === "geo_evilpot" || act === "abuse_evilpot") return "warn";
       if (status >= 500 || act === "upstream_error" || act === "config_error" || act === "waf_overload") return "err";
-      if (act === "autoban" || act === "waf_block" || act === "guard_reject" || act === "abuseipdb" || act === "geo_block" || act === "rate_limit" || act === "challenge" || act === "geo_challenge" || act === "waf_monitor" || act === "unmatched" || status >= 400) return "warn";
+      if (
+        act === "autoban" ||
+        act === "waf_block" ||
+        act === "guard_reject" ||
+        act === "abuse_block" ||
+        act === "abuse_challenge" ||
+        act === "abuse_monitor" ||
+        act === "geo_block" ||
+        act === "rate_limit" ||
+        act === "challenge" ||
+        act === "geo_challenge" ||
+        act === "waf_monitor" ||
+        act === "unmatched" ||
+        status >= 400
+      ) {
+        return "warn";
+      }
       if (act === "cache_hit" || act === "cache_stale" || act === "challenge_pass" || act === "exempt") return "info";
       return "ok";
     };
+
+    const actionBuckets = [
+      ["all", t("All")],
+      ["allow", t("Allowed")],
+      ["mitigated", t("Blocked / Mitigated")],
+      ["abuseipdb", "AbuseIPDB"],
+      ["challenge_all", t("Challenged")],
+      ["cached", t("Cached")],
+      ["errors", t("5xx Errors")],
+    ];
+    const exactActions = [
+      "allow",
+      "abuse_block",
+      "abuse_challenge",
+      "abuse_evilpot",
+      "abuse_monitor",
+      "waf_block",
+      "waf_monitor",
+      "evilpot",
+      "evilpot_canary",
+      "autoban",
+      "guard_reject",
+      "rate_limit",
+      "challenge",
+      "challenge_pass",
+      "geo_block",
+      "geo_challenge",
+      "geo_evilpot",
+      "cache_hit",
+      "cache_stale",
+      "exempt",
+      "unmatched",
+      "upstream_error",
+      "config_error",
+    ];
+    const isBucketAct = actionBuckets.some(([k]) => k === logFilters.action);
 
     root.innerHTML = `
       ${renderLoggingSubtabsBar()}
@@ -550,7 +604,7 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
 
       <div class="panel">
         <div class="fp-search-bar">
-          <label><span>URL / Search</span><input id="log-search-q" type="search" value="${esc(logFilters.q)}" placeholder="${esc(t("Path, ?query, host, country, ray_id, UA, WAF…"))}" /></label>
+          <label><span>URL / Search</span><input id="log-search-q" type="search" value="${esc(logFilters.q)}" placeholder="${esc(t("Path, ?query, host, country, ray_id, UA, WAF, reason…"))}" /></label>
           <label><span>IP / HMAC</span><input id="log-search-ip" type="search" value="${esc(logFilters.ip)}" placeholder="${esc(t("203.0.113.5 or HMAC"))}" /></label>
           <label><span>Host</span><input id="log-search-host" type="search" value="${esc(logFilters.host)}" placeholder="${esc(t("example.com"))}" /></label>
           <div class="btn-row">
@@ -564,9 +618,13 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
             ${["all", "2xx", "3xx", "4xx", "5xx"].map((st) => `<button type="button" class="fp-chip ${logFilters.status === st ? "active" : ""}" data-log-st="${st}">${st.toUpperCase()}</button>`).join("")}
           </div>
           <div class="fp-chip-group">
-            ${["all", "allow", "blocked", "upstream_error", "waf_block", "waf_monitor", "evilpot", "evilpot_canary", "autoban", "guard_reject", "rate_limit", "challenge", "geo_block", "geo_challenge", "geo_evilpot", "cache_hit", "cache_stale", "exempt", "unmatched"].map((a) => `<button type="button" class="fp-chip ${logFilters.action === a ? "active" : ""}" data-log-act="${a}">${esc(a)}</button>`).join("")}
+            ${actionBuckets.map(([k, lbl]) => `<button type="button" class="fp-chip ${logFilters.action === k ? "active" : ""}" data-log-act="${k}">${esc(lbl)}</button>`).join("")}
           </div>
           <div class="btn-row">
+            <select id="log-action-filter" class="select-sm">
+              <option value="all" ${isBucketAct ? "selected" : ""}>${esc(t("Exact Action…"))}</option>
+              ${exactActions.map((a) => `<option value="${esc(a)}" ${logFilters.action === a ? "selected" : ""}>${esc(a)}</option>`).join("")}
+            </select>
             <select id="log-method-filter" class="select-sm">
               <option value="all" ${logFilters.method === "all" ? "selected" : ""}>All Methods</option>
               ${["GET", "POST", "PUT", "DELETE", "HEAD", "OPTIONS", "PATCH"].map((m) => `<option value="${m}" ${logFilters.method === m ? "selected" : ""}>${m}</option>`).join("")}
@@ -622,19 +680,18 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
       <div class="panel">
         <div class="panel-header">
           <h3>${esc(t("HTTP Access & URL Logs"))} (${totalMatched})</h3>
-          <span class="muted-sm">Query strings redact secrets · Click row for full detail &amp; visitor correlation</span>
+          <span class="muted-sm">Query strings redact secrets · Click row for security verdict &amp; visitor correlation</span>
         </div>
         <div class="table-scroll">
           <table class="table">
             <thead>
               <tr>
                 <th>${esc(t("Time"))}</th>
-                <th>${esc(t("Method"))}</th>
                 <th>${esc(t("Status"))}</th>
-                <th>${esc(t("Host & URL"))}</th>
-                <th>${esc(t("Action / Security"))}</th>
-                <th>${esc(t("Client IP / HMAC"))}</th>
-                <th>${esc(t("Node / Service"))}</th>
+                <th>${esc(t("Host & Request"))}</th>
+                <th>${esc(t("Security Verdict"))}</th>
+                <th>${esc(t("Client"))}</th>
+                <th>${esc(t("Route"))}</th>
                 <th>${esc(t("Latency / Size"))}</th>
               </tr>
             </thead>
@@ -644,70 +701,68 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
                   .map((r, idx) => {
                     const st = Number(r.status) || 0;
                     const act = r.action || "allow";
-                    // Evilpot decoy responses mimic origin failures; they are a mitigation, not a 5xx.
-                    const evilpot = act === "evilpot" || act === "evilpot_canary" || act === "geo_evilpot";
-                    const stCls = evilpot
-                      ? "warn"
-                      : st >= 500
-                      ? "err"
-                      : st >= 400
-                      ? "warn"
-                      : st >= 300
-                      ? "info"
-                      : "ok";
+                    const evilpot = act === "evilpot" || act === "evilpot_canary" || act === "geo_evilpot" || act === "abuse_evilpot";
+                    const stCls = evilpot ? "warn" : st >= 500 ? "err" : st >= 400 ? "warn" : st >= 300 ? "info" : "ok";
                     const actCls = actionPillCls(act, st);
                     const repeat = Number(r.repeat_count) || 1;
-                    // Sort/display time = when the request entered ingress (falls back to the
-                    // earliest hop when the ingress record is missing).
                     const enteredMs = Number(r.ray_entered_ms) || Number(r.timestamp_ms) || 0;
                     const tsSec = Math.floor(enteredMs / 1000);
                     const isIngressHop = String(r.role || "").toLowerCase() === "ingress";
-                    // `i` = ingress end-to-end (client-observed round trip), `e` = egress leg.
                     const ingressMs = isIngressHop ? Number(r.latency_ms) || 0 : null;
                     const egressMs = isIngressHop
                       ? r.egress && r.egress.latency_ms != null
                         ? Number(r.egress.latency_ms) || 0
                         : null
                       : Number(r.latency_ms) || 0;
-                    // Headline number = ingress leg + egress leg (additive).
                     const totalMs = (ingressMs ?? 0) + (egressMs ?? 0);
-                    const hopSplit = [
-                      ingressMs != null ? `i: ${ingressMs.toFixed(1)} ms` : "",
-                      egressMs != null ? `e: ${egressMs.toFixed(1)} ms` : "",
-                    ]
-                      .filter(Boolean)
-                      .join(" · ");
                     const hops = Number(r.hops) || 1;
                     const hopChain = [r.node_tag, r.egress?.node_tag].filter(Boolean).join(" → ");
+                    const isMitigated = actCls === "warn" && act !== "unmatched";
+                    const rowCls = !evilpot && st >= 500 ? "log-row-err" : isMitigated ? "log-row-mitigated" : "";
+                    const abusePill = r.abuse_score != null
+                      ? `<span class="pill ${r.abuse_score >= 75 ? "err" : r.abuse_score >= 25 ? "warn" : "ok"}">Abuse ${Number(r.abuse_score)}</span>`
+                      : "";
+                    const reasonText = r.block_reason || (r.waf_rule_id != null ? `CRS #${r.waf_rule_id}${r.waf_category ? ` (${r.waf_category})` : ""}` : r.waf_category || r.error || "");
                     return `
-                  <tr class="fp-table-row" data-log-idx="${idx}">
-                    <td><div>${esc(formatDateTime(tsSec))}</div><div class="muted-sm" title="${esc(r.ray_id || "")}"><code>${esc(r.ray_id ? (r.ray_id.length > 20 ? `${r.ray_id.slice(0, 16)}…` : r.ray_id) : "-")}</code></div></td>
-                    <td><div><strong>${esc(r.method || "-")}</strong></div><div class="muted-sm">${esc(r.scheme || "")}${r.protocol ? ` · ${esc(r.protocol)}` : ""}</div></td>
-                    <td><span class="pill ${stCls}">${st}</span>${r.cache_status ? ` <span class="pill">${esc(r.cache_status)}</span>` : ""}</td>
+                  <tr class="fp-table-row ${rowCls}" data-log-idx="${idx}">
+                    <td title="Ray: ${esc(r.ray_id || "-")}">
+                      <div>${esc(formatDateTime(tsSec))}</div>
+                    </td>
+                    <td>
+                      <div style="display:flex;align-items:center;gap:4px;flex-wrap:wrap;">
+                        <span class="pill ${stCls}">${st}</span>
+                        <strong>${esc(r.method || "-")}</strong>
+                        ${r.cache_status ? `<span class="pill info">${esc(r.cache_status)}</span>` : ""}
+                      </div>
+                      <div class="muted-sm">${esc(r.scheme || "")}${r.protocol ? ` · ${esc(r.protocol)}` : ""}</div>
+                    </td>
                     <td style="max-width:340px;word-break:break-all;">
                       <div><strong>${esc(r.host || "-")}</strong></div>
                       <div><span class="fp-code">${esc(r.path || "/")}</span>${r.query ? `<span class="muted-sm">?${esc(r.query)}</span>` : ""}</div>
                     </td>
                     <td>
-                      <div style="display:flex;flex-wrap:wrap;gap:4px;">
+                      <div style="display:flex;flex-wrap:wrap;gap:4px;align-items:center;">
                         <span class="pill ${actCls}">${esc(act)}</span>
+                        ${abusePill}
                         ${repeat > 1 ? `<span class="pill warn">&times;${repeat}</span>` : ""}
                       </div>
-                      ${r.waf_category || r.error ? `<div class="muted-sm">${esc(r.waf_category || r.error || "")}</div>` : ""}
+                      ${reasonText ? `<div class="muted-sm" style="margin-top:2px;">${esc(reasonText)}</div>` : ""}
                     </td>
-                    <td><div>${esc(r.raw_ip || "-")} ${r.client_country ? `<span class="pill info">${esc(r.client_country)}</span>` : ""}</div><div class="muted-sm"><span class="fp-code">${esc((r.ip_hmac || "").slice(0, 14))}</span></div></td>
+                    <td>
+                      <div>${esc(r.raw_ip || "-")} ${r.client_country ? `<span class="pill info">${esc(r.client_country)}</span>` : ""}</div>
+                      <div class="muted-sm"><span class="fp-code">${esc((r.ip_hmac || "").slice(0, 12))}</span></div>
+                    </td>
                     <td>
                       <div><code>${esc(r.service_tag)}</code></div>
-                      <div class="muted-sm"><code>${esc(hopChain)}</code>${hops > 1 ? ` <span class="pill">${hops} hops</span>` : ""}</div>
+                      <div class="muted-sm"><code>${esc(hopChain)}</code>${hops > 1 ? ` <span class="pill">${hops}h</span>` : ""}</div>
                     </td>
                     <td>
                       <div>${totalMs.toFixed(1)} ms</div>
-                      <div class="muted-sm">${esc(hopSplit)}</div>
                       <div class="muted-sm">${formatBytes(r.bytes_in || 0)} / ${formatBytes(r.bytes_out || 0)}</div>
                     </td>
                   </tr>`;
                   })
-                  .join("") || `<tr><td colspan="8" class="muted">${esc(t("No access logs match current filters."))}</td></tr>`
+                  .join("") || `<tr><td colspan="7" class="muted">${esc(t("No access logs match current filters."))}</td></tr>`
               }
             </tbody>
           </table>
@@ -730,6 +785,14 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
       logFilters.offset = 0;
       refreshLogs();
     };
+    el("log-action-filter")?.addEventListener("change", (ev) => {
+      const val = ev.target.value;
+      if (val && val !== "all") {
+        logFilters.action = val;
+        logFilters.offset = 0;
+        refreshLogs();
+      }
+    });
     el("btn-log-search")?.addEventListener("click", triggerLogSearch);
     ["log-search-q", "log-search-ip", "log-search-host"].forEach((id) => {
       el(id)?.addEventListener("keydown", (ev) => {
@@ -824,14 +887,19 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
         openModal({
           title: `${r.method || "HTTP"} ${r.path || "/"} (${r.status || 0})`,
           bodyHtml: `
+            <div class="fp-section-hd">${esc(t("Security Decision"))}</div>
+            <div class="fp-detail-grid">
+              <div class="fp-kv"><div class="fp-kv-lbl">Action · Cache · Repeat</div><div class="fp-kv-val"><span class="pill ${actionPillCls(r.action || "allow", Number(r.status) || 0)}">${esc(r.action || "allow")}</span> · cache: ${esc(r.cache_status || "-")} · &times;${Number(r.repeat_count) || 1}</div></div>
+              <div class="fp-kv"><div class="fp-kv-lbl">Block / Mitigation Reason</div><div class="fp-kv-val">${esc(r.block_reason || "-")}</div></div>
+              <div class="fp-kv"><div class="fp-kv-lbl">AbuseIPDB · Suspicion</div><div class="fp-kv-val">abuse: ${r.abuse_score != null ? `<strong>${Number(r.abuse_score)}/100</strong>` : "-"} · suspicion: ${r.suspicion_score != null ? `${Number(r.suspicion_score)}/100` : "-"}</div></div>
+              <div class="fp-kv"><div class="fp-kv-lbl">WAF · TLS JA3</div><div class="fp-kv-val">rule: ${esc(r.waf_rule_id != null ? String(r.waf_rule_id) : "-")} (${esc(r.waf_category || "-")})<br/><span class="muted-sm">JA3: <code>${esc(r.tls_ja3 || "-")}</code></span></div></div>
+            </div>
+            <div class="fp-section-hd">${esc(t("Request & Route"))}</div>
             <div class="fp-detail-grid">
               <div class="fp-kv"><div class="fp-kv-lbl">Ray ID · Time</div><div class="fp-kv-val"><code>${esc(r.ray_id || "-")}</code><br/><span class="muted-sm">${esc(formatDateTime(tsSec))}</span></div></div>
               <div class="fp-kv"><div class="fp-kv-lbl">Host · Scheme · Proto</div><div class="fp-kv-val"><strong>${esc(r.host || "-")}</strong><br/><span class="muted-sm">${esc(r.scheme || "-")} · ${esc(r.protocol || "-")}</span></div></div>
-              <div class="fp-kv"><div class="fp-kv-lbl">Path</div><div class="fp-kv-val"><code>${esc(r.path || "/")}</code></div></div>
-              <div class="fp-kv"><div class="fp-kv-lbl">Query (Redacted)</div><div class="fp-kv-val"><code>${esc(r.query || "-")}</code></div></div>
-              <div class="fp-kv"><div class="fp-kv-lbl">Action · Cache · Repeat</div><div class="fp-kv-val"><strong>${esc(r.action || "allow")}</strong> · cache: ${esc(r.cache_status || "-")} · count: ${Number(r.repeat_count) || 1}</div></div>
-              <div class="fp-kv"><div class="fp-kv-lbl">WAF / Suspicion</div><div class="fp-kv-val">rule: ${esc(r.waf_rule_id != null ? String(r.waf_rule_id) : "-")} · cat: ${esc(r.waf_category || "-")}<br/><span class="muted-sm">suspicion: ${esc(r.suspicion_score != null ? String(r.suspicion_score) : "-")} · JA3: ${esc(r.tls_ja3 || "-")}</span></div></div>
-              <div class="fp-kv"><div class="fp-kv-lbl">Client IP / HMAC</div><div class="fp-kv-val">${esc(r.raw_ip || "-")} ${r.client_country ? `<span class="pill info">${esc(r.client_country)}</span>` : ""}<br/><code>${esc(r.ip_hmac || "-")}</code></div></div>
+              <div class="fp-kv"><div class="fp-kv-lbl">Path &amp; Query (Redacted)</div><div class="fp-kv-val"><code>${esc(r.path || "/")}</code>${r.query ? `<br/><span class="muted-sm">?${esc(r.query)}</span>` : ""}</div></div>
+              <div class="fp-kv"><div class="fp-kv-lbl">Client IP / Geo / HMAC</div><div class="fp-kv-val">${esc(r.raw_ip || "-")} ${r.client_country ? `<span class="pill info">${esc(r.client_country)}</span>` : ""}<br/><code>${esc(r.ip_hmac || "-")}</code></div></div>
               <div class="fp-kv"><div class="fp-kv-lbl">Node · Service · Perf</div><div class="fp-kv-val">${esc(r.node_tag)} (${esc(r.role)}) → <code>${esc(r.service_tag)}</code><br/><span class="muted-sm">${(Number(r.latency_ms) || 0).toFixed(2)} ms · in ${formatBytes(r.bytes_in || 0)} · out ${formatBytes(r.bytes_out || 0)}</span></div></div>
               ${
                 r.egress
@@ -882,21 +950,39 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
     const countries = (data.available_countries || []).slice().sort();
     const items = data.items || [];
     const totalMatched = Number(data.total_matched ?? items.length) || 0;
+    const highRiskCount = (sum.bots || 0) + (sum.headless || 0) + (sum.high_abuse || 0);
+
+    const riskOptions = [
+      ["all", t("All")],
+      ["high_abuse", t("Abuse ≥75")],
+      ["suspicious", t("Suspicious")],
+      ["bot", t("Bot")],
+      ["headless", t("Headless")],
+      ["webrtc_leak", t("WebRTC Leak")],
+      ["tor", "TOR"],
+      ["clean", t("Clean")],
+    ];
+    const sortOptions = [
+      ["last_seen", t("Sort: Last Seen")],
+      ["suspicion", t("Sort: Suspicion ↓")],
+      ["abuse", t("Sort: AbuseIPDB ↓")],
+      ["requests", t("Sort: Requests ↓")],
+      ["anomalies", t("Sort: 429 / PoW ↓")],
+    ];
 
     root.innerHTML = `
       ${renderLoggingSubtabsBar()}
       <div class="kpi-grid">
-        <div class="kpi"><div class="kpi-label">Matched Visitors</div><div class="kpi-val">${formatCompact(sum.total_visitors || 0)}</div><div class="kpi-sub">${formatCompact(sum.unique_ips || 0)} unique IPs</div></div>
-        <div class="kpi"><div class="kpi-label">JS-Verified FPs</div><div class="kpi-val">${formatCompact(sum.js_verified || 0)}</div><div class="kpi-sub">${formatCompact(sum.beacon_count || 0)} beacon · ${formatCompact(sum.pow_count || 0)} PoW</div></div>
-        <div class="kpi"><div class="kpi-label">Unique Browser FPs</div><div class="kpi-val">${formatCompact(sum.unique_fps || 0)}</div><div class="kpi-sub">Distinct signatures</div></div>
-        <div class="kpi"><div class="kpi-label">Bots · Headless · WebRTC Leaks</div><div class="kpi-val">${sum.bots || 0} / ${sum.headless || 0} / ${sum.webrtc_leaks || 0}</div><div class="kpi-sub">${sum.webrtc_lan_leaks || 0} LAN IP exposed</div></div>
+        <div class="kpi"><div class="kpi-label">${esc(t("Active Visitors"))}</div><div class="kpi-val">${formatCompact(sum.total_visitors || 0)}</div><div class="kpi-sub">${formatCompact(sum.unique_ips || 0)} unique IPs · ${formatCompact(sum.unique_fps || 0)} FPs</div></div>
+        <div class="kpi"><div class="kpi-label">${esc(t("High-Risk & Threats"))}</div><div class="kpi-val">${formatCompact(highRiskCount)}</div><div class="kpi-sub">${sum.bots || 0} bots · ${sum.headless || 0} headless · ${sum.high_abuse || 0} abuse≥75 · ${sum.tor_count || 0} TOR</div></div>
+        <div class="kpi"><div class="kpi-label">${esc(t("Verification Mix"))}</div><div class="kpi-val">${formatCompact(sum.js_verified || 0)}</div><div class="kpi-sub">${formatCompact(sum.beacon_count || 0)} beacon · ${formatCompact(sum.pow_count || 0)} PoW</div></div>
+        <div class="kpi"><div class="kpi-label">${esc(t("WebRTC Leaks"))}</div><div class="kpi-val">${formatCompact(sum.webrtc_leaks || 0)}</div><div class="kpi-sub">${sum.webrtc_lan_leaks || 0} LAN IP exposed</div></div>
       </div>
 
       <div class="panel">
-        <div class="fp-search-bar">
-          <label><span>Universal Search</span><input id="fp-search-q" type="search" value="${esc(fpFilters.q)}" placeholder="Chrome, NVIDIA, example.com, IP, leaked IP, hash…" /></label>
-          <label><span>IP / Prefix / HMAC / WebRTC</span><input id="fp-search-ip" type="search" value="${esc(fpFilters.ip)}" placeholder="203.0.113.5" /></label>
-          <label><span>Browser FP / Canvas</span><input id="fp-search-fp" type="search" value="${esc(fpFilters.fp)}" placeholder="fp_hash" /></label>
+        <div class="fp-search-bar" style="grid-template-columns:minmax(240px,2.2fr) minmax(150px,1fr) auto;">
+          <label><span>${esc(t("Visitor Search"))}</span><input id="fp-search-q" type="search" value="${esc(fpFilters.q)}" placeholder="${esc(t("IP, FP hash, JA3, UA, ISP, GPU, host…"))}" /></label>
+          <label><span>${esc(t("IP / Prefix / WebRTC"))}</span><input id="fp-search-ip" type="search" value="${esc(fpFilters.ip)}" placeholder="203.0.113.5" /></label>
           <div class="btn-row">
             <button type="button" id="btn-fp-search" class="btn primary">${esc(t("Search…"))}</button>
             <button type="button" id="btn-fp-clear" class="btn ghost">${esc(t("Reset"))}</button>
@@ -905,12 +991,15 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
         </div>
         <div class="fp-filter-row">
           <div class="fp-chip-group">
-            ${["all", "js", "beacon", "pow", "ua"].map((v) => `<button type="button" class="fp-chip ${fpFilters.verified === v ? "active" : ""}" data-fp-ver="${v}">${v.toUpperCase()}</button>`).join("")}
+            ${["all", "js", "pow", "beacon", "ua"].map((v) => `<button type="button" class="fp-chip ${fpFilters.verified === v ? "active" : ""}" data-fp-ver="${v}">${v.toUpperCase()}</button>`).join("")}
           </div>
           <div class="fp-chip-group">
-            ${["all", "clean", "suspicious", "headless", "bot", "webrtc_leak"].map((r) => `<button type="button" class="fp-chip ${fpFilters.risk === r ? "active" : ""}" data-fp-risk="${r}">${r.toUpperCase()}</button>`).join("")}
+            ${riskOptions.map(([k, lbl]) => `<button type="button" class="fp-chip ${fpFilters.risk === k ? "active" : ""}" data-fp-risk="${k}">${esc(lbl)}</button>`).join("")}
           </div>
           <div class="btn-row">
+            <select id="fp-sort-select" class="select-sm">
+              ${sortOptions.map(([k, lbl]) => `<option value="${k}" ${fpFilters.sort === k ? "selected" : ""}>${esc(lbl)}</option>`).join("")}
+            </select>
             <select id="fp-node-filter" class="select-sm">
               <option value="all">${esc(t("All Hosts"))}</option>
               ${nodes.map((n) => `<option value="${esc(n)}" ${fpFilters.node === n ? "selected" : ""}>${esc(n)}</option>`).join("")}
@@ -929,66 +1018,96 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
 
       <div class="panel">
         <div class="panel-header">
-          <h3>Visitor &amp; Fingerprint Directory (${totalMatched})</h3>
-          <span class="muted-sm">Click any row for TLS, UA, WebRTC leak &amp; JS signals</span>
+          <h3>${esc(t("Visitor Profile Directory"))} (${totalMatched})</h3>
+          <span class="muted-sm">Click any profile to inspect TLS/QUIC, AbuseIPDB, WebRTC &amp; browser signals</span>
         </div>
         <div class="table-scroll">
           <table class="table">
-            <thead><tr><th>IP / HMAC</th><th>Browser FP</th><th>Device · Browser · OS</th><th>JS &amp; WebRTC Signals</th><th>Host / Service</th><th>Risk &amp; Leaks</th><th>Traffic</th><th>Last Seen</th></tr></thead>
+            <thead>
+              <tr>
+                <th>${esc(t("Visitor"))}</th>
+                <th>${esc(t("Client & Transport"))}</th>
+                <th>${esc(t("Risk & Reputation"))}</th>
+                <th>${esc(t("Target"))}</th>
+                <th>${esc(t("Activity"))}</th>
+                <th>${esc(t("Last Seen"))}</th>
+              </tr>
+            </thead>
             <tbody>
               ${
                 items
                   .map((obs, idx) => {
                     const ipPrimary = obs.client_ip || obs.ip_prefix || "-";
-                    const srcBadge = obs.js_verified ? (obs.fp_source === "pow" ? `<span class="pill ok">PoW</span>` : `<span class="pill info">Beacon</span>`) : `<span class="pill">UA</span>`;
+                    const srcBadge = obs.js_verified
+                      ? obs.fp_source === "pow"
+                        ? `<span class="pill ok">PoW</span>`
+                        : `<span class="pill info">Beacon</span>`
+                      : `<span class="pill">UA</span>`;
                     const js = obs.js_fp;
-                    const jsParts = [];
-                    if (js) {
-                      if (js.screen) jsParts.push(js.screen);
-                      if (js.canvas_hash) jsParts.push(`cv:${js.canvas_hash}`);
-                      if (js.audio_hash) jsParts.push(`au:${js.audio_hash}`);
-                      if (js.fonts_count) jsParts.push(`ft:${js.fonts_count}`);
-                      if (js.webgl) jsParts.push(js.webgl.slice(0, 22));
-                      if (js.webrtc_public_ips?.length) jsParts.push(`rtc:${js.webrtc_public_ips[0]}`);
-                    }
-                    const jsSum = jsParts.length ? jsParts.join(" · ") : "-";
-                    const riskCls = obs.is_headless || obs.is_bot || obs.suspicion_score >= 60 ? "err" : obs.suspicion_score >= 30 ? "warn" : "ok";
-                    const riskLbl = obs.is_headless ? "HEADLESS" : obs.is_bot ? "BOT" : `${t("Server Score")} ${Number(obs.suspicion_score) || 0}`;
-                    const abuseBadge = obs.abuse_score != null
-                      ? `<span class="pill ${obs.abuse_score >= 75 ? "err" : obs.abuse_score >= 25 ? "warn" : "ok"}">Abuse ${Number(obs.abuse_score)}${obs.abuse_country ? ` · ${esc(obs.abuse_country)}` : ""}${obs.abuse_is_tor ? " · TOR" : ""}</span>`
-                      : "";
+                    const score = Number(obs.suspicion_score) || 0;
+                    const riskCls = obs.is_headless || obs.is_bot || score >= 60 ? "err" : score >= 30 ? "warn" : "ok";
+                    const abuseBadge =
+                      obs.abuse_score != null
+                        ? `<span class="pill ${obs.abuse_score >= 75 ? "err" : obs.abuse_score >= 25 ? "warn" : "ok"}">Abuse ${Number(obs.abuse_score)}</span>`
+                        : "";
                     const webrtcBadge = js?.webrtc_ip_mismatch
                       ? `<span class="pill err">${esc(t("WebRTC IP Leak"))}</span>`
                       : js?.webrtc_local_ips?.length
                         ? `<span class="pill warn">${esc(t("LAN IP Exposed"))}</span>`
-                        : js?.webrtc_mdns
-                          ? `<span class="pill info">${esc(t("mDNS Protected"))}</span>`
-                          : "";
-                    const ja3Line = obs.tls_ja3
-                      ? `<div class="muted-sm">JA3: <span class="fp-code">${esc(obs.tls_ja3.slice(0, 12))}</span>${obs.tls_grease ? " · GREASE" : ""}</div>`
-                      : "";
-                    const quicLine = obs.quic_fp || obs.tls_alpn_h3
-                      ? `<div class="muted-sm">${obs.tls_alpn_h3 ? `<span class="pill info">H3</span> ` : ""}${obs.quic_fp ? `QUIC: <span class="fp-code">${esc(obs.quic_fp)}</span>` : ""}</div>`
-                      : "";
-                    const protoBadge = js?.proto_mismatch
-                      ? `<span class="pill warn">${esc(t("Proto Mismatch"))}</span>`
-                      : "";
-                    const geoBadge = obs.geo_country
-                      ? `<span class="pill info">${esc(obs.geo_country)}${obs.geo_continent ? ` · ${esc(obs.geo_continent)}` : ""}</span>`
-                      : "";
+                        : "";
+                    const protoBadge = js?.proto_mismatch ? `<span class="pill warn">${esc(t("Proto Mismatch"))}</span>` : "";
+                    const geoCode = obs.geo_country || obs.abuse_country || "";
+                    const geoBadge = geoCode ? `<span class="pill info">${esc(geoCode)}</span>` : "";
+                    const torBadge = obs.abuse_is_tor ? `<span class="pill warn">TOR</span>` : "";
+                    const isMitigated = obs.is_bot || obs.is_headless || score >= 60 || (obs.abuse_score ?? 0) >= 75;
+                    const rowCls = isMitigated ? "log-row-mitigated" : "";
+                    const transportTags = [
+                      obs.tls_alpn_h3 ? `<span class="pill info">H3</span>` : "",
+                      obs.tls_grease ? `<span class="pill">GREASE</span>` : "",
+                      obs.tls_ja3 ? `<span class="pill">TLS</span>` : "",
+                    ]
+                      .filter(Boolean)
+                      .join(" ");
+                    const subIdentity = obs.abuse_isp ? esc(obs.abuse_isp) : `<span class="fp-code">${esc((obs.ip_hmac || "").slice(0, 12))}</span>`;
+                    const anomalyCount = (obs.challenge_count || 0) + (obs.rate_limited_count || 0);
                     return `
-                  <tr class="fp-table-row" data-fp-idx="${idx}">
-                    <td><div><strong>${esc(ipPrimary)}</strong> ${geoBadge}</div><div class="muted-sm"><span class="fp-code">${esc(obs.ip_hmac)}</span></div></td>
-                    <td><div><span class="fp-code">${esc(obs.fp_hash)}</span> ${srcBadge}</div>${ja3Line}${quicLine}</td>
-                    <td><div><strong>${esc(obs.browser_family || "-")}</strong> · ${esc(obs.os_family || "-")}</div><div class="muted-sm">${esc(obs.device_type || "-")}</div></td>
-                    <td><span class="muted-sm">${esc(jsSum)}</span></td>
-                    <td><div><code>${esc(obs.service_tag)}</code></div><div class="muted-sm">${esc(obs.node_tag)}</div></td>
-                    <td><div style="display:flex;flex-wrap:wrap;gap:4px;"><span class="pill ${riskCls}">${esc(riskLbl)}</span>${abuseBadge}${webrtcBadge}${protoBadge}</div></td>
-                    <td><div><strong>${formatCompact(obs.request_count)}</strong></div><div class="muted-sm">${obs.challenge_count || 0} ch · ${obs.rate_limited_count || 0} 429</div></td>
-                    <td>${esc(formatDateTime(obs.last_seen_ts))}</td>
+                  <tr class="fp-table-row ${rowCls}" data-fp-idx="${idx}">
+                    <td>
+                      <div><strong>${esc(ipPrimary)}</strong> ${geoBadge} ${torBadge}</div>
+                      <div class="muted-sm">${subIdentity}</div>
+                    </td>
+                    <td>
+                      <div><strong>${esc(obs.browser_family || "-")}</strong> · ${esc(obs.os_family || "-")} · ${esc(obs.device_type || "-")}</div>
+                      <div class="muted-sm" style="display:flex;align-items:center;gap:4px;margin-top:2px;flex-wrap:wrap;">${srcBadge} ${transportTags}</div>
+                    </td>
+                    <td>
+                      <div style="display:flex;flex-wrap:wrap;gap:4px;align-items:center;">
+                        <span class="fp-score-wrap" title="${esc(t("Server Score"))} ${score}/100">
+                          <span class="fp-score-bar"><span class="fp-score-fill ${riskCls}" style="width:${Math.min(100, score)}%;"></span></span>
+                          <span class="pill ${riskCls}">${score}</span>
+                        </span>
+                        ${abuseBadge}
+                        ${obs.is_headless ? `<span class="pill err">HEADLESS</span>` : ""}
+                        ${obs.is_bot ? `<span class="pill err">BOT</span>` : ""}
+                        ${webrtcBadge}
+                        ${protoBadge}
+                      </div>
+                    </td>
+                    <td>
+                      <div><code>${esc(obs.service_tag)}</code></div>
+                      <div class="muted-sm">${esc(obs.host || obs.node_tag || "-")}</div>
+                    </td>
+                    <td>
+                      <div><strong>${formatCompact(obs.request_count)}</strong> req</div>
+                      <div class="muted-sm">${anomalyCount > 0 ? `${obs.challenge_count || 0} PoW · ${obs.rate_limited_count || 0} 429` : "clean"}</div>
+                    </td>
+                    <td>
+                      <div>${esc(formatDateTime(obs.last_seen_ts))}</div>
+                      ${obs.first_seen_ts && obs.first_seen_ts !== obs.last_seen_ts ? `<div class="muted-sm">since ${esc(formatDateTime(obs.first_seen_ts))}</div>` : ""}
+                    </td>
                   </tr>`;
                   })
-                  .join("") || `<tr><td colspan="8" class="muted">${esc(t("No visitor fingerprints match."))}</td></tr>`
+                  .join("") || `<tr><td colspan="6" class="muted">${esc(t("No visitor fingerprints match."))}</td></tr>`
               }
             </tbody>
           </table>
@@ -1002,7 +1121,7 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
     const triggerSearch = () => {
       fpFilters.q = el("fp-search-q")?.value.trim() || "";
       fpFilters.ip = el("fp-search-ip")?.value.trim() || "";
-      fpFilters.fp = el("fp-search-fp")?.value.trim() || "";
+      fpFilters.fp = "";
       fpFilters.offset = 0;
       refreshVisitors();
     };
@@ -1014,9 +1133,10 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
     el("btn-fp-export")?.addEventListener("click", () => {
       downloadJson("exposure-visitor-fingerprints.json", items);
     });
-    ["fp-search-q", "fp-search-ip", "fp-search-fp"].forEach((id) => {
+    ["fp-search-q", "fp-search-ip"].forEach((id) => {
       el(id)?.addEventListener("keydown", (ev) => { if (ev.key === "Enter") { ev.preventDefault(); triggerSearch(); } });
     });
+    el("fp-sort-select")?.addEventListener("change", (ev) => { fpFilters.sort = ev.target.value || "last_seen"; fpFilters.offset = 0; refreshVisitors(); });
     el("fp-node-filter")?.addEventListener("change", (ev) => { fpFilters.node = ev.target.value; fpFilters.offset = 0; refreshVisitors(); });
     el("fp-svc-filter")?.addEventListener("change", (ev) => { fpFilters.service = ev.target.value; fpFilters.offset = 0; refreshVisitors(); });
     el("fp-country-filter")?.addEventListener("change", (ev) => { fpFilters.country = ev.target.value; fpFilters.offset = 0; refreshVisitors(); });
@@ -1045,7 +1165,7 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
               ? `<span class="pill warn">${esc(t("LAN IP Exposed"))}</span>`
               : `<span class="pill ok">${esc(t("No WebRTC IP leak detected"))}</span>`;
           webrtcHtml = `
-            <div style="font-size:12px;font-weight:700;margin:12px 0 6px;color:var(--accent);">${esc(t("WebRTC Leak Detection"))}</div>
+            <div class="fp-section-hd">${esc(t("WebRTC Leak Detection"))}</div>
             <div class="fp-detail-grid">
               <div class="fp-kv"><div class="fp-kv-lbl">Verdict &amp; Status</div><div class="fp-kv-val">${verdictPill} <span class="muted-sm">(${esc(js.webrtc_status || "-")}${js.webrtc_mdns ? " · mDNS" : ""})</span></div></div>
               <div class="fp-kv"><div class="fp-kv-lbl">Public / Local ICE IPs</div><div class="fp-kv-val">pub: ${pubList}<br/>lan: ${locList}</div></div>
@@ -1068,31 +1188,34 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
         modalActions.push({ label: t("Close"), cls: "primary" });
 
         openModal({
-          title: `Fingerprint — ${obs.fp_hash}`,
+          title: `${obs.client_ip || obs.ip_prefix || obs.ip_hmac} — ${obs.browser_family || "Client"} · ${obs.os_family || "-"}`,
           bodyHtml: `
-            <div style="font-size:12px;font-weight:700;margin-bottom:6px;color:var(--accent);">${esc(t("Server-Side Unforgeable Signals (Primary Trust Score)"))}</div>
+            <div class="fp-section-hd">${esc(t("Server-Side Unforgeable Signals (Primary Trust Score)"))}</div>
             <div class="fp-detail-grid">
               <div class="fp-kv"><div class="fp-kv-lbl">IP / GeoIP / HMAC</div><div class="fp-kv-val">${esc(obs.client_ip || obs.ip_prefix || "-")} ${obs.geo_country ? `<span class="pill info">${esc(obs.geo_country)}${obs.geo_continent ? ` · ${esc(obs.geo_continent)}` : ""}</span>` : ""}<br/><code>${esc(obs.ip_hmac)}</code></div></div>
-              <div class="fp-kv"><div class="fp-kv-lbl">Route / Host</div><div class="fp-kv-val"><code>${esc(obs.service_tag)}</code> @ ${esc(obs.node_tag)}<br/><span class="muted-sm">${esc(obs.host || "-")}</span></div></div>
+              <div class="fp-kv"><div class="fp-kv-lbl">FP Hash · Source</div><div class="fp-kv-val"><code>${esc(obs.fp_hash)}</code> · ${esc(obs.fp_source || "ua")}</div></div>
               <div class="fp-kv"><div class="fp-kv-lbl">${esc(t("Server Score"))}</div><div class="fp-kv-val"><strong>${Number(obs.suspicion_score) || 0}/100</strong> · bot:${obs.is_bot ? "yes" : "no"} · headless:${obs.is_headless ? "yes" : "no"}</div></div>
-              <div class="fp-kv"><div class="fp-kv-lbl">${esc(t("TLS JA3 / GREASE"))}</div><div class="fp-kv-val">JA3: <code>${esc(obs.tls_ja3 || "-")}</code>${obs.quic_fp ? `<br/>QUIC: <code>${esc(obs.quic_fp)}</code>` : ""}<br/><span class="muted-sm">ciphers: ${Number(obs.tls_cipher_count) || 0} · GREASE: ${obs.tls_grease ? "yes" : "no"}${obs.tls_alpn_h3 ? " · ALPN h3" : ""}</span></div></div>
               <div class="fp-kv"><div class="fp-kv-lbl">${esc(t("AbuseIPDB Reputation"))}</div><div class="fp-kv-val">${abuseHtml}</div></div>
-              <div class="fp-kv"><div class="fp-kv-lbl">Traffic</div><div class="fp-kv-val">${formatCompact(obs.request_count)} req · ${obs.challenge_count || 0} PoW · ${obs.rate_limited_count || 0} 429</div></div>
+              <div class="fp-kv"><div class="fp-kv-lbl">${esc(t("TLS JA3 / GREASE"))}</div><div class="fp-kv-val">JA3: <code>${esc(obs.tls_ja3 || "-")}</code>${obs.quic_fp ? `<br/>QUIC: <code>${esc(obs.quic_fp)}</code>` : ""}<br/><span class="muted-sm">ciphers: ${Number(obs.tls_cipher_count) || 0} · GREASE: ${obs.tls_grease ? "yes" : "no"}${obs.tls_alpn_h3 ? " · ALPN h3" : ""}</span></div></div>
+              <div class="fp-kv"><div class="fp-kv-lbl">Route · Traffic</div><div class="fp-kv-val"><code>${esc(obs.service_tag)}</code> @ ${esc(obs.node_tag)} (${esc(obs.host || "-")})<br/><span class="muted-sm">${formatCompact(obs.request_count)} req · ${obs.challenge_count || 0} PoW · ${obs.rate_limited_count || 0} 429</span></div></div>
             </div>
-            <div class="fp-ua-box" style="margin-top:8px;">${esc(obs.user_agent || "(empty)")}</div>
+            <div class="fp-section-hd">${esc(t("User-Agent"))}</div>
+            <div class="fp-ua-box">${esc(obs.user_agent || "(empty)")}</div>
             ${webrtcHtml}
             ${
               js
                 ? `
-              <div style="font-size:12px;font-weight:700;margin:12px 0 6px;color:var(--text-muted);">${esc(t("Client-Side Auxiliary BrowserLeaks Signals (Untrusted · Tamper Detection Only)"))}</div>
-              <div class="fp-detail-grid">
-                <div class="fp-kv"><div class="fp-kv-lbl">Canvas / Audio / Fonts</div><div class="fp-kv-val">cv: <code>${esc(js.canvas_hash || "-")}</code> · au: <code>${esc(js.audio_hash || "-")}</code><br/>fonts: <code>${esc(js.fonts_hash || "-")}</code> (${Number(js.fonts_count) || 0} detected)</div></div>
-                <div class="fp-kv"><div class="fp-kv-lbl">WebGL GPU &amp; Extensions</div><div class="fp-kv-val">${esc(js.webgl || "-")}<br/><span class="muted-sm">vendor: ${esc(js.webgl_vendor || "-")} · ext: <code>${esc(js.webgl_ext_hash || "-")}</code> · maxTex: ${Number(js.webgl_max_tex) || 0}</span></div></div>
-                <div class="fp-kv"><div class="fp-kv-lbl">Screen &amp; Media Prefs</div><div class="fp-kv-val">${esc(js.screen || "-")} (avail ${esc(js.avail_screen || "-")}) · DPR ${esc(js.dpr || "1")}<br/><span class="muted-sm">${esc(js.media_prefs || "-")}</span></div></div>
-                <div class="fp-kv"><div class="fp-kv-lbl">Timezone &amp; Locale</div><div class="fp-kv-val">${esc(js.tz || "-")} (UTC offset ${Number(js.tz_offset) || 0}m)<br/><span class="muted-sm">intl: ${esc(js.intl_locale || "-")} · langs: ${esc(js.languages || js.lang || "-")}</span></div></div>
-                <div class="fp-kv"><div class="fp-kv-lbl">Hardware &amp; UA-CH</div><div class="fp-kv-val">${Number(js.cores) || 0} cores · ${Number(js.mem) || 0} GB · touch:${Number(js.touch) || 0} · plugins:${Number(js.plugins_count) || 0} · voices:${Number(js.speech_voices) || 0}<br/><span class="muted-sm">${esc(js.ua_brands || js.platform || "-")}</span></div></div>
-                <div class="fp-kv"><div class="fp-kv-lbl">${esc(t("Transport Protocol"))} &amp; Storage / ${esc(t("Automation & Tamper Flags"))}</div><div class="fp-kv-val">proto: <code>${esc(js.next_hop_protocol || "-")}</code> ${js.proto_mismatch ? `<span class="pill warn">${esc(t("Proto Mismatch"))}</span>` : ""} · <code>${esc(js.storage_flags || "-")}</code><br/><div style="margin-top:4px;">${tamperHtml}</div></div></div>
-              </div>`
+              <details style="margin-top:8px;">
+                <summary class="fp-section-hd" style="cursor:pointer;color:var(--muted);">${esc(t("Client-Side Auxiliary BrowserLeaks Signals (Untrusted · Tamper Detection Only)"))}</summary>
+                <div class="fp-detail-grid" style="margin-top:8px;">
+                  <div class="fp-kv"><div class="fp-kv-lbl">Canvas / Audio / Fonts</div><div class="fp-kv-val">cv: <code>${esc(js.canvas_hash || "-")}</code> · au: <code>${esc(js.audio_hash || "-")}</code><br/>fonts: <code>${esc(js.fonts_hash || "-")}</code> (${Number(js.fonts_count) || 0} detected)</div></div>
+                  <div class="fp-kv"><div class="fp-kv-lbl">WebGL GPU &amp; Extensions</div><div class="fp-kv-val">${esc(js.webgl || "-")}<br/><span class="muted-sm">vendor: ${esc(js.webgl_vendor || "-")} · ext: <code>${esc(js.webgl_ext_hash || "-")}</code> · maxTex: ${Number(js.webgl_max_tex) || 0}</span></div></div>
+                  <div class="fp-kv"><div class="fp-kv-lbl">Screen &amp; Media Prefs</div><div class="fp-kv-val">${esc(js.screen || "-")} (avail ${esc(js.avail_screen || "-")}) · DPR ${esc(js.dpr || "1")}<br/><span class="muted-sm">${esc(js.media_prefs || "-")}</span></div></div>
+                  <div class="fp-kv"><div class="fp-kv-lbl">Timezone &amp; Locale</div><div class="fp-kv-val">${esc(js.tz || "-")} (UTC offset ${Number(js.tz_offset) || 0}m)<br/><span class="muted-sm">intl: ${esc(js.intl_locale || "-")} · langs: ${esc(js.languages || js.lang || "-")}</span></div></div>
+                  <div class="fp-kv"><div class="fp-kv-lbl">Hardware &amp; UA-CH</div><div class="fp-kv-val">${Number(js.cores) || 0} cores · ${Number(js.mem) || 0} GB · touch:${Number(js.touch) || 0} · plugins:${Number(js.plugins_count) || 0} · voices:${Number(js.speech_voices) || 0}<br/><span class="muted-sm">${esc(js.ua_brands || js.platform || "-")}</span></div></div>
+                  <div class="fp-kv"><div class="fp-kv-lbl">${esc(t("Transport Protocol"))} &amp; Storage / ${esc(t("Automation & Tamper Flags"))}</div><div class="fp-kv-val">proto: <code>${esc(js.next_hop_protocol || "-")}</code> ${js.proto_mismatch ? `<span class="pill warn">${esc(t("Proto Mismatch"))}</span>` : ""} · <code>${esc(js.storage_flags || "-")}</code><br/><div style="margin-top:4px;">${tamperHtml}</div></div></div>
+                </div>
+              </details>`
                 : ""
             }`,
           actions: modalActions,
@@ -1111,6 +1234,7 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
     if (fpFilters.country && fpFilters.country !== "all") qs.set("country", fpFilters.country);
     if (fpFilters.verified !== "all") qs.set("verified", fpFilters.verified);
     if (fpFilters.risk !== "all") qs.set("risk", fpFilters.risk);
+    if (fpFilters.sort && fpFilters.sort !== "last_seen") qs.set("sort", fpFilters.sort);
     qs.set("offset", String(fpFilters.offset || 0));
     qs.set("limit", String(fpFilters.limit || 50));
     applyGlobalTimeRange(qs);

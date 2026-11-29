@@ -412,6 +412,8 @@ pub enum MaintainerQuery {
         #[serde(default)]
         risk: Option<String>,
         #[serde(default)]
+        sort: Option<String>,
+        #[serde(default)]
         ip: Option<String>,
         #[serde(default)]
         ip_hmac: Option<String>,

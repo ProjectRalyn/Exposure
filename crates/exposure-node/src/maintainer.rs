@@ -687,6 +687,7 @@ impl MaintainerService {
                 country,
                 verified,
                 risk,
+                sort,
                 ip,
                 ip_hmac,
                 fp,
@@ -696,8 +697,8 @@ impl MaintainerService {
                 limit,
             } => {
                 db.query_fingerprints(
-                    from_ms, to_ms, node, service, country, verified, risk, ip, ip_hmac, fp, q,
-                    q_ip_hmac, offset, limit,
+                    from_ms, to_ms, node, service, country, verified, risk, sort, ip, ip_hmac, fp,
+                    q, q_ip_hmac, offset, limit,
                 )
                 .await
             }
@@ -805,7 +806,8 @@ impl MaintainerService {
             .unwrap_or_default();
         let fingerprints = db
             .query_fingerprints(
-                None, None, None, None, None, None, None, None, None, None, None, None, 0, 200,
+                None, None, None, None, None, None, None, None, None, None, None, None, None, 0,
+                200,
             )
             .await
             .ok()

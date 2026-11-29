@@ -15,9 +15,53 @@ export function formatBytes(bytes) {
   return `${b} B`;
 }
 
+export function parseTimestamp(isoOrEpoch) {
+  if (isoOrEpoch == null || isoOrEpoch === "") return null;
+  if (isoOrEpoch instanceof Date) {
+    return Number.isNaN(isoOrEpoch.getTime()) ? null : isoOrEpoch;
+  }
+  if (typeof isoOrEpoch === "number") {
+    if (!Number.isFinite(isoOrEpoch) || isoOrEpoch <= 0) return null;
+    const ms = isoOrEpoch >= 1e12 ? isoOrEpoch : isoOrEpoch * 1000;
+    const d = new Date(ms);
+    return Number.isNaN(d.getTime()) ? null : d;
+  }
+  let s = String(isoOrEpoch).trim();
+  if (!s) return null;
+  if (/^\d+(\.\d+)?$/.test(s)) {
+    const n = Number(s);
+    if (!Number.isFinite(n) || n <= 0) return null;
+    const ms = n >= 1e12 ? n : n * 1000;
+    const d = new Date(ms);
+    return Number.isNaN(d.getTime()) ? null : d;
+  }
+  // Truncate sub-millisecond fractional digits (e.g. RFC3339 nanoseconds) so Safari/WebKit parses cleanly.
+  s = s.replace(/(\.\d{3})\d+/, "$1");
+  // Treat naive "YYYY-MM-DD HH:MM:SS" or "YYYY-MM-DDTHH:MM:SS" without offset as UTC.
+  if (/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(\.\d+)?$/.test(s)) {
+    s = `${s.replace(" ", "T")}Z`;
+  }
+  const d = new Date(s);
+  return Number.isNaN(d.getTime()) ? null : d;
+}
+
+export function getBrowserTimeZoneLabel() {
+  const offsetMins = -new Date().getTimezoneOffset();
+  const sign = offsetMins >= 0 ? "+" : "-";
+  const absMins = Math.abs(offsetMins);
+  const hh = Math.floor(absMins / 60);
+  const mm = absMins % 60;
+  const utcOffset = mm ? `UTC${sign}${hh}:${String(mm).padStart(2, "0")}` : `UTC${sign}${hh}`;
+  try {
+    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    if (tz) return `${tz} (${utcOffset})`;
+  } catch {}
+  return utcOffset;
+}
+
 export function formatMinute(epochSec) {
-  if (!epochSec) return "-";
-  const d = new Date(Number(epochSec) * 1000);
+  const d = parseTimestamp(epochSec);
+  if (!d) return "-";
   const hh = String(d.getHours()).padStart(2, "0");
   const mm = String(d.getMinutes()).padStart(2, "0");
   return `${hh}:${mm}`;
@@ -25,8 +69,8 @@ export function formatMinute(epochSec) {
 
 export function formatDateTime(isoOrEpoch) {
   if (!isoOrEpoch) return "-";
-  const d = typeof isoOrEpoch === "number" ? new Date(isoOrEpoch * 1000) : new Date(isoOrEpoch);
-  if (Number.isNaN(d.getTime())) return String(isoOrEpoch);
+  const d = parseTimestamp(isoOrEpoch);
+  if (!d) return String(isoOrEpoch);
   const mo = String(d.getMonth() + 1).padStart(2, "0");
   const da = String(d.getDate()).padStart(2, "0");
   const hh = String(d.getHours()).padStart(2, "0");
