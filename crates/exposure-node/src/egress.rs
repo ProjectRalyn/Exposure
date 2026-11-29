@@ -40,8 +40,8 @@ const ERROR_SNIPPET_MAX_BYTES: usize = 4096;
 const ERROR_SNIPPET_READ_TIMEOUT: Duration = Duration::from_millis(500);
 const ERROR_SUMMARY_MAX_CHARS: usize = 240;
 
-pub(crate) const RAY_ID_HEADER: &str = "x-exposure-ray";
-pub(crate) const INTERNAL_UPSTREAM_ERR_HEADER: &str = "x-exposure-upstream-error";
+pub(crate) const RAY_ID_HEADER: &str = "x-ray-id";
+pub(crate) const INTERNAL_UPSTREAM_ERR_HEADER: &str = "x-edge-upstream-error";
 
 pub type ProxyBody = BoxBody<Bytes, hyper::Error>;
 

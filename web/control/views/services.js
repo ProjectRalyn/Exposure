@@ -700,7 +700,7 @@ export function createServicesView({ store, navigate }) {
           ${
             (draft.cache?.enabled ?? defs.ingress.cache?.enabled)
               ? `<div class="inspector-row">
-                  <label><span>Cache TTL Override (s)</span><input id="sd-ca-ttl" type="number" min="0" value="${draft.cache?.default_ttl_secs ?? ""}" placeholder="Default (${defs.ingress.cache?.default_ttl_secs ?? 60}s)" /></label>
+                  <label><span>Cache TTL Override (s)</span><input id="sd-ca-ttl" type="number" min="0" value="${draft.cache?.override_ttl_secs ?? ""}" placeholder="Default (${defs.ingress.cache?.override_ttl_secs ?? 60}s)" /></label>
                   <label><span>Stale-if-Error (s)</span><input id="sd-ca-stale" type="number" min="0" value="${draft.cache?.stale_if_error_secs ?? ""}" placeholder="Default (${defs.ingress.cache?.stale_if_error_secs ?? 300}s)" /></label>
                 </div>
                 <div class="tri-stack">
@@ -802,7 +802,7 @@ export function createServicesView({ store, navigate }) {
       wireBinSliders(drawer.body, "data-sd-bin", (f, val) => { draft[f] = val; });
       wireTriSliders(drawer.body, "data-sd-tri", (f, val) => { draft[f] = val; });
       const ensureDraftCache = () => {
-        if (!draft.cache) draft.cache = { enabled: null, default_ttl_secs: null, stale_if_error_secs: null, respect_cache_control: null, ignore_query_string: null, bypass_cookie_prefixes: [] };
+        if (!draft.cache) draft.cache = { enabled: null, override_ttl_secs: null, stale_if_error_secs: null, respect_cache_control: null, ignore_query_string: null, bypass_cookie_prefixes: [] };
         return draft.cache;
       };
       wireTriSliders(drawer.body, "data-sd-ca-tri", (f, val) => {
@@ -810,7 +810,7 @@ export function createServicesView({ store, navigate }) {
         if (f === "enabled") renderDrawerContent();
       });
       el("sd-ca-ttl")?.addEventListener("input", (ev) => {
-        ensureDraftCache().default_ttl_secs = ev.target.value.trim() ? parseNum(ev.target.value, 60, 0) : null;
+        ensureDraftCache().override_ttl_secs = ev.target.value.trim() ? parseNum(ev.target.value, 60, 0) : null;
       });
       el("sd-ca-stale")?.addEventListener("input", (ev) => {
         ensureDraftCache().stale_if_error_secs = ev.target.value.trim() ? parseNum(ev.target.value, 300, 0) : null;

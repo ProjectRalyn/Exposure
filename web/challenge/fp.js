@@ -7,7 +7,7 @@ import { collectBrowserLeaksFingerprint } from "./collector.js";
     const scriptEl = document.currentScript;
     const token = scriptEl && scriptEl.dataset ? scriptEl.dataset.t : "";
     if (!token) return;
-    const dedupKey = `exposure_fp_sent_${token.slice(0, 16)}`;
+    const dedupKey = `edge_fp_sent_${token.slice(0, 16)}`;
     try {
       if (window.sessionStorage && window.sessionStorage.getItem(dedupKey)) return;
       if (window.sessionStorage) window.sessionStorage.setItem(dedupKey, "1");

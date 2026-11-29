@@ -210,7 +210,7 @@ export function createSystemView({ api, store }) {
           <div class="inspector-row">
             <label><span>Memory Budget (MiB)</span><input id="sd-ca-mem" type="number" min="1" value="${Math.round((ca.max_memory_bytes || 67108864) / 1048576)}" /></label>
             <label><span>Max Object (MiB)</span><input id="sd-ca-obj" type="number" min="1" value="${Math.max(1, Math.round((ca.max_object_bytes || 4194304) / 1048576))}" /></label>
-            <label><span>Default TTL (s)</span><input id="sd-ca-ttl" type="number" min="0" value="${ca.default_ttl_secs ?? 60}" /></label>
+            <label><span>${esc(t("Cache TTL Override (s)"))}</span><input id="sd-ca-ttl" type="number" min="0" value="${ca.override_ttl_secs ?? 60}" /></label>
             <label><span>Stale-if-Error (s)</span><input id="sd-ca-stale" type="number" min="0" value="${ca.stale_if_error_secs ?? 300}" /></label>
           </div>
           <label style="margin-top:8px;"><span>Bypass Cookie Prefixes (CSV)</span>
@@ -288,7 +288,7 @@ export function createSystemView({ api, store }) {
     wireBinSliders(container, "data-sd-ca-bin", (f, v) => store.mutate((s) => { ensureCa(s)[f] = v; }, false));
     el("sd-ca-mem")?.addEventListener("input", (ev) => store.mutate((s) => { ensureCa(s).max_memory_bytes = parseNum(ev.target.value, 64, 1, 16384) * 1048576; }, false));
     el("sd-ca-obj")?.addEventListener("input", (ev) => store.mutate((s) => { ensureCa(s).max_object_bytes = parseNum(ev.target.value, 4, 1, 512) * 1048576; }, false));
-    el("sd-ca-ttl")?.addEventListener("input", (ev) => store.mutate((s) => { ensureCa(s).default_ttl_secs = parseNum(ev.target.value, 60, 0); }, false));
+    el("sd-ca-ttl")?.addEventListener("input", (ev) => store.mutate((s) => { ensureCa(s).override_ttl_secs = parseNum(ev.target.value, 60, 0); }, false));
     el("sd-ca-stale")?.addEventListener("input", (ev) => store.mutate((s) => { ensureCa(s).stale_if_error_secs = parseNum(ev.target.value, 300, 0); }, false));
     el("sd-ca-ck")?.addEventListener("input", (ev) => store.mutate((s) => { ensureCa(s).bypass_cookie_prefixes = ev.target.value.split(",").map((x) => x.trim()).filter(Boolean); }, false));
   }

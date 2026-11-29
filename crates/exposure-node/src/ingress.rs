@@ -42,7 +42,8 @@ use uuid::Uuid;
 use crate::abuseipdb::{AbuseIpDbClient, AbuseReportFacts, ReportOutcome};
 use crate::ban::{AutoBanManager, OffenseContext, OffenseKind};
 use crate::cache::{
-    CacheLookup, CachedEntry, EdgeCache, EffectiveCachePolicy, build_response_from_cache,
+    CACHE_STATUS_HEADER, CacheLookup, CachedEntry, EdgeCache, EffectiveCachePolicy,
+    build_response_from_cache,
 };
 use crate::egress::{
     INTERNAL_UPSTREAM_ERR_HEADER, PrefixBody, ProxyBody, RAY_ID_HEADER, attach_ray_id_header,
@@ -3552,7 +3553,7 @@ impl IngressServer {
                                 .status(StatusCode::FORBIDDEN)
                                 .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
                                 .header(header::CACHE_CONTROL, "no-store")
-                                .header("x-exposure-ray", &ray_id)
+                                .header(RAY_ID_HEADER, &ray_id)
                                 .body(full_body(
                                     serde_json::json!({
                                         "error": "abuseipdb_blocked",
@@ -3614,6 +3615,7 @@ impl IngressServer {
             match self.cache.lookup(
                 &cache_policy,
                 &rule.service_tag,
+                scheme_str,
                 &orig_method,
                 &host,
                 &path_and_query,
@@ -3734,7 +3736,6 @@ impl IngressServer {
                     stale_fallback = Some((base_key, entry));
                 }
                 CacheLookup::Miss { base_key } => {
-                    self.cache.record_miss();
                     cache_store_key = Some(base_key);
                 }
                 CacheLookup::Bypass => {
@@ -3775,7 +3776,8 @@ impl IngressServer {
         strip_hop_by_hop_headers(req.headers_mut(), use_h2_mesh, is_upgrade);
 
         if let Ok(hv) = HeaderValue::from_str(&client_ip.to_string()) {
-            req.headers_mut().insert("x-forwarded-for", hv);
+            req.headers_mut().insert("x-forwarded-for", hv.clone());
+            req.headers_mut().insert("x-real-ip", hv);
         }
         req.headers_mut().insert(
             "x-forwarded-proto",
@@ -4084,7 +4086,9 @@ impl IngressServer {
         let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
         match proxy_res {
             Ok(mut resp) => {
-                // Always strip internal mesh header before caching or returning to external clients.
+                // Always strip internal mesh header and spoofable edge headers before caching or returning to external clients.
+                resp.headers_mut().remove(CACHE_STATUS_HEADER);
+                resp.headers_mut().remove("x-waf");
                 let upstream_err_hdr = resp
                     .headers_mut()
                     .remove(INTERNAL_UPSTREAM_ERR_HEADER)
@@ -4119,7 +4123,7 @@ impl IngressServer {
                                         || lookup_h.contains_key(header::IF_MODIFIED_SINCE)
                                     {
                                         resp.headers_mut().insert(
-                                            "x-exposure-cache",
+                                            CACHE_STATUS_HEADER,
                                             HeaderValue::from_static("BYPASS"),
                                         );
                                     } else {
@@ -4168,13 +4172,9 @@ impl IngressServer {
                         )
                         .await;
                     } else {
-                        let status_hdr = if cache_store_key.is_some() {
-                            "MISS"
-                        } else {
-                            "BYPASS"
-                        };
+                        self.cache.record_bypass();
                         resp.headers_mut()
-                            .insert("x-exposure-cache", HeaderValue::from_static(status_hdr));
+                            .insert(CACHE_STATUS_HEADER, HeaderValue::from_static("BYPASS"));
                     }
                 }
                 if let Some(ref fp_token) = fp_inject_token {
@@ -4190,7 +4190,7 @@ impl IngressServer {
                 }
                 let cache_hdr = resp
                     .headers()
-                    .get("x-exposure-cache")
+                    .get(CACHE_STATUS_HEADER)
                     .and_then(|v| v.to_str().ok())
                     .map(str::to_string);
                 let logged_err = if resp.status().is_server_error() {
@@ -4415,9 +4415,10 @@ async fn maybe_store_in_cache(
     // Bound concurrent in-flight buffering globally (memory-amplification DoS protection).
     // Under heavy buffering load, bypass cache instead of blocking upstream response streaming.
     let Ok(_buffer_permit) = buffer_sem.try_acquire_owned() else {
+        cache.record_bypass();
         let mut resp = resp;
         resp.headers_mut()
-            .insert("x-exposure-cache", HeaderValue::from_static("BYPASS"));
+            .insert(CACHE_STATUS_HEADER, HeaderValue::from_static("BYPASS"));
         return resp;
     };
     let (mut parts, mut body) = resp.into_parts();
@@ -4453,9 +4454,10 @@ async fn maybe_store_in_cache(
     }
 
     if exceeded {
+        cache.record_bypass();
         parts
             .headers
-            .insert("x-exposure-cache", HeaderValue::from_static("BYPASS"));
+            .insert(CACHE_STATUS_HEADER, HeaderValue::from_static("BYPASS"));
         let chained = PrefixBody {
             prefix: Some(Bytes::from(collected)),
             rest: body,
@@ -4476,10 +4478,15 @@ async fn maybe_store_in_cache(
     if let Ok(hv) = HeaderValue::from_str(&bytes.len().to_string()) {
         parts.headers.insert(header::CONTENT_LENGTH, hv);
     }
+    if stored {
+        cache.record_miss();
+    } else {
+        cache.record_bypass();
+    }
     // Only report MISS when the object actually entered the cache; otherwise the response was
     // streamed but rejected by the cacheability guards (Vary/cookie/TTL), which is a BYPASS.
     parts.headers.insert(
-        "x-exposure-cache",
+        CACHE_STATUS_HEADER,
         HeaderValue::from_static(if stored { "MISS" } else { "BYPASS" }),
     );
     Response::from_parts(parts, full_body(bytes))
@@ -4781,8 +4788,8 @@ fn build_waf_block_response(
             .status(StatusCode::FORBIDDEN)
             .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
             .header(header::CACHE_CONTROL, "no-store")
-            .header("x-exposure-waf", "BLOCK")
-            .header("x-exposure-ray", ray_id)
+            .header("x-waf", "BLOCK")
+            .header(RAY_ID_HEADER, ray_id)
             .header(header::VARY, "Accept-Encoding");
         if let Some(encoding) = encoding {
             builder = builder.header(header::CONTENT_ENCODING, encoding);
@@ -4800,8 +4807,8 @@ fn build_waf_block_response(
         .status(StatusCode::FORBIDDEN)
         .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
         .header(header::CACHE_CONTROL, "no-store")
-        .header("x-exposure-waf", "BLOCK")
-        .header("x-exposure-ray", ray_id)
+        .header("x-waf", "BLOCK")
+        .header(RAY_ID_HEADER, ray_id)
         .body(full_body(body))
         .unwrap()
 }
@@ -4963,7 +4970,7 @@ mod tests {
         };
         let api_resp = build_waf_block_response(&finding, true, false, "raywaf1", None, "");
         assert_eq!(api_resp.status(), StatusCode::FORBIDDEN);
-        assert_eq!(api_resp.headers().get("x-exposure-waf").unwrap(), "BLOCK");
+        assert_eq!(api_resp.headers().get("x-waf").unwrap(), "BLOCK");
         assert_eq!(
             api_resp.headers().get(header::CONTENT_TYPE).unwrap(),
             "application/json; charset=utf-8"
@@ -5270,7 +5277,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r1.status(), 200);
-        assert!(r1.headers().get("x-exposure-waf").is_none());
+        assert!(r1.headers().get("x-waf").is_none());
         assert!(r1.headers().get("x-powered-by").is_none());
         assert!(r1.headers().get("x-backend-node").is_none());
         assert_eq!(
@@ -6406,7 +6413,7 @@ mod tests {
                                 Response::builder()
                                     .status(StatusCode::INTERNAL_SERVER_ERROR)
                                     .header(header::CONTENT_TYPE, "application/json")
-                                    .header("x-exposure-upstream-error", "spoofed-by-origin")
+                                    .header(INTERNAL_UPSTREAM_ERR_HEADER, "spoofed-by-origin")
                                     .body(Full::new(Bytes::from_static(
                                         br#"{"error":"database deadlock on orders"}"#,
                                     )))
@@ -6601,7 +6608,7 @@ mod tests {
         .await;
         assert!(waf_resp.starts_with("HTTP/1.1 403"), "{waf_resp}");
         let waf_ray =
-            extract_header(&waf_resp, "x-exposure-ray").expect("missing ray header on waf 403");
+            extract_header(&waf_resp, RAY_ID_HEADER).expect("missing ray header on waf 403");
 
         let (waf_recs, waf_sums, _) = logger.drain_for_maintainer().await;
         assert!(
@@ -6637,11 +6644,11 @@ mod tests {
             "{pass_500}"
         );
         assert!(
-            extract_header(&pass_500, "x-exposure-upstream-error").is_none(),
+            extract_header(&pass_500, INTERNAL_UPSTREAM_ERR_HEADER).is_none(),
             "internal header leaked"
         );
         let pass_ray =
-            extract_header(&pass_500, "x-exposure-ray").expect("missing x-exposure-ray on 500");
+            extract_header(&pass_500, RAY_ID_HEADER).expect("missing x-ray-id on 500");
 
         let (pass_recs, _, _) = logger.drain_for_maintainer().await;
         let ing_pass = pass_recs
@@ -6680,8 +6687,8 @@ mod tests {
         )
         .await;
         assert!(int_500.starts_with("HTTP/1.1 500"), "{int_500}");
-        let int_ray = extract_header(&int_500, "x-exposure-ray")
-            .expect("missing x-exposure-ray on intercepted 500");
+        let int_ray = extract_header(&int_500, RAY_ID_HEADER)
+            .expect("missing x-ray-id on intercepted 500");
         assert!(
             int_500.contains(&int_ray),
             "HTML error page must include ray_id: {int_500}"
@@ -6691,7 +6698,7 @@ mod tests {
             "intercepted response must not leak backend error"
         );
         assert!(
-            extract_header(&int_500, "x-exposure-upstream-error").is_none(),
+            extract_header(&int_500, INTERNAL_UPSTREAM_ERR_HEADER).is_none(),
             "internal header leaked"
         );
 
@@ -6992,7 +6999,7 @@ mod tests {
         get_stream.finish().await.unwrap();
         let get_resp = get_stream.recv_response().await.unwrap();
         assert_eq!(get_resp.status(), StatusCode::OK);
-        assert!(get_resp.headers().contains_key("x-exposure-ray"));
+        assert!(get_resp.headers().contains_key(RAY_ID_HEADER));
         let mut get_body = Vec::new();
         while let Some(mut chunk) = get_stream.recv_data().await.unwrap() {
             while chunk.has_remaining() {

@@ -131,19 +131,19 @@ pub struct NodeCacheConfig {
     /// Maximum number of cached objects (default 10,000).
     #[serde(default = "default_cache_max_entries")]
     pub max_entries: usize,
-    /// Fallback TTL in seconds when upstream omits Cache-Control max-age/s-maxage (default 60s).
+    /// Forced TTL in seconds used ONLY when `respect_cache_control` is `false` (default 60s).
     #[serde(default = "default_cache_ttl_secs")]
-    pub default_ttl_secs: u64,
+    pub override_ttl_secs: u64,
     /// Serve stale cached content for up to N seconds if upstream fails with 5xx / timeout (default 300s).
     #[serde(default = "default_cache_stale_if_error_secs")]
     pub stale_if_error_secs: u64,
-    /// Respect upstream Cache-Control directives (`no-store`, `private`, `no-cache`, `s-maxage`, `max-age`).
+    /// Respect upstream Cache-Control/Expires/Pragma headers (default true). When true, responses without explicit freshness headers are NOT cached.
     #[serde(default = "default_true")]
     pub respect_cache_control: bool,
     /// Ignore URL query string when computing cache keys (default false).
     #[serde(default)]
     pub ignore_query_string: bool,
-    /// Cacheable HTTP status codes (empty = [200, 203, 204, 206, 301, 308, 404, 410]).
+    /// Cacheable HTTP status codes (empty = [200, 203, 204, 301, 308, 404, 410]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cacheable_statuses: Vec<u16>,
     /// Bypass cache when request Cookie header contains a cookie starting with any of these prefixes.
@@ -158,7 +158,7 @@ impl Default for NodeCacheConfig {
             max_memory_bytes: default_cache_max_memory_bytes(),
             max_object_bytes: default_cache_max_object_bytes(),
             max_entries: default_cache_max_entries(),
-            default_ttl_secs: default_cache_ttl_secs(),
+            override_ttl_secs: default_cache_ttl_secs(),
             stale_if_error_secs: default_cache_stale_if_error_secs(),
             respect_cache_control: true,
             ignore_query_string: false,
@@ -174,7 +174,7 @@ pub struct RuleCacheConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default_ttl_secs: Option<u64>,
+    pub override_ttl_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stale_if_error_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -188,7 +188,7 @@ pub struct RuleCacheConfig {
 impl RuleCacheConfig {
     pub fn is_empty(&self) -> bool {
         self.enabled.is_none()
-            && self.default_ttl_secs.is_none()
+            && self.override_ttl_secs.is_none()
             && self.stale_if_error_secs.is_none()
             && self.respect_cache_control.is_none()
             && self.ignore_query_string.is_none()

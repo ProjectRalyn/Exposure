@@ -9,9 +9,10 @@ use http::{HeaderMap, HeaderName, HeaderValue, Method, Response, StatusCode, hea
 
 use crate::egress::{ProxyBody, full_body};
 
-const DEFAULT_CACHEABLE_STATUSES: &[u16] = &[200, 203, 204, 206, 301, 308, 404, 410];
+const DEFAULT_CACHEABLE_STATUSES: &[u16] = &[200, 203, 204, 301, 308, 404, 410];
 const MAX_VARY_HEADERS: usize = 8;
 const MAX_VARIANTS_PER_KEY: usize = 8;
+pub const CACHE_STATUS_HEADER: &str = "x-cache";
 
 #[derive(Debug, Clone)]
 pub struct EffectiveCachePolicy {
@@ -19,7 +20,7 @@ pub struct EffectiveCachePolicy {
     pub max_memory_bytes: u64,
     pub max_object_bytes: u64,
     pub max_entries: usize,
-    pub default_ttl_secs: u64,
+    pub override_ttl_secs: u64,
     pub stale_if_error_secs: u64,
     pub respect_cache_control: bool,
     pub ignore_query_string: bool,
@@ -30,9 +31,9 @@ pub struct EffectiveCachePolicy {
 impl EffectiveCachePolicy {
     pub fn resolve(node: &NodeCacheConfig, rule: Option<&RuleCacheConfig>) -> Self {
         let enabled = rule.and_then(|r| r.enabled).unwrap_or(node.enabled);
-        let default_ttl_secs = rule
-            .and_then(|r| r.default_ttl_secs)
-            .unwrap_or(node.default_ttl_secs);
+        let override_ttl_secs = rule
+            .and_then(|r| r.override_ttl_secs)
+            .unwrap_or(node.override_ttl_secs);
         let stale_if_error_secs = rule
             .and_then(|r| r.stale_if_error_secs)
             .unwrap_or(node.stale_if_error_secs);
@@ -60,7 +61,7 @@ impl EffectiveCachePolicy {
             max_memory_bytes: node.max_memory_bytes.max(1024),
             max_object_bytes: node.max_object_bytes.max(1024),
             max_entries: node.max_entries.max(1),
-            default_ttl_secs,
+            override_ttl_secs,
             stale_if_error_secs,
             respect_cache_control,
             ignore_query_string,
@@ -299,6 +300,7 @@ impl EdgeCache {
         &self,
         policy: &EffectiveCachePolicy,
         service_tag: &str,
+        scheme: &str,
         method: &Method,
         host: &str,
         path_and_query: &str,
@@ -310,6 +312,7 @@ impl EdgeCache {
 
         let base_key = build_base_cache_key(
             service_tag,
+            scheme,
             host,
             path_and_query,
             policy.ignore_query_string,
@@ -319,7 +322,9 @@ impl EdgeCache {
         if req_cc.no_store {
             return CacheLookup::Bypass;
         }
-        let force_revalidate = req_cc.no_cache || req_cc.max_age == Some(0);
+        let pragma_no_cache =
+            !req_headers.contains_key(header::CACHE_CONTROL) && has_pragma_no_cache(req_headers);
+        let force_revalidate = req_cc.no_cache || pragma_no_cache || req_cc.max_age == Some(0);
 
         let now = Instant::now();
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -475,7 +480,11 @@ impl EdgeCache {
             .map(str::to_string);
 
         let cc = parse_cache_control(resp_headers);
-        let stale_secs = cc.stale_if_error.unwrap_or(policy.stale_if_error_secs);
+        let stale_secs = if cc.must_revalidate || cc.proxy_revalidate {
+            0
+        } else {
+            cc.stale_if_error.unwrap_or(policy.stale_if_error_secs)
+        };
 
         let now = Instant::now();
         let expires_at = now + Duration::from_secs(ttl_secs);
@@ -573,7 +582,11 @@ impl EdgeCache {
             return None;
         };
         let cc = parse_cache_control(&merged_headers);
-        let stale_secs = cc.stale_if_error.unwrap_or(policy.stale_if_error_secs);
+        let stale_secs = if cc.must_revalidate || cc.proxy_revalidate {
+            0
+        } else {
+            cc.stale_if_error.unwrap_or(policy.stale_if_error_secs)
+        };
         let now = Instant::now();
         let refreshed = Arc::new(CachedEntry {
             status: old_entry.status,
@@ -642,7 +655,7 @@ pub fn build_response_from_cache(
                 }
                 return rb
                     .header(header::AGE, age.to_string())
-                    .header("x-exposure-cache", cache_status)
+                    .header(CACHE_STATUS_HEADER, cache_status)
                     .body(full_body(""))
                     .unwrap();
             }
@@ -668,23 +681,25 @@ pub fn build_response_from_cache(
     if let Ok(hv) = HeaderValue::from_str(&age.to_string()) {
         h.insert(header::AGE, hv);
     }
-    h.insert("x-exposure-cache", HeaderValue::from_static(cache_status));
+    h.insert(CACHE_STATUS_HEADER, HeaderValue::from_static(cache_status));
     resp
 }
 
 pub fn build_base_cache_key(
     service_tag: &str,
+    scheme: &str,
     host: &str,
     path_and_query: &str,
     ignore_query_string: bool,
 ) -> String {
+    let s = scheme.trim().to_ascii_lowercase();
     let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
     let uri = if ignore_query_string {
         path_and_query.split('?').next().unwrap_or("/")
     } else {
         path_and_query
     };
-    format!("{service_tag}|{h}|{uri}")
+    format!("{service_tag}|{s}|{h}|{uri}")
 }
 
 fn is_request_cache_eligible(
@@ -725,6 +740,8 @@ struct CacheControlDirectives {
     no_store: bool,
     no_cache: bool,
     private: bool,
+    must_revalidate: bool,
+    proxy_revalidate: bool,
     s_maxage: Option<u64>,
     max_age: Option<u64>,
     stale_if_error: Option<u64>,
@@ -755,6 +772,8 @@ fn parse_cache_control(headers: &HeaderMap) -> CacheControlDirectives {
                     "no-store" => out.no_store = true,
                     "no-cache" => out.no_cache = true,
                     "private" => out.private = true,
+                    "must-revalidate" => out.must_revalidate = true,
+                    "proxy-revalidate" => out.proxy_revalidate = true,
                     _ => {}
                 }
             }
@@ -763,44 +782,95 @@ fn parse_cache_control(headers: &HeaderMap) -> CacheControlDirectives {
     out
 }
 
+fn has_pragma_no_cache(headers: &HeaderMap) -> bool {
+    for hv in headers.get_all(header::PRAGMA) {
+        if let Ok(raw) = hv.to_str() {
+            if raw
+                .split(',')
+                .any(|t| t.trim().eq_ignore_ascii_case("no-cache"))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn parse_age_secs(headers: &HeaderMap) -> u64 {
+    headers
+        .get(header::AGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+fn parse_expires_ttl_secs(headers: &HeaderMap) -> Option<u64> {
+    let exp_raw = headers.get(header::EXPIRES)?.to_str().ok()?.trim();
+    let exp_dt = chrono::DateTime::parse_from_rfc2822(exp_raw).ok()?;
+    let ref_ts = headers
+        .get(header::DATE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| chrono::DateTime::parse_from_rfc2822(s.trim()).ok())
+        .map(|d| d.timestamp())
+        .unwrap_or_else(|| chrono::Utc::now().timestamp());
+    let delta = exp_dt.timestamp().saturating_sub(ref_ts);
+    if delta > 0 {
+        Some(delta as u64)
+    } else {
+        None
+    }
+}
+
 fn resolve_ttl_secs(policy: &EffectiveCachePolicy, resp_headers: &HeaderMap) -> Option<u64> {
     if !policy.respect_cache_control {
-        return if policy.default_ttl_secs > 0 {
-            Some(policy.default_ttl_secs)
+        return if policy.override_ttl_secs > 0 {
+            Some(policy.override_ttl_secs)
         } else {
             None
         };
+    }
+    if !resp_headers.contains_key(header::CACHE_CONTROL) && has_pragma_no_cache(resp_headers) {
+        return None;
     }
     let cc = parse_cache_control(resp_headers);
     if cc.no_store || cc.private || cc.no_cache {
         return None;
     }
+    let age = parse_age_secs(resp_headers);
     if let Some(s) = cc.s_maxage {
-        return if s > 0 { Some(s) } else { None };
+        let rem = s.saturating_sub(age);
+        return if rem > 0 { Some(rem) } else { None };
     }
     if let Some(m) = cc.max_age {
-        return if m > 0 { Some(m) } else { None };
+        let rem = m.saturating_sub(age);
+        return if rem > 0 { Some(rem) } else { None };
     }
-    if policy.default_ttl_secs > 0 {
-        Some(policy.default_ttl_secs)
-    } else {
-        None
+    if let Some(exp_ttl) = parse_expires_ttl_secs(resp_headers) {
+        let rem = exp_ttl.saturating_sub(age);
+        return if rem > 0 { Some(rem) } else { None };
     }
+    // When respect_cache_control is true, never cache responses that lack explicit freshness headers.
+    None
 }
 
 fn vary_includes(vary_headers: &[String], name: &str) -> bool {
     vary_headers.iter().any(|h| h.eq_ignore_ascii_case(name))
 }
 
-/// True when the origin explicitly declares a shared-cache lifetime (`s-maxage` / `max-age`)
+/// True when the origin explicitly declares a shared-cache lifetime (`s-maxage` / `max-age` / future `Expires`)
 /// without `private` / `no-store` / `no-cache`. Such a response is meant to be reused for
 /// multiple clients, so a request `Cookie` header does not imply a personalized body.
 fn explicit_shared_ttl(resp_headers: &HeaderMap) -> bool {
+    if !resp_headers.contains_key(header::CACHE_CONTROL) && has_pragma_no_cache(resp_headers) {
+        return false;
+    }
     let cc = parse_cache_control(resp_headers);
     !cc.private
         && !cc.no_store
         && !cc.no_cache
-        && (cc.s_maxage.unwrap_or(0) > 0 || cc.max_age.unwrap_or(0) > 0)
+        && (cc.s_maxage.unwrap_or(0) > 0
+            || cc.max_age.unwrap_or(0) > 0
+            || parse_expires_ttl_secs(resp_headers).is_some())
 }
 
 /// True if the request accepts any content coding other than `identity`
@@ -881,7 +951,7 @@ fn sanitize_cached_headers(src: &HeaderMap) -> HeaderMap {
                 | "upgrade"
                 | "set-cookie"
                 | "age"
-                | "x-exposure-cache"
+                | "x-cache"
         ) {
             continue;
         }
@@ -919,7 +989,7 @@ mod tests {
     fn enabled_policy() -> EffectiveCachePolicy {
         let mut node = NodeCacheConfig::default();
         node.enabled = true;
-        node.default_ttl_secs = 60;
+        node.override_ttl_secs = 60;
         node.stale_if_error_secs = 120;
         node.max_memory_bytes = 64 * 1024;
         node.max_object_bytes = 16 * 1024;
@@ -937,6 +1007,7 @@ mod tests {
         let base_key = match cache.lookup(
             &policy,
             "web",
+            "https",
             &Method::GET,
             "example.com",
             "/app.js",
@@ -967,6 +1038,7 @@ mod tests {
         let hit = match cache.lookup(
             &policy,
             "web",
+            "https",
             &Method::GET,
             "example.com",
             "/app.js",
@@ -977,6 +1049,20 @@ mod tests {
         };
         assert_eq!(&hit.body[..], b"gz-bytes");
 
+        // Different scheme -> MISS (http vs https isolation)
+        assert!(matches!(
+            cache.lookup(
+                &policy,
+                "web",
+                "http",
+                &Method::GET,
+                "example.com",
+                "/app.js",
+                &req_gzip
+            ),
+            CacheLookup::Miss { .. }
+        ));
+
         // Different Accept-Encoding -> MISS (Vary isolation!)
         let mut req_br = HeaderMap::new();
         req_br.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("br"));
@@ -984,6 +1070,7 @@ mod tests {
             cache.lookup(
                 &policy,
                 "web",
+                "https",
                 &Method::GET,
                 "example.com",
                 "/app.js",
@@ -997,7 +1084,7 @@ mod tests {
         cond_req.insert(header::IF_NONE_MATCH, HeaderValue::from_static("W/\"v1\""));
         let r304 = build_response_from_cache(&hit, &Method::GET, &cond_req, "HIT");
         assert_eq!(r304.status(), StatusCode::NOT_MODIFIED);
-        assert_eq!(r304.headers().get("x-exposure-cache").unwrap(), "HIT");
+        assert_eq!(r304.headers().get(CACHE_STATUS_HEADER).unwrap(), "HIT");
         let body304 = r304.into_body().collect().await.unwrap().to_bytes();
         assert!(body304.is_empty());
 
@@ -1040,7 +1127,7 @@ mod tests {
         );
         assert!(cache.store(
             &policy,
-            "web|example.com|/index.html",
+            "web|https|example.com|/index.html",
             &req,
             StatusCode::OK,
             &resp_h,
@@ -1050,6 +1137,7 @@ mod tests {
             cache.lookup(
                 &policy,
                 "web",
+                "https",
                 &Method::GET,
                 "example.com",
                 "/index.html",
@@ -1061,11 +1149,21 @@ mod tests {
         // Without an explicit shared TTL a cookie-bearing request is still refused (safe default).
         assert!(!cache.store(
             &policy,
-            "web|example.com|/private.html",
+            "web|https|example.com|/private.html",
             &req,
             StatusCode::OK,
             &HeaderMap::new(),
             Bytes::from_static(b"secret"),
+        ));
+
+        // Even WITHOUT cookies, responses lacking explicit freshness headers must NOT be cached when respect_cache_control=true.
+        assert!(!cache.store(
+            &policy,
+            "web|https|example.com|/no-headers",
+            &HeaderMap::new(),
+            StatusCode::OK,
+            &HeaderMap::new(),
+            Bytes::from_static(b"dynamic"),
         ));
 
         // Compressed bodies still require an explicit `Vary: Accept-Encoding`.
@@ -1077,7 +1175,7 @@ mod tests {
         gz_h.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
         assert!(!cache.store(
             &policy,
-            "web|example.com|/app.js",
+            "web|https|example.com|/app.js",
             &req,
             StatusCode::OK,
             &gz_h,
@@ -1086,7 +1184,7 @@ mod tests {
         gz_h.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
         assert!(cache.store(
             &policy,
-            "web|example.com|/app.js",
+            "web|https|example.com|/app.js",
             &req,
             StatusCode::OK,
             &gz_h,
@@ -1103,7 +1201,15 @@ mod tests {
         let mut auth_h = HeaderMap::new();
         auth_h.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer x"));
         assert!(matches!(
-            cache.lookup(&policy, "web", &Method::GET, "example.com", "/me", &auth_h),
+            cache.lookup(
+                &policy,
+                "web",
+                "https",
+                &Method::GET,
+                "example.com",
+                "/me",
+                &auth_h
+            ),
             CacheLookup::Bypass
         ));
         let mut ck_h = HeaderMap::new();
@@ -1112,7 +1218,15 @@ mod tests {
             HeaderValue::from_static("theme=dark; session=abc"),
         );
         assert!(matches!(
-            cache.lookup(&policy, "web", &Method::GET, "example.com", "/me", &ck_h),
+            cache.lookup(
+                &policy,
+                "web",
+                "https",
+                &Method::GET,
+                "example.com",
+                "/me",
+                &ck_h
+            ),
             CacheLookup::Bypass
         ));
         // POST -> Bypass
@@ -1120,6 +1234,7 @@ mod tests {
             cache.lookup(
                 &policy,
                 "web",
+                "https",
                 &Method::POST,
                 "example.com",
                 "/submit",
@@ -1145,7 +1260,17 @@ mod tests {
             Bytes::from_static(b"ok")
         ));
 
-        // private & no-store refused when respect_cache_control=true
+        // Without Set-Cookie, respect_cache_control=false uses override_ttl_secs even without headers
+        assert!(cache.store(
+            &force_policy,
+            "k_force",
+            &HeaderMap::new(),
+            StatusCode::OK,
+            &HeaderMap::new(),
+            Bytes::from_static(b"ok")
+        ));
+
+        // private & no-store & Pragma: no-cache refused when respect_cache_control=true
         let mut priv_h = HeaderMap::new();
         priv_h.insert(
             header::CACHE_CONTROL,
@@ -1170,6 +1295,30 @@ mod tests {
             &ns_h,
             Bytes::from_static(b"ok")
         ));
+
+        let mut pragma_h = HeaderMap::new();
+        pragma_h.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+        assert!(!cache.store(
+            &policy,
+            "k4",
+            &HeaderMap::new(),
+            StatusCode::OK,
+            &pragma_h,
+            Bytes::from_static(b"ok")
+        ));
+
+        // Age >= max-age -> already expired, do not store
+        let mut aged_h = HeaderMap::new();
+        aged_h.insert(header::CACHE_CONTROL, HeaderValue::from_static("max-age=60"));
+        aged_h.insert(header::AGE, HeaderValue::from_static("60"));
+        assert!(!cache.store(
+            &policy,
+            "k5",
+            &HeaderMap::new(),
+            StatusCode::OK,
+            &aged_h,
+            Bytes::from_static(b"ok")
+        ));
     }
 
     #[test]
@@ -1183,27 +1332,32 @@ mod tests {
         let cache = EdgeCache::new(policy.max_memory_bytes, policy.max_entries);
 
         let h = HeaderMap::new();
+        let mut resp_h = HeaderMap::new();
+        resp_h.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("public, max-age=60"),
+        );
         let big = Bytes::from(vec![b'a'; 1000]);
-        assert!(cache.store(&policy, "web|a|/1", &h, StatusCode::OK, &h, big.clone()));
-        assert!(cache.store(&policy, "web|a|/2", &h, StatusCode::OK, &h, big.clone()));
+        assert!(cache.store(&policy, "web|https|a|/1", &h, StatusCode::OK, &resp_h, big.clone()));
+        assert!(cache.store(&policy, "web|https|a|/2", &h, StatusCode::OK, &resp_h, big.clone()));
         // Touch /1 so /2 becomes LRU
         assert!(matches!(
-            cache.lookup(&policy, "web", &Method::GET, "a", "/1", &h),
+            cache.lookup(&policy, "web", "https", &Method::GET, "a", "/1", &h),
             CacheLookup::Hit { .. }
         ));
         // Inserting /3 forces LRU eviction of /2
-        assert!(cache.store(&policy, "web|a|/3", &h, StatusCode::OK, &h, big));
+        assert!(cache.store(&policy, "web|https|a|/3", &h, StatusCode::OK, &resp_h, big));
 
         assert!(matches!(
-            cache.lookup(&policy, "web", &Method::GET, "a", "/1", &h),
+            cache.lookup(&policy, "web", "https", &Method::GET, "a", "/1", &h),
             CacheLookup::Hit { .. }
         ));
         assert!(matches!(
-            cache.lookup(&policy, "web", &Method::GET, "a", "/2", &h),
+            cache.lookup(&policy, "web", "https", &Method::GET, "a", "/2", &h),
             CacheLookup::Miss { .. }
         ));
         assert!(matches!(
-            cache.lookup(&policy, "web", &Method::GET, "a", "/3", &h),
+            cache.lookup(&policy, "web", "https", &Method::GET, "a", "/3", &h),
             CacheLookup::Hit { .. }
         ));
         assert!(cache.stats().evictions >= 1);
@@ -1213,7 +1367,7 @@ mod tests {
     async fn cache_stale_and_304_revalidation_refreshes_entry() {
         let mut node = NodeCacheConfig::default();
         node.enabled = true;
-        node.default_ttl_secs = 1;
+        node.override_ttl_secs = 1;
         node.stale_if_error_secs = 60;
         let policy = EffectiveCachePolicy::resolve(&node, None);
         let cache = EdgeCache::new(policy.max_memory_bytes, policy.max_entries);
@@ -1222,7 +1376,7 @@ mod tests {
         let mut resp_h = HeaderMap::new();
         resp_h.insert(header::ETAG, HeaderValue::from_static("\"etag-1\""));
         resp_h.insert(header::CACHE_CONTROL, HeaderValue::from_static("max-age=1"));
-        let bk = build_base_cache_key("web", "example.com", "/data", false);
+        let bk = build_base_cache_key("web", "https", "example.com", "/data", false);
         assert!(cache.store(
             &policy,
             &bk,
@@ -1238,6 +1392,7 @@ mod tests {
         let stale_entry = match cache.lookup(
             &policy,
             "web",
+            "https",
             &Method::GET,
             "example.com",
             "/data",
@@ -1259,7 +1414,7 @@ mod tests {
         assert!(refreshed.is_fresh(Instant::now()));
 
         // Subsequent normal request gets fresh HIT with preserved body
-        let hit = match cache.lookup(&policy, "web", &Method::GET, "example.com", "/data", &h) {
+        let hit = match cache.lookup(&policy, "web", "https", &Method::GET, "example.com", "/data", &h) {
             CacheLookup::Hit { entry, .. } => entry,
             other => panic!("expected fresh Hit after 304, got {other:?}"),
         };
@@ -1270,7 +1425,7 @@ mod tests {
         h304_ns.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
         assert!(cache.revalidate_304(&policy, &bk, &hit, &h304_ns).is_none());
         assert!(matches!(
-            cache.lookup(&policy, "web", &Method::GET, "example.com", "/data", &h),
+            cache.lookup(&policy, "web", "https", &Method::GET, "example.com", "/data", &h),
             CacheLookup::Miss { .. }
         ));
     }

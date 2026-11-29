@@ -295,7 +295,7 @@ export function defaultNodeCacheConfig() {
     max_memory_bytes: 64 * 1024 * 1024,
     max_object_bytes: 4 * 1024 * 1024,
     max_entries: 10000,
-    default_ttl_secs: 60,
+    override_ttl_secs: 60,
     stale_if_error_secs: 300,
     respect_cache_control: true,
     ignore_query_string: false,
@@ -312,7 +312,7 @@ export function normalizeNodeCacheConfig(raw) {
     max_memory_bytes: Number(s.max_memory_bytes ?? b.max_memory_bytes) || b.max_memory_bytes,
     max_object_bytes: Number(s.max_object_bytes ?? b.max_object_bytes) || b.max_object_bytes,
     max_entries: Number(s.max_entries ?? b.max_entries) || b.max_entries,
-    default_ttl_secs: Number(s.default_ttl_secs ?? b.default_ttl_secs) || b.default_ttl_secs,
+    override_ttl_secs: Number(s.override_ttl_secs ?? b.override_ttl_secs) || b.override_ttl_secs,
     stale_if_error_secs: Number(s.stale_if_error_secs ?? b.stale_if_error_secs) || 0,
     respect_cache_control: Boolean(s.respect_cache_control ?? b.respect_cache_control),
     ignore_query_string: Boolean(s.ignore_query_string ?? b.ignore_query_string),
@@ -325,7 +325,7 @@ export function normalizeRuleCacheConfig(raw) {
   if (!raw || typeof raw !== "object") return null;
   const out = {
     enabled: normalizeTri(raw.enabled),
-    default_ttl_secs: raw.default_ttl_secs != null && raw.default_ttl_secs !== "" ? Number(raw.default_ttl_secs) : null,
+    override_ttl_secs: raw.override_ttl_secs != null && raw.override_ttl_secs !== "" ? Number(raw.override_ttl_secs) : null,
     stale_if_error_secs: raw.stale_if_error_secs != null && raw.stale_if_error_secs !== "" ? Number(raw.stale_if_error_secs) : null,
     respect_cache_control: normalizeTri(raw.respect_cache_control),
     ignore_query_string: normalizeTri(raw.ignore_query_string),
@@ -333,7 +333,7 @@ export function normalizeRuleCacheConfig(raw) {
   };
   if (
     out.enabled == null &&
-    out.default_ttl_secs == null &&
+    out.override_ttl_secs == null &&
     out.stale_if_error_secs == null &&
     out.respect_cache_control == null &&
     out.ignore_query_string == null &&
