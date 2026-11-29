@@ -202,6 +202,7 @@ export function createHostsView({ api, store, navigate }) {
                         <button type="button" class="btn sm primary" data-cfg-host="${esc(tag)}">${esc(t("Configure"))}</button>
                         ${inDraft ? `<button type="button" class="btn sm" data-topo-host="${esc(tag)}">${esc(t("Topology"))}</button>` : ""}
                         ${live ? `<button type="button" class="btn sm" data-push-host="${esc(tag)}">${esc(t("Push"))}</button>` : ""}
+                        ${live ? `<button type="button" class="btn sm" data-reconnect-host="${esc(tag)}" title="${esc(t("Drop and re-establish this node's mesh links"))}">${esc(t("Reconnect"))}</button>` : ""}
                       </div>
                     </td>
                   </tr>`;
@@ -250,6 +251,31 @@ export function createHostsView({ api, store, navigate }) {
           refresh();
         } catch (e) {
           showToast(e.message, true);
+        }
+      });
+    });
+    container.querySelectorAll("[data-reconnect-host]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const tag = btn.dataset.reconnectHost;
+        btn.disabled = true;
+        try {
+          const res = await api(`/api/nodes/${encodeURIComponent(tag)}/reconnect`, {
+            method: "POST",
+            body: JSON.stringify({}),
+          });
+          const nodes = Array.isArray(res?.nodes) ? res.nodes : [];
+          const failed = nodes.filter((n) => !n.ok);
+          if (failed.length) {
+            const detail = failed.map((n) => n.error).filter(Boolean).join("; ");
+            throw new Error(detail || t("Reconnect failed"));
+          }
+          const reconnected = nodes.reduce((a, n) => a + (n.reconnected || 0), 0);
+          showToast(`${t("Reconnected")} ${tag} (${reconnected})`);
+          refresh();
+        } catch (e) {
+          showToast(e.message, true);
+        } finally {
+          btn.disabled = false;
         }
       });
     });

@@ -18,9 +18,10 @@ use exposure_core::crypto::{
 use exposure_core::protocol::{
     DiscoveryNeighbor, DnsManageOp, DnsProviderCapabilities, DnsSyncRecordSpec, NodeStatusSnapshot,
     PreflightCheckItem, PreflightReport, SpecialFrame, SpecialPayload, StreamKind,
-    cert_bundle_signing_bytes, dial_enroll_req_signing_bytes, discovery_resp_signing_bytes,
-    dns_manage_req_signing_bytes, dns_sync_req_signing_bytes, geoip_sync_req_signing_bytes,
-    pull_telemetry_req_signing_bytes, query_maintainer_req_signing_bytes, unban_req_signing_bytes,
+    ban_req_signing_bytes, cert_bundle_signing_bytes, dial_enroll_req_signing_bytes,
+    discovery_resp_signing_bytes, dns_manage_req_signing_bytes, dns_sync_req_signing_bytes,
+    geoip_sync_req_signing_bytes, pull_telemetry_req_signing_bytes,
+    query_maintainer_req_signing_bytes, reconnect_req_signing_bytes, unban_req_signing_bytes,
 };
 use exposure_core::routing::is_public_routable_ip;
 use exposure_core::telemetry::BanRecord;
@@ -909,6 +910,60 @@ impl NodeRuntime {
                     )
                 }
             }
+            SpecialPayload::BanReq {
+                request_id,
+                issued_at,
+                expires_at,
+                target_node_tag,
+                ban_kind,
+                target,
+                reason,
+                ttl_secs,
+                control_signature,
+            } => {
+                if !incoming.authenticated {
+                    None
+                } else {
+                    Some(
+                        self.handle_ban_req(
+                            request_id,
+                            issued_at,
+                            expires_at,
+                            target_node_tag,
+                            ban_kind,
+                            target,
+                            reason,
+                            ttl_secs,
+                            control_signature,
+                        )
+                        .await,
+                    )
+                }
+            }
+            SpecialPayload::ReconnectReq {
+                request_id,
+                issued_at,
+                expires_at,
+                target_node_tag,
+                peer_tag,
+                control_signature,
+            } => {
+                if !incoming.authenticated {
+                    None
+                } else {
+                    Some(
+                        self.handle_reconnect_req(
+                            request_id,
+                            issued_at,
+                            expires_at,
+                            target_node_tag,
+                            peer_tag,
+                            control_signature,
+                        )
+                        .await,
+                    )
+                }
+            }
             SpecialPayload::GeoIpSyncReq {
                 request_id,
                 issued_at,
@@ -916,8 +971,7 @@ impl NodeRuntime {
                 target_node_tag,
                 force,
                 control_signature,
-            } => {
-                if !incoming.authenticated {
+            } => {                if !incoming.authenticated {
                     None
                 } else {
                     Some(
@@ -1350,6 +1404,172 @@ impl NodeRuntime {
     }
 
     #[allow(clippy::too_many_arguments)]
+    async fn handle_ban_req(
+        &self,
+        request_id: String,
+        issued_at: i64,
+        expires_at: i64,
+        target_node_tag: String,
+        kind: String,
+        target: String,
+        reason: String,
+        ttl_secs: u64,
+        control_signature: String,
+    ) -> SpecialPayload {
+        let signing = ban_req_signing_bytes(
+            &request_id,
+            issued_at,
+            expires_at,
+            &target_node_tag,
+            &kind,
+            &target,
+            &reason,
+            ttl_secs,
+        );
+        if let Err(err) = self
+            .verify_control_signed_cmd(
+                "BanReq",
+                &request_id,
+                issued_at,
+                expires_at,
+                &target_node_tag,
+                &signing,
+                &control_signature,
+            )
+            .await
+        {
+            return SpecialPayload::BanResp {
+                request_id,
+                node_tag: self.node_tag(),
+                ok: false,
+                created: false,
+                ban: None,
+                error: Some(err),
+            };
+        }
+        match self.ingress.auto_ban().ban_manual(
+            &self.node_tag(),
+            &kind,
+            &target,
+            &reason,
+            ttl_secs,
+        ) {
+            Ok((record, created)) => {
+                self.ingress.persist_active_bans_async();
+                self.logger.record_ban_records(vec![record.clone()]).await;
+                info!(
+                    node = %self.node_tag(),
+                    kind = %record.kind,
+                    target = %record.target,
+                    ttl_secs = record.expires_at_unix.saturating_sub(record.banned_at_unix),
+                    "processed dashboard manual ban request"
+                );
+                SpecialPayload::BanResp {
+                    request_id,
+                    node_tag: self.node_tag(),
+                    ok: true,
+                    created,
+                    ban: Some(record),
+                    error: None,
+                }
+            }
+            Err(err) => SpecialPayload::BanResp {
+                request_id,
+                node_tag: self.node_tag(),
+                ok: false,
+                created: false,
+                ban: None,
+                error: Some(err),
+            },
+        }
+    }
+
+    async fn handle_reconnect_req(
+        &self,
+        request_id: String,
+        issued_at: i64,
+        expires_at: i64,
+        target_node_tag: String,
+        peer_tag: Option<String>,
+        control_signature: String,
+    ) -> SpecialPayload {
+        let signing = reconnect_req_signing_bytes(
+            &request_id,
+            issued_at,
+            expires_at,
+            &target_node_tag,
+            peer_tag.as_deref().unwrap_or(""),
+        );
+        if let Err(err) = self
+            .verify_control_signed_cmd(
+                "ReconnectReq",
+                &request_id,
+                issued_at,
+                expires_at,
+                &target_node_tag,
+                &signing,
+                &control_signature,
+            )
+            .await
+        {
+            return SpecialPayload::ReconnectResp {
+                request_id,
+                node_tag: self.node_tag(),
+                ok: false,
+                reconnected: 0,
+                closed: 0,
+                error: Some(err),
+            };
+        }
+        // A reconnect may close the very link this RPC reply must traverse (e.g. Control reaches
+        // a relay through the ingress link being reconnected). Acknowledge first with the planned
+        // counts, then drain the reply and execute shortly after.
+        let plan = match peer_tag.as_deref() {
+            Some(peer) => self.link_manager.reconnect_plan(peer).await,
+            None => Ok(self.link_manager.reconnect_plan_all().await),
+        };
+        match plan {
+            Ok((reconnected, closed)) => {
+                let link_manager = Arc::clone(&self.link_manager);
+                let peer = peer_tag.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                    let outcome = match peer.as_deref() {
+                        Some(peer) => link_manager.reconnect_peer(peer).await,
+                        None => Ok(link_manager.reconnect_all().await),
+                    };
+                    if let Err(e) = outcome {
+                        warn!(peer = ?peer, error = %e, "deferred manual reconnect failed");
+                    }
+                });
+                info!(
+                    node = %self.node_tag(),
+                    peer = ?peer_tag,
+                    reconnected,
+                    closed,
+                    "accepted dashboard reconnect request"
+                );
+                SpecialPayload::ReconnectResp {
+                    request_id,
+                    node_tag: self.node_tag(),
+                    ok: true,
+                    reconnected,
+                    closed,
+                    error: None,
+                }
+            }
+            Err(err) => SpecialPayload::ReconnectResp {
+                request_id,
+                node_tag: self.node_tag(),
+                ok: false,
+                reconnected: 0,
+                closed: 0,
+                error: Some(err.to_string()),
+            },
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn handle_unban_req(
         &self,
         request_id: String,
@@ -1626,8 +1846,8 @@ impl NodeRuntime {
                     if svc.tls.unwrap_or(false) {
                         // `auto`/`h2` both offer h2 via ALPN; only an explicit `http1` service
                         // must not advertise h2.
-                        let offer_h2 = svc.protocol
-                            != exposure_core::config::BackendProtocol::Http1;
+                        let offer_h2 =
+                            svc.protocol != exposure_core::config::BackendProtocol::Http1;
                         match self.egress.get_tls_client_config(svc, offer_h2).await {
                             Ok(tls_cfg) => {
                                 match tokio::time::timeout(

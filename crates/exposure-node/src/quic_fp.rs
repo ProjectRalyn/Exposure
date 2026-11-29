@@ -5,6 +5,7 @@ use std::io::IoSliceMut;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -381,15 +382,34 @@ impl InitialEntry {
 
 /// DoS-bounded cache of passive pre-handshake QUIC Initial ClientHello + Transport Parameter
 /// fingerprints, keyed by the client's original Destination Connection ID (`orig_dst_cid`).
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct QuicInitialFpCache {
     entries: DashMap<Vec<u8>, InitialEntry>,
+    /// Shared with `IngressServer`: when no guard/WAF/auto-ban feature consumes fingerprints we
+    /// skip Initial decryption entirely in the UDP receive hot path.
+    enabled: Arc<AtomicBool>,
+}
+
+impl Default for QuicInitialFpCache {
+    fn default() -> Self {
+        Self {
+            entries: DashMap::new(),
+            enabled: Arc::new(AtomicBool::new(true)),
+        }
+    }
 }
 
 impl QuicInitialFpCache {
     pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// Create a cache gated by a shared enable flag (owned by `IngressServer` and updated on hot
+    /// reload whenever Guard / WAF / auto-ban fingerprinting is toggled).
+    pub fn new_with_flag(enabled: Arc<AtomicBool>) -> Arc<Self> {
         Arc::new(Self {
             entries: DashMap::new(),
+            enabled,
         })
     }
 
@@ -404,6 +424,9 @@ impl QuicInitialFpCache {
 
     /// Inspect a single incoming UDP datagram (which may hold multiple coalesced QUIC packets).
     pub fn ingest_datagram(&self, datagram: &[u8]) {
+        if !self.enabled.load(Ordering::Relaxed) {
+            return;
+        }
         if datagram.len() < 28 || (datagram[0] & 0xc0) != 0xc0 {
             return;
         }
@@ -444,6 +467,9 @@ impl QuicInitialFpCache {
 
     /// Consume and remove the cached fingerprint once `quinn` completes the handshake.
     pub fn take(&self, orig_dst_cid: &[u8]) -> Option<ClientHelloSignal> {
+        if !self.enabled.load(Ordering::Relaxed) {
+            return None;
+        }
         self.entries
             .remove(orig_dst_cid)
             .and_then(|(_, entry)| entry.take_signal())

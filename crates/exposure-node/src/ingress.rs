@@ -3,7 +3,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -13,8 +13,8 @@ use dashmap::DashMap;
 use evilpot::ExploitVerificationStatus;
 use exposure_core::Result;
 use exposure_core::config::{
-    AbuseIpDbAction, GeoRuleAction, GuardProfile, IngressConfig, IngressListener, WafConfig,
-    WafMode,
+    AbuseIpDbAction, AntibotMode, GeoRuleAction, GuardProfile, IngressConfig, IngressListener,
+    WafConfig, WafMode,
 };
 use exposure_core::crypto::{
     NodeKeyPair, generate_random_secret_hex, is_weak_secret, short_sha256_hex,
@@ -33,7 +33,7 @@ use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder as AutoServerBuilder;
 use tokio::net::TcpListener;
-use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore};
+use tokio::sync::{Mutex, OwnedSemaphorePermit, RwLock, Semaphore};
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 use tracing::{debug, info, warn};
@@ -46,6 +46,7 @@ use crate::cache::{
     build_response_from_cache,
 };
 use crate::egress::{
+    H2_INITIAL_CONN_WINDOW, H2_INITIAL_STREAM_WINDOW, H2_MAX_CONCURRENT_STREAMS,
     INTERNAL_UPSTREAM_ERR_HEADER, PrefixBody, ProxyBody, RAY_ID_HEADER, attach_ray_id_header,
     capture_5xx_response_error, full_body, status_title_and_detail, strip_hop_by_hop_headers,
 };
@@ -297,6 +298,21 @@ fn is_local_mesh_peer(next_peer: &str, node_tag: &str) -> bool {
     next_peer == node_tag || next_peer.eq_ignore_ascii_case("local")
 }
 
+/// Pre-handshake TLS/QUIC ClientHello fingerprinting is only consumed by edge security features:
+/// Guard antibot scoring, WAF/Geo policies, and auto-ban fingerprint matching. When none of those
+/// are configured (plain reverse proxy / cache node), skip the `MSG_PEEK` poll loop entirely so
+/// every TLS connection avoids an extra syscall and the bounded slow-client poll budget.
+fn needs_client_hello_fp(cfg: &IngressConfig) -> bool {
+    let guards_need = cfg.guards.values().any(|g| {
+        g.antibot != AntibotMode::Off
+            || g.waf.as_ref().map(|w| w.mode != WafMode::Off).unwrap_or(false)
+            || g.geo.as_ref().map(|gp| gp.enabled).unwrap_or(false)
+            || g.rate_limit_bucket.is_some()
+    });
+    let autoban_fp = cfg.auto_ban.enabled && cfg.auto_ban.ban_fingerprints;
+    guards_need || autoban_fp
+}
+
 pub struct IngressServer {
     node_tag: String,
     keypair: NodeKeyPair,
@@ -318,6 +334,12 @@ pub struct IngressServer {
     waf_body_sem: Arc<Semaphore>,
     per_ip_conns: Arc<DashMap<IpAddr, usize>>,
     mesh_h2_pool: Arc<DashMap<MeshPoolKey, hyper::client::conn::http2::SendRequest<ProxyBody>>>,
+    /// Per-key single-flight locks so a cold-start burst creates ONE mesh H2 connection and the
+    /// remaining requests multiplex onto it instead of each opening their own Yamux stream.
+    mesh_h2_locks: Arc<DashMap<MeshPoolKey, Arc<Mutex<()>>>>,
+    /// Whether pre-handshake ClientHello fingerprinting is consumed by any enabled security
+    /// feature. Recomputed on hot reload; shared with the QUIC Initial sniffer.
+    tls_signal_needed: Arc<AtomicBool>,
 }
 
 impl IngressServer {
@@ -385,6 +407,7 @@ impl IngressServer {
         // Read the configured single-file pages into memory once, up front.
         let mut cfg = cfg;
         cfg.resolved_pages = cfg.pages.resolve();
+        let tls_signal_needed = Arc::new(AtomicBool::new(needs_client_hello_fp(&cfg)));
         Arc::new(Self {
             node_tag: tag,
             keypair,
@@ -406,6 +429,8 @@ impl IngressServer {
             waf_body_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_WAF_BODY_BUFFERS)),
             per_ip_conns: Arc::new(DashMap::new()),
             mesh_h2_pool: Arc::new(DashMap::new()),
+            mesh_h2_locks: Arc::new(DashMap::new()),
+            tls_signal_needed,
         })
     }
 
@@ -497,6 +522,7 @@ impl IngressServer {
             .set_exempt_ips(build_exempt_matcher(&self.node_tag, &cfg.exempt_ips));
         self.abuseipdb.reconfigure(cfg.abuseipdb.clone()).await;
         self.mesh_h2_pool.clear();
+        self.mesh_h2_locks.clear();
         self.geoip
             .update_config(cfg.geoip.clone(), self.logger.segment_dir().join("geoip"))
             .await;
@@ -513,12 +539,18 @@ impl IngressServer {
             exposure_core::ExposureError::Config(format!("compile CRS join failed: {e}"))
         })?;
         *self.crs.write().await = compiled_crs;
+        let next_tls_signal = needs_client_hello_fp(&cfg);
+        // Fail safe across the config swap: never downgrade fingerprinting to `false` while the
+        // previous config (which may still require JA3 for in-flight connections) is active.
+        self.tls_signal_needed.store(true, Ordering::Relaxed);
         let desired_listeners = if ingress_enabled {
             cfg.listeners.clone()
         } else {
             Vec::new()
         };
         *self.cfg.write().await = Arc::new(cfg);
+        self.tls_signal_needed
+            .store(next_tls_signal, Ordering::Relaxed);
 
         // Stop listeners that were removed or when ingress role is disabled, awaiting handle shutdown
         // so quick port re-binds on hot reload do not race into EADDRINUSE.
@@ -577,7 +609,7 @@ impl IngressServer {
         let mut h3_started: Option<(JoinHandle<()>, quinn::Endpoint)> = None;
         if listener_cfg.tls && listener_cfg.http3 {
             let quic_cfg = self.cert_resolver.build_quic_server_config()?;
-            let fp_cache = QuicInitialFpCache::new();
+            let fp_cache = QuicInitialFpCache::new_with_flag(Arc::clone(&self.tls_signal_needed));
             let std_udp = std::net::UdpSocket::bind(bound).map_err(|e| {
                 exposure_core::ExposureError::Config(format!(
                     "bind QUIC UDP listener on {bound}: {e}"
@@ -680,7 +712,11 @@ impl IngressServer {
 
                 tokio::spawn(async move {
                     if let Some(acceptor) = acceptor2 {
-                        let mut hello_sig = peek_client_hello(&tcp).await;
+                        let mut hello_sig = if this2.tls_signal_needed.load(Ordering::Relaxed) {
+                            peek_client_hello(&tcp).await
+                        } else {
+                            ClientHelloSignal::default()
+                        };
                         match tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(tcp))
                             .await
                         {
@@ -1039,6 +1075,10 @@ impl IngressServer {
             .http2()
             .timer(TokioTimer::new())
             .max_header_list_size(HTTP2_MAX_HEADER_LIST_SIZE)
+            .initial_stream_window_size(H2_INITIAL_STREAM_WINDOW)
+            .initial_connection_window_size(H2_INITIAL_CONN_WINDOW)
+            .adaptive_window(true)
+            .max_concurrent_streams(H2_MAX_CONCURRENT_STREAMS)
             .keep_alive_interval(HTTP2_KEEP_ALIVE_INTERVAL)
             .keep_alive_timeout(HTTP2_KEEP_ALIVE_TIMEOUT);
         if let Err(e) = builder.serve_connection_with_upgrades(io, service).await {
@@ -3857,31 +3897,90 @@ impl IngressServer {
                 .filter(|s| !s.is_closed())
                 .map(|s| s.clone());
             if let Some(mut sender) = pooled_sender {
-                if matches!(
-                    tokio::time::timeout(MESH_PROXY_TIMEOUT, sender.ready()).await,
-                    Ok(Ok(()))
-                ) {
-                    let req = req_opt.take().unwrap();
-                    pooled_mesh_res = Some(
-                        match tokio::time::timeout(MESH_PROXY_TIMEOUT, sender.send_request(req))
+                match tokio::time::timeout(MESH_PROXY_TIMEOUT, sender.ready()).await {
+                    Ok(Ok(())) => {
+                        let req = req_opt.take().unwrap();
+                        pooled_mesh_res = Some(
+                            match tokio::time::timeout(
+                                MESH_PROXY_TIMEOUT,
+                                sender.send_request(req),
+                            )
                             .await
-                        {
-                            Ok(Ok(resp)) => Ok(resp.map(|b| b.boxed())),
-                            Ok(Err(e)) => {
-                                self.mesh_h2_pool.remove(&mesh_key);
-                                Err((StatusCode::BAD_GATEWAY, format!("mesh h2 send: {e}")))
-                            }
-                            Err(_) => Err((
-                                StatusCode::GATEWAY_TIMEOUT,
-                                "mesh h2 request timed out".into(),
-                            )),
-                        },
-                    );
-                } else {
-                    self.mesh_h2_pool.remove(&mesh_key);
+                            {
+                                Ok(Ok(resp)) => Ok(resp.map(|b| b.boxed())),
+                                Ok(Err(e)) => {
+                                    self.mesh_h2_pool.remove(&mesh_key);
+                                    Err((StatusCode::BAD_GATEWAY, format!("mesh h2 send: {e}")))
+                                }
+                                Err(_) => Err((
+                                    StatusCode::GATEWAY_TIMEOUT,
+                                    "mesh h2 request timed out".into(),
+                                )),
+                            },
+                        );
+                    }
+                    Ok(Err(_)) => {
+                        // Broken connection: evict so the next request reconnects.
+                        self.mesh_h2_pool.remove(&mesh_key);
+                    }
+                    Err(_) => {
+                        // Temporarily saturated (stream concurrency): keep it for later reuse and
+                        // let this request open a new connection via the single-flight path.
+                    }
                 }
             }
         }
+
+        // Cold-start single-flight: serialize mesh H2 connection creation per key, then re-check.
+        // Without this, N concurrent requests all miss the empty pool and each open its own Yamux
+        // stream + H2 handshake before the first sender is inserted.
+        let mesh_dial_guard = if use_h2_mesh && pooled_mesh_res.is_none() {
+            let lock = self
+                .mesh_h2_locks
+                .entry(mesh_key.clone())
+                .or_insert_with(|| Arc::new(Mutex::new(())))
+                .clone();
+            let guard = lock.lock_owned().await;
+            let pooled_sender = self
+                .mesh_h2_pool
+                .get(&mesh_key)
+                .filter(|s| !s.is_closed())
+                .map(|s| s.clone());
+            if let Some(mut sender) = pooled_sender {
+                match tokio::time::timeout(MESH_PROXY_TIMEOUT, sender.ready()).await {
+                    Ok(Ok(())) => {
+                        let req = req_opt.take().unwrap();
+                        pooled_mesh_res = Some(
+                            match tokio::time::timeout(
+                                MESH_PROXY_TIMEOUT,
+                                sender.send_request(req),
+                            )
+                            .await
+                            {
+                                Ok(Ok(resp)) => Ok(resp.map(|b| b.boxed())),
+                                Ok(Err(e)) => {
+                                    self.mesh_h2_pool.remove(&mesh_key);
+                                    Err((StatusCode::BAD_GATEWAY, format!("mesh h2 send: {e}")))
+                                }
+                                Err(_) => Err((
+                                    StatusCode::GATEWAY_TIMEOUT,
+                                    "mesh h2 request timed out".into(),
+                                )),
+                            },
+                        );
+                    }
+                    Ok(Err(_)) => {
+                        self.mesh_h2_pool.remove(&mesh_key);
+                    }
+                    Err(_) => {
+                        // Still saturated; the leader below will open another connection.
+                    }
+                }
+            }
+            Some(guard)
+        } else {
+            None
+        };
 
         let proxy_res: std::result::Result<Response<ProxyBody>, (StatusCode, String)> =
             if let Some(res) = pooled_mesh_res {
@@ -4079,10 +4178,11 @@ impl IngressServer {
                 *req.version_mut() = Version::HTTP_2;
                 match tokio::time::timeout(
                     MESH_PROXY_TIMEOUT,
-                    hyper::client::conn::http2::handshake(
-                        TokioExecutor::new(),
-                        TokioIo::new(mesh_stream),
-                    ),
+                    hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+                        .initial_stream_window_size(H2_INITIAL_STREAM_WINDOW)
+                        .initial_connection_window_size(H2_INITIAL_CONN_WINDOW)
+                        .adaptive_window(true)
+                        .handshake(TokioIo::new(mesh_stream)),
                 )
                 .await
                 {
@@ -4180,6 +4280,8 @@ impl IngressServer {
                 }
             }
         };
+
+        drop(mesh_dial_guard);
 
         let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
         match proxy_res {

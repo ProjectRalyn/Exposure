@@ -15,15 +15,17 @@ use exposure_core::crypto::{
 use exposure_core::protocol::{
     DnsLineSyncEntry, DnsManageOp, DnsProviderCapabilities, DnsRemoteRecord, DnsSupportLine,
     DnsSyncDomainResult, DnsSyncRecordSpec, MaintainerQuery, MaintainerTelemetrySnapshot,
-    NodeStatusSnapshot, SpecialFrame, SpecialPayload, StreamKind, dial_enroll_req_signing_bytes,
-    discovery_resp_signing_bytes, dns_manage_req_signing_bytes, dns_sync_req_signing_bytes,
-    geoip_sync_req_signing_bytes, pull_telemetry_req_signing_bytes,
-    query_maintainer_req_signing_bytes, read_json_frame, unban_req_signing_bytes, write_json_frame,
+    NodeStatusSnapshot, SpecialFrame, SpecialPayload, StreamKind, ban_req_signing_bytes,
+    dial_enroll_req_signing_bytes, discovery_resp_signing_bytes, dns_manage_req_signing_bytes,
+    dns_sync_req_signing_bytes, geoip_sync_req_signing_bytes, pull_telemetry_req_signing_bytes,
+    query_maintainer_req_signing_bytes, read_json_frame, reconnect_req_signing_bytes,
+    unban_req_signing_bytes, write_json_frame,
 };
 use exposure_core::routing::canonical_ip;
 use exposure_core::telemetry::{
-    AlertRecord, CertStatusInfo, EvilpotNodeReport, FingerprintObservation, GeoIpStatusSnapshot,
-    LinkStatusSnapshot, LogProtectionStats, MaintainerStorageStats, MinuteSummary, SessionSummary,
+    ActiveBanInfo, AlertRecord, BanRecord, CertStatusInfo, EvilpotNodeReport,
+    FingerprintObservation, GeoIpStatusSnapshot, LinkStatusSnapshot, LogProtectionStats,
+    MaintainerStorageStats, MinuteSummary, SessionSummary,
 };
 use exposure_core::{ExposureError, Result};
 use exposure_link::LinkManager;
@@ -2448,6 +2450,351 @@ impl ControlClient {
             )));
         }
         Ok(out)
+    }
+
+    /// Resolve the Control hop path to any known topology node (not just ingress nodes).
+    async fn resolve_node_hops(&self, node_tag: &str) -> Result<Vec<(String, Vec<String>)>> {
+        let tag = node_tag.trim();
+        if tag.is_empty() {
+            return Err(ExposureError::Config("node_tag must not be empty".into()));
+        }
+        let boot = self.active_bootstrap_tag().await.ok_or_else(|| {
+            ExposureError::Link("Control not connected to any bootstrap node".into())
+        })?;
+        let topo = self.cached_topology_spec().await?;
+        let known = topo.nodes.contains_key(tag)
+            || matches!(self.db.get_node(tag).await, Ok(Some(_)));
+        if !known {
+            return Err(ExposureError::Config(format!(
+                "unknown node '{tag}' in topology"
+            )));
+        }
+        let hops = compute_control_hops(&self.cfg.control_id, &boot, tag, &topo).ok_or_else(|| {
+            ExposureError::Routing(format!(
+                "no reachable hop path from bootstrap '{boot}' to node '{tag}'"
+            ))
+        })?;
+        Ok(vec![(tag.to_string(), hops)])
+    }
+
+    /// Issue a signed `ReconnectReq` forcing a node to drop and re-establish its mesh links.
+    /// `peer_tag = None` reconnects every configured peer on the target node.
+    pub async fn reconnect_node(
+        self: &Arc<Self>,
+        actor: &str,
+        node_tag: &str,
+        peer_tag: Option<&str>,
+    ) -> Result<serde_json::Value> {
+        let target = node_tag.trim().to_string();
+        let peer = peer_tag
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let targets = self.resolve_node_hops(&target).await?;
+
+        let mut futs = FuturesUnordered::new();
+        for (tag, hops) in targets {
+            let this = Arc::clone(self);
+            let peer = peer.clone();
+            futs.push(tokio::spawn(async move {
+                let now = Utc::now().timestamp();
+                let expires_at = now + 60;
+                let request_id = Uuid::new_v4().to_string();
+                let signing = reconnect_req_signing_bytes(
+                    &request_id,
+                    now,
+                    expires_at,
+                    &tag,
+                    peer.as_deref().unwrap_or(""),
+                );
+                let control_signature = this.signing_kp.sign_b64(&signing);
+                let frame = SpecialFrame::new(
+                    Uuid::new_v4().to_string(),
+                    hops,
+                    16,
+                    SpecialPayload::ReconnectReq {
+                        request_id: request_id.clone(),
+                        issued_at: now,
+                        expires_at,
+                        target_node_tag: tag.clone(),
+                        peer_tag: peer,
+                        control_signature,
+                    },
+                );
+                // Dialing every peer can take several seconds per endpoint.
+                match this.send_special_rpc(frame, Duration::from_secs(30)).await {
+                    Ok(SpecialFrame {
+                        payload:
+                            SpecialPayload::ReconnectResp {
+                                request_id: resp_id,
+                                node_tag,
+                                ok,
+                                reconnected,
+                                closed,
+                                error,
+                            },
+                        ..
+                    }) => {
+                        if resp_id != request_id {
+                            (tag, false, 0, 0, Some("ReconnectResp request_id mismatch".into()))
+                        } else {
+                            (node_tag, ok, reconnected, closed, error)
+                        }
+                    }
+                    Ok(SpecialFrame {
+                        payload: SpecialPayload::ErrorReply { message },
+                        ..
+                    }) => (tag, false, 0, 0, Some(message)),
+                    Ok(_) => (tag, false, 0, 0, Some("unexpected ReconnectReq reply".into())),
+                    Err(e) => (tag, false, 0, 0, Some(e.to_string())),
+                }
+            }));
+        }
+
+        let mut results = Vec::new();
+        while let Some(res) = futs.next().await {
+            if let Ok((tag, ok, reconnected, closed, error)) = res {
+                results.push(serde_json::json!({
+                    "node_tag": tag,
+                    "ok": ok,
+                    "reconnected": reconnected,
+                    "closed": closed,
+                    "error": error,
+                }));
+            }
+        }
+        let all_ok =
+            !results.is_empty() && results.iter().all(|r| r["ok"].as_bool().unwrap_or(false));
+        self.db
+            .append_audit(
+                actor,
+                "nodes.reconnect",
+                &target,
+                all_ok,
+                &format!(
+                    "peer={}, targets={}, results={}",
+                    peer.as_deref().unwrap_or("*"),
+                    results.len(),
+                    results.len()
+                ),
+            )
+            .await;
+        Ok(serde_json::json!({
+            "ok": all_ok,
+            "node_tag": target,
+            "peer_tag": peer,
+            "nodes": results,
+        }))
+    }
+
+    /// Issue a Control-signed `BanReq` to the specified or all online Ingress node(s), persist the    /// created records to Maintainer(s) immediately, and prime the telemetry cache so the
+    /// dashboard reflects the ban without waiting for the next telemetry push.
+    pub async fn ban_target(
+        self: &Arc<Self>,
+        actor: &str,
+        ban_kind: &str,
+        target: &str,
+        reason: &str,
+        ttl_secs: u64,
+        node_tag: Option<&str>,
+    ) -> Result<serde_json::Value> {
+        let kind_norm = ban_kind.trim().to_ascii_lowercase();
+        if !matches!(kind_norm.as_str(), "ip" | "js_fp" | "composite_fp") {
+            return Err(ExposureError::Config(format!(
+                "unsupported ban kind '{ban_kind}' (expected ip, js_fp, composite_fp)"
+            )));
+        }
+        let clean_target = if kind_norm == "ip" {
+            let ip: IpAddr = target
+                .trim()
+                .parse()
+                .map_err(|_| ExposureError::Config(format!("invalid IP address '{target}'")))?;
+            canonical_ip(ip).to_string()
+        } else {
+            let t = target.trim();
+            if t.is_empty() {
+                return Err(ExposureError::Config("ban target must not be empty".into()));
+            }
+            if t.len() > 512 {
+                return Err(ExposureError::Config("ban target is too long".into()));
+            }
+            t.to_string()
+        };
+        let clean_reason: String = reason
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control() || *c == ' ')
+            .take(128)
+            .collect();
+        let clean_reason = if clean_reason.is_empty() {
+            "manual dashboard ban".to_string()
+        } else {
+            clean_reason
+        };
+        let ttl = ttl_secs.clamp(60, 7 * 86_400);
+        let now_unix = Utc::now().timestamp().max(0) as u64;
+
+        let targets = self.resolve_target_ingress_hops(node_tag).await?;
+        let mut futs = FuturesUnordered::new();
+        for (tag, hops) in targets {
+            let this = Arc::clone(self);
+            let k = kind_norm.clone();
+            let t = clean_target.clone();
+            let r = clean_reason.clone();
+            futs.push(tokio::spawn(async move {
+                let now = Utc::now().timestamp();
+                let expires_at = now + 60;
+                let request_id = Uuid::new_v4().to_string();
+                let signing =
+                    ban_req_signing_bytes(&request_id, now, expires_at, &tag, &k, &t, &r, ttl);
+                let control_signature = this.signing_kp.sign_b64(&signing);
+                let frame = SpecialFrame::new(
+                    Uuid::new_v4().to_string(),
+                    hops,
+                    16,
+                    SpecialPayload::BanReq {
+                        request_id: request_id.clone(),
+                        issued_at: now,
+                        expires_at,
+                        target_node_tag: tag.clone(),
+                        ban_kind: k,
+                        target: t,
+                        reason: r,
+                        ttl_secs: ttl,
+                        control_signature,
+                    },
+                );
+                match this.send_special_rpc(frame, Duration::from_secs(8)).await {
+                    Ok(SpecialFrame {
+                        payload:
+                            SpecialPayload::BanResp {
+                                request_id: resp_id,
+                                node_tag: resp_node,
+                                ok,
+                                created,
+                                ban,
+                                error,
+                            },
+                        ..
+                    }) => {
+                        if resp_id != request_id {
+                            (
+                                tag,
+                                false,
+                                false,
+                                None,
+                                Some("BanResp request_id mismatch".into()),
+                            )
+                        } else {
+                            (resp_node, ok, created, ban, error)
+                        }
+                    }
+                    Ok(SpecialFrame {
+                        payload: SpecialPayload::ErrorReply { message },
+                        ..
+                    }) => (tag, false, false, None, Some(message)),
+                    Ok(_) => (
+                        tag,
+                        false,
+                        false,
+                        None,
+                        Some("unexpected BanReq reply".into()),
+                    ),
+                    Err(e) => (tag, false, false, None, Some(e.to_string())),
+                }
+            }));
+        }
+
+        let mut results = Vec::new();
+        let mut records: Vec<BanRecord> = Vec::new();
+        let mut any_created = false;
+        while let Some(res) = futs.next().await {
+            if let Ok((ntag, ok, created, ban, err)) = res {
+                if created {
+                    any_created = true;
+                }
+                if let Some(b) = ban {
+                    records.push(b);
+                }
+                results.push(serde_json::json!({
+                    "node_tag": ntag,
+                    "ok": ok,
+                    "created": created,
+                    "error": err,
+                }));
+            }
+        }
+
+        if !records.is_empty() {
+            let mut guard = self.telemetry_cache.write().await;
+            let mut updated = (**guard).clone();
+            for b in &records {
+                if let Some(rep) = updated
+                    .evilpot_reports
+                    .iter_mut()
+                    .find(|r| r.node_tag == b.node_tag)
+                {
+                    if let Some(cur) = rep.active_bans.iter_mut().find(|x| {
+                        x.kind == b.kind
+                            && x.target == b.target
+                            && x.banned_at_unix == b.banned_at_unix
+                    }) {
+                        // Re-ban/auto-escalation of an existing target: refresh the cached view.
+                        cur.reason = b.reason.clone();
+                        cur.expires_at_unix = cur.expires_at_unix.max(b.expires_at_unix);
+                        cur.offense_level = cur.offense_level.max(b.offense_level);
+                        cur.hits_blocked = cur.hits_blocked.max(b.hits_blocked);
+                    } else {
+                        rep.active_bans.push(ActiveBanInfo {
+                            kind: b.kind.clone(),
+                            target: b.target.clone(),
+                            reason: b.reason.clone(),
+                            banned_at_unix: b.banned_at_unix,
+                            expires_at_unix: b.expires_at_unix,
+                            offense_level: b.offense_level,
+                            hits_blocked: b.hits_blocked,
+                        });
+                    }
+                    rep.active_bans.retain(|x| x.expires_at_unix > now_unix);
+                    rep.active_ip_bans = rep.active_bans.iter().filter(|x| x.kind == "ip").count();
+                    rep.active_fp_bans = rep.active_bans.iter().filter(|x| x.kind != "ip").count();
+                }
+            }
+            *guard = Arc::new(updated);
+
+            let _ = self
+                .query_maintainers(MaintainerQuery::RecordBans {
+                    bans: records.clone(),
+                    actor: actor.to_string(),
+                })
+                .await;
+        }
+
+        let all_ok =
+            !results.is_empty() && results.iter().all(|r| r["ok"].as_bool().unwrap_or(false));
+        self.db
+            .append_audit(
+                actor,
+                "security.ban",
+                &format!("{kind_norm}:{clean_target}"),
+                all_ok,
+                &format!(
+                    "dispatched to {} ingress node(s), created={any_created}",
+                    results.len()
+                ),
+            )
+            .await;
+
+        Ok(serde_json::json!({
+            "ok": all_ok,
+            "kind": kind_norm,
+            "target": clean_target,
+            "reason": clean_reason,
+            "ttl_secs": ttl,
+            "created": any_created,
+            "nodes": results,
+            "bans": records,
+        }))
     }
 
     /// Issue a Control-signed `UnbanReq` to the specified or all online Ingress node(s),

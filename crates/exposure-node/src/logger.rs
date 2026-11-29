@@ -109,7 +109,13 @@ impl LogPriority {
         if status >= 500
             || matches!(
                 action,
-                Some("evilpot" | "evilpot_canary" | "geo_evilpot" | "abuse_evilpot" | "upstream_error")
+                Some(
+                    "evilpot"
+                        | "evilpot_canary"
+                        | "geo_evilpot"
+                        | "abuse_evilpot"
+                        | "upstream_error"
+                )
             )
         {
             return Self::High;
@@ -1747,6 +1753,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("exposure-nlog-test-{}", uuid::Uuid::new_v4()));
         let cfg = LoggerConfig {
             hmac_key: "test-hmac-key-0123456789abcdef0123456789".into(),
+            // Tests assert exact emitted rows; keep 100% sampling independent of the production default.
+            sample_rate: 1.0,
             segment: SegmentConfig {
                 dir: dir.to_string_lossy().to_string(),
                 max_batch_records: 2,
@@ -1840,6 +1848,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("exposure-nlog-dos-{}", uuid::Uuid::new_v4()));
         let cfg = LoggerConfig {
             hmac_key: "test-hmac-key-0123456789abcdef0123456789".into(),
+            sample_rate: 1.0,
             segment: SegmentConfig {
                 dir: dir.to_string_lossy().to_string(),
                 max_batch_records: 1000,
@@ -2099,6 +2108,7 @@ mod tests {
             std::env::temp_dir().join(format!("exposure-nlog-bytes-{}", uuid::Uuid::new_v4()));
         let cfg = LoggerConfig {
             hmac_key: "test-hmac-key-0123456789abcdef0123456789".into(),
+            sample_rate: 1.0,
             segment: SegmentConfig {
                 dir: dir.to_string_lossy().to_string(),
                 ..Default::default()

@@ -496,6 +496,12 @@ pub enum MaintainerQuery {
         actor: String,
         unbanned_at_unix: u64,
     },
+    /// Persist dashboard-issued manual bans immediately (Control -> Maintainer), independent of the
+    /// Ingress node's periodic telemetry push.
+    RecordBans {
+        bans: Vec<BanRecord>,
+        actor: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -822,6 +828,50 @@ pub enum SpecialPayload {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },
+    /// Control-signed command to immediately ban an IP, JS FP, or composite TLS+UA FP on an Ingress node.
+    BanReq {
+        request_id: String,
+        issued_at: i64,
+        expires_at: i64,
+        target_node_tag: String,
+        ban_kind: String,
+        target: String,
+        reason: String,
+        ttl_secs: u64,
+        control_signature: String,
+    },
+    BanResp {
+        request_id: String,
+        node_tag: String,
+        ok: bool,
+        created: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ban: Option<BanRecord>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    /// Control-signed command to force a node to drop and re-establish its mesh links.
+    ReconnectReq {
+        request_id: String,
+        issued_at: i64,
+        expires_at: i64,
+        target_node_tag: String,
+        /// Specific peer/link to reconnect; `None` reconnects every configured peer on the node.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        peer_tag: Option<String>,
+        control_signature: String,
+    },
+    ReconnectResp {
+        request_id: String,
+        node_tag: String,
+        ok: bool,
+        /// Number of outbound endpoint sessions successfully re-dialed.
+        reconnected: usize,
+        /// Number of existing sessions closed.
+        closed: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
     /// Control-signed command instructing an Ingress node to download/refresh free GeoIP CSV DBs immediately.
     GeoIpSyncReq {
         request_id: String,
@@ -1001,6 +1051,46 @@ pub fn unban_req_signing_bytes(
     out
 }
 
+pub fn ban_req_signing_bytes(
+    request_id: &str,
+    issued_at: i64,
+    expires_at: i64,
+    target_node_tag: &str,
+    ban_kind: &str,
+    target: &str,
+    reason: &str,
+    ttl_secs: u64,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(224 + reason.len());
+    out.extend_from_slice(b"exposure-ban-v1:");
+    push_len_prefixed(&mut out, request_id.as_bytes());
+    out.extend_from_slice(&issued_at.to_be_bytes());
+    out.extend_from_slice(&expires_at.to_be_bytes());
+    push_len_prefixed(&mut out, target_node_tag.as_bytes());
+    push_len_prefixed(&mut out, ban_kind.as_bytes());
+    push_len_prefixed(&mut out, target.as_bytes());
+    push_len_prefixed(&mut out, reason.as_bytes());
+    out.extend_from_slice(&ttl_secs.to_be_bytes());
+    out
+}
+
+pub fn reconnect_req_signing_bytes(
+    request_id: &str,
+    issued_at: i64,
+    expires_at: i64,
+    target_node_tag: &str,
+    peer_tag: &str,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(160 + peer_tag.len());
+    out.extend_from_slice(b"exposure-reconnect-v1:");
+    push_len_prefixed(&mut out, request_id.as_bytes());
+    out.extend_from_slice(&issued_at.to_be_bytes());
+    out.extend_from_slice(&expires_at.to_be_bytes());
+    push_len_prefixed(&mut out, target_node_tag.as_bytes());
+    push_len_prefixed(&mut out, peer_tag.as_bytes());
+    out
+}
+
 pub fn geoip_sync_req_signing_bytes(
     request_id: &str,
     issued_at: i64,
@@ -1144,5 +1234,36 @@ mod tests {
         assert!(!bad.is_final_hop("a"));
         assert_eq!(bad.next_hop(), None);
         assert!(bad.validate_hops().is_err());
+    }
+
+    #[test]
+    fn reconnect_req_signing_bytes_bind_peer_tag() {
+        let all = reconnect_req_signing_bytes("req-1", 10, 70, "node-a", "");
+        let specific = reconnect_req_signing_bytes("req-1", 10, 70, "node-a", "relay-1");
+        assert_ne!(all, specific, "peer_tag must be bound into the signature");
+        assert_ne!(
+            reconnect_req_signing_bytes("req-2", 10, 70, "node-a", "relay-1"),
+            specific
+        );
+        assert_ne!(
+            reconnect_req_signing_bytes("req-1", 10, 70, "node-b", "relay-1"),
+            specific
+        );
+
+        let payload = SpecialPayload::ReconnectReq {
+            request_id: "req-1".into(),
+            issued_at: 10,
+            expires_at: 70,
+            target_node_tag: "node-a".into(),
+            peer_tag: None,
+            control_signature: "sig".into(),
+        };
+        let json = serde_json::to_string(&payload).unwrap();
+        assert!(!json.contains("peer_tag"), "None peer_tag must be omitted: {json}");
+        let back: SpecialPayload = serde_json::from_str(&json).unwrap();
+        match back {
+            SpecialPayload::ReconnectReq { peer_tag, .. } => assert!(peer_tag.is_none()),
+            _ => panic!("wrong payload variant"),
+        }
     }
 }

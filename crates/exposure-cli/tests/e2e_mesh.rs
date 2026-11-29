@@ -60,6 +60,8 @@ fn temp_seg_cfg(name: &str, shared_hmac: &str) -> LoggerConfig {
     let dir = std::env::temp_dir().join(format!("exposure-e2e-{name}-{}", uuid::Uuid::new_v4()));
     LoggerConfig {
         hmac_key: shared_hmac.to_string(),
+        // E2E asserts collected telemetry rows; keep 100% sampling independent of prod defaults.
+        sample_rate: 1.0,
         segment: SegmentConfig {
             dir: dir.to_string_lossy().to_string(),
             flush_interval_secs: 60,
@@ -1328,6 +1330,85 @@ async fn e2e_mesh_h2_guard_control_and_maintainer() {
         }
         other => panic!("unexpected forged DnsSync reply: {other:?}"),
     }
+
+    // --- TEST: manual dashboard ban/unban is Control-signed, applied on Ingress, and queryable ---
+    let manual_ip = "198.51.100.240";
+    let ban_resp = http_client
+        .post(format!("http://{panel_addr}/api/security/ban"))
+        .header("Authorization", format!("Bearer {bearer}"))
+        .json(&serde_json::json!({
+            "kind": "ip",
+            "target": manual_ip,
+            "reason": "e2e manual ban",
+            "ttl_secs": 600
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ban_resp.status(), 200, "manual ban API must succeed");
+    let ban_json: serde_json::Value = ban_resp.json().await.unwrap();
+    assert_eq!(ban_json["ok"], true, "manual ban not applied: {ban_json:?}");
+    assert!(
+        ban_json["nodes"]
+            .as_array()
+            .map(|a| a.iter().any(|n| n["ok"].as_bool() == Some(true)))
+            .unwrap_or(false),
+        "manual ban must be acknowledged by at least one ingress node: {ban_json:?}"
+    );
+
+    let bans_resp = http_client
+        .get(format!(
+            "http://{panel_addr}/api/bans?target={manual_ip}"
+        ))
+        .header("Authorization", format!("Bearer {bearer}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bans_resp.status(), 200);
+    let bans_json: serde_json::Value = bans_resp.json().await.unwrap();
+    assert!(
+        bans_json["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b["target"] == manual_ip && b["status"] == "active"),
+        "manual ban must be visible via /api/bans: {bans_json:?}"
+    );
+
+    let unban_resp = http_client
+        .post(format!("http://{panel_addr}/api/security/unban"))
+        .header("Authorization", format!("Bearer {bearer}"))
+        .json(&serde_json::json!({"kind": "ip", "target": manual_ip}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unban_resp.status(), 200);
+    let unban_json: serde_json::Value = unban_resp.json().await.unwrap();
+    assert_eq!(unban_json["ok"], true, "manual unban failed: {unban_json:?}");
+    assert_eq!(unban_json["removed"], true, "manual unban removed nothing");
+
+    // --- TEST: dashboard manual reconnect is Control-signed and drops the chosen link ---
+    let reconnect_resp = http_client
+        .post(format!("http://{panel_addr}/api/nodes/relay-1/reconnect"))
+        .header("Authorization", format!("Bearer {bearer}"))
+        .json(&serde_json::json!({"peer_tag": "ingress-a"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reconnect_resp.status(), 200, "reconnect API must succeed");
+    let reconnect_json: serde_json::Value = reconnect_resp.json().await.unwrap();
+    assert_eq!(reconnect_json["ok"], true, "reconnect failed: {reconnect_json:?}");
+    let reconnect_nodes = reconnect_json["nodes"].as_array().unwrap();
+    assert!(
+        reconnect_nodes.iter().any(|n| {
+            n["node_tag"] == "relay-1"
+                && n["ok"] == true
+                && n["closed"].as_u64().unwrap_or(0) >= 1
+        }),
+        "reconnect must close the relay->ingress inbound session: {reconnect_json:?}"
+    );
+    // The ingress side must redial automatically after its link is dropped.
+    tokio::time::sleep(Duration::from_millis(1200)).await;
 
     // Verify server-side logout revokes the token immediately!
     let logout_resp = http_client

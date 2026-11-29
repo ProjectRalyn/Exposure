@@ -1,11 +1,12 @@
 use std::net::IpAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, RwLock as StdRwLock};
+use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use dashmap::DashMap;
+use dashmap::mapref::entry::Entry;
 use exposure_core::Result;
 use exposure_core::config::AutoBanConfig;
 use exposure_core::crypto::short_sha256_hex;
@@ -226,6 +227,109 @@ fn ban_entry_to_record(node_tag: &str, kind: BanKind, target: String, e: &BanEnt
     }
 }
 
+/// Insert or update a ban entry, merging with any still-active ban for the same target.
+///
+/// - A still-active ban keeps its original `banned_at_unix` (Maintainer upserts one row instead of
+///   accumulating duplicate "active" rows) and its accumulated `hits_blocked` counter.
+/// - Expiry only ever moves forward (`max(old, now + ttl)`), so an automatic offense can never
+///   shorten an explicit dashboard ban, and a short manual re-ban cannot shorten a longer one.
+/// - `offense_level` takes the maximum; `service_tag`/`host` are updated only when provided.
+///
+/// Returns the resulting record and `true` when the target was not actively banned before.
+#[allow(clippy::too_many_arguments)]
+fn upsert_ban<K>(
+    map: &DashMap<K, BanEntry>,
+    key: K,
+    display_target: String,
+    kind: BanKind,
+    node_tag: &str,
+    reason: &str,
+    service_tag: Option<&str>,
+    host: Option<&str>,
+    offense_level: u8,
+    ttl: u64,
+    now: Instant,
+    now_unix: u64,
+) -> (BanRecord, bool)
+where
+    K: Eq + std::hash::Hash,
+{
+    let service_tag = service_tag.map(str::to_string);
+    let host = host.map(str::to_string);
+    let new_expires = now + Duration::from_secs(ttl);
+    let new_expires_unix = now_unix.saturating_add(ttl);
+    let make = || BanEntry {
+        reason: reason.to_string(),
+        service_tag: service_tag.clone(),
+        host: host.clone(),
+        banned_at_unix: now_unix,
+        expires_at: new_expires,
+        expires_at_unix: new_expires_unix,
+        offense_level,
+        hits_blocked: AtomicU64::new(0),
+    };
+    match map.entry(key) {
+        Entry::Occupied(mut occupied) => {
+            let cur = occupied.get_mut();
+            if now < cur.expires_at {
+                cur.reason = reason.to_string();
+                if let Some(st) = service_tag.as_ref() {
+                    cur.service_tag = Some(st.clone());
+                }
+                if let Some(h) = host.as_ref() {
+                    cur.host = Some(h.clone());
+                }
+                cur.offense_level = cur.offense_level.max(offense_level);
+                cur.expires_at = cur.expires_at.max(new_expires);
+                cur.expires_at_unix = cur.expires_at_unix.max(new_expires_unix);
+                let rec = ban_entry_to_record(node_tag, kind, display_target, cur);
+                (rec, false)
+            } else {
+                *cur = make();
+                let rec = ban_entry_to_record(node_tag, kind, display_target, cur);
+                (rec, true)
+            }
+        }
+        Entry::Vacant(vacant) => {
+            let e = make();
+            let rec = ban_entry_to_record(node_tag, kind, display_target, &e);
+            vacant.insert(e);
+            (rec, true)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upsert_manual_ban<K>(
+    map: &DashMap<K, BanEntry>,
+    key: K,
+    display_target: String,
+    kind: BanKind,
+    node_tag: &str,
+    reason: &str,
+    ttl: u64,
+    now: Instant,
+    now_unix: u64,
+) -> (BanRecord, bool)
+where
+    K: Eq + std::hash::Hash,
+{
+    upsert_ban(
+        map,
+        key,
+        display_target,
+        kind,
+        node_tag,
+        reason,
+        None,
+        None,
+        1,
+        ttl,
+        now,
+        now_unix,
+    )
+}
+
 struct OffenseTrackerEntry {
     window_start: Instant,
     points: u32,
@@ -279,6 +383,9 @@ pub struct AutoBanManager {
     /// single matcher drives both the TCP fast-drop path and every HTTP inspection gate.
     exempt: StdRwLock<Arc<IpMatcher>>,
     exempt_active: AtomicBool,
+    /// Serializes on-disk snapshots so two concurrent saves cannot rename out of order and drop
+    /// the newest ban on restart.
+    persist_lock: StdMutex<()>,
 }
 
 impl AutoBanManager {
@@ -305,6 +412,7 @@ impl AutoBanManager {
             total_ban_drops: AtomicU64::new(0),
             exempt: StdRwLock::new(Arc::new(IpMatcher::default())),
             exempt_active: AtomicBool::new(false),
+            persist_lock: StdMutex::new(()),
         };
         mgr
     }
@@ -615,38 +723,29 @@ impl AutoBanManager {
         let ttl_secs = base_ttl.saturating_mul(1u64 << shift).min(max_ttl);
 
         let now_unix = now_unix_secs();
-        let expires_at = now + Duration::from_secs(ttl_secs);
-        let expires_at_unix = now_unix.saturating_add(ttl_secs);
         let reason = clean_reason(ctx.reason);
         let service_tag = clean_opt_meta(ctx.service_tag, 64);
         let host = clean_opt_meta(ctx.host, 128);
 
         // 1. Ban exact attacker IP
         self.prune_if_needed(&self.banned_ips, MAX_BANNED_IPS, now);
-        let ip_already_banned = self
-            .banned_ips
-            .get(&ip)
-            .map(|e| now < e.expires_at)
-            .unwrap_or(false);
-        let ip_entry = BanEntry {
-            reason: reason.clone(),
-            service_tag: service_tag.clone(),
-            host: host.clone(),
-            banned_at_unix: now_unix,
-            expires_at,
-            expires_at_unix,
-            offense_level: level,
-            hits_blocked: AtomicU64::new(0),
-        };
-        outcome.created_bans.push(ban_entry_to_record(
-            "",
-            BanKind::Ip,
+        let (ip_rec, ip_new) = upsert_ban(
+            &self.banned_ips,
+            ip,
             ip.to_string(),
-            &ip_entry,
-        ));
-        self.banned_ips.insert(ip, ip_entry);
+            BanKind::Ip,
+            "",
+            &reason,
+            service_tag.as_deref(),
+            host.as_deref(),
+            level,
+            ttl_secs,
+            now,
+            now_unix,
+        );
+        outcome.created_bans.push(ip_rec);
         self.offenses.remove(&ip);
-        if !ip_already_banned {
+        if ip_new {
             outcome.newly_banned_ip = true;
             self.total_auto_bans.fetch_add(1, Ordering::Relaxed);
         }
@@ -658,29 +757,22 @@ impl AutoBanManager {
             if let Some(js_h) = ctx.js_fp_hash.filter(|s| !s.is_empty()) {
                 if !self.is_js_fp_shared_benign(js_h, ip) {
                     self.prune_if_needed(&self.banned_js_fps, MAX_BANNED_FPS, now);
-                    let already = self
-                        .banned_js_fps
-                        .get(js_h)
-                        .map(|e| now < e.expires_at)
-                        .unwrap_or(false);
-                    let js_entry = BanEntry {
-                        reason: reason.clone(),
-                        service_tag: service_tag.clone(),
-                        host: host.clone(),
-                        banned_at_unix: now_unix,
-                        expires_at,
-                        expires_at_unix,
-                        offense_level: level,
-                        hits_blocked: AtomicU64::new(0),
-                    };
-                    outcome.created_bans.push(ban_entry_to_record(
-                        "",
-                        BanKind::JsFingerprint,
+                    let (rec, newly) = upsert_ban(
+                        &self.banned_js_fps,
                         js_h.to_string(),
-                        &js_entry,
-                    ));
-                    self.banned_js_fps.insert(js_h.to_string(), js_entry);
-                    if !already {
+                        js_h.to_string(),
+                        BanKind::JsFingerprint,
+                        "",
+                        &reason,
+                        service_tag.as_deref(),
+                        host.as_deref(),
+                        level,
+                        ttl_secs,
+                        now,
+                        now_unix,
+                    );
+                    outcome.created_bans.push(rec);
+                    if newly {
                         outcome.newly_banned_js_fp = true;
                         self.total_auto_bans.fetch_add(1, Ordering::Relaxed);
                     }
@@ -690,29 +782,22 @@ impl AutoBanManager {
             if let Some(comp) = build_composite_fp(ctx.tls_ja3, ctx.user_agent) {
                 if !self.is_composite_fp_shared_benign(&comp, ip) {
                     self.prune_if_needed(&self.banned_composite_fps, MAX_BANNED_FPS, now);
-                    let already = self
-                        .banned_composite_fps
-                        .get(&comp)
-                        .map(|e| now < e.expires_at)
-                        .unwrap_or(false);
-                    let comp_entry = BanEntry {
-                        reason,
-                        service_tag,
-                        host,
-                        banned_at_unix: now_unix,
-                        expires_at,
-                        expires_at_unix,
-                        offense_level: level,
-                        hits_blocked: AtomicU64::new(0),
-                    };
-                    outcome.created_bans.push(ban_entry_to_record(
-                        "",
-                        BanKind::CompositeFingerprint,
+                    let (rec, newly) = upsert_ban(
+                        &self.banned_composite_fps,
                         comp.clone(),
-                        &comp_entry,
-                    ));
-                    self.banned_composite_fps.insert(comp, comp_entry);
-                    if !already {
+                        comp,
+                        BanKind::CompositeFingerprint,
+                        "",
+                        &reason,
+                        service_tag.as_deref(),
+                        host.as_deref(),
+                        level,
+                        ttl_secs,
+                        now,
+                        now_unix,
+                    );
+                    outcome.created_bans.push(rec);
+                    if newly {
                         outcome.newly_banned_composite_fp = true;
                         self.total_auto_bans.fetch_add(1, Ordering::Relaxed);
                     }
@@ -793,6 +878,113 @@ impl AutoBanManager {
                 evict_half(map);
             }
         }
+    }
+
+    /// Manually ban an IP, JS fingerprint, or composite TLS+UA fingerprint from the dashboard.
+    ///
+    /// Returns the persisted `BanRecord` plus a `created` flag (false when an existing active ban
+    /// was extended). Manual bans are only honored while the auto-ban engine is enabled, and
+    /// fingerprint bans additionally require `ban_fingerprints`; otherwise an explicit error is
+    /// returned instead of silently installing a ban that would never be enforced.
+    pub fn ban_manual(
+        &self,
+        node_tag: &str,
+        kind: &str,
+        target: &str,
+        reason: &str,
+        ttl_secs: u64,
+    ) -> std::result::Result<(BanRecord, bool), String> {
+        if !self.enabled.load(Ordering::Relaxed) {
+            return Err("auto-ban engine is disabled on this ingress node".into());
+        }
+        let kind_norm = kind.trim().to_ascii_lowercase();
+        let t = target.trim();
+        if t.is_empty() {
+            return Err("target must not be empty".into());
+        }
+        if t.len() > 512 {
+            return Err("target is too long".into());
+        }
+        let now = Instant::now();
+        let now_unix = now_unix_secs();
+        let base_ttl = self.ban_ttl_secs.load(Ordering::Relaxed).max(60);
+        let max_ttl = self.max_ban_ttl_secs.load(Ordering::Relaxed).max(base_ttl);
+        let ttl = ttl_secs.clamp(60, max_ttl);
+        let reason = clean_reason(if reason.trim().is_empty() {
+            "manual dashboard ban"
+        } else {
+            reason
+        });
+
+        let (record, created) = match kind_norm.as_str() {
+            "ip" => {
+                let ip: IpAddr = t.parse().map_err(|_| format!("invalid IP address '{t}'"))?;
+                let canon = canonical_ip(ip);
+                if self.is_ip_exempt(canon) {
+                    return Err(format!(
+                        "IP {canon} is in the ingress exempt list; remove it there before banning"
+                    ));
+                }
+                self.prune_if_needed(&self.banned_ips, MAX_BANNED_IPS, now);
+                self.offenses.remove(&canon);
+                upsert_manual_ban(
+                    &self.banned_ips,
+                    canon,
+                    canon.to_string(),
+                    BanKind::Ip,
+                    node_tag,
+                    &reason,
+                    ttl,
+                    now,
+                    now_unix,
+                )
+            }
+            "js_fp" => {
+                if !self.ban_fingerprints.load(Ordering::Relaxed) {
+                    return Err(
+                        "fingerprint bans are disabled (auto_ban.ban_fingerprints=false)".into(),
+                    );
+                }
+                self.prune_if_needed(&self.banned_js_fps, MAX_BANNED_FPS, now);
+                upsert_manual_ban(
+                    &self.banned_js_fps,
+                    t.to_string(),
+                    t.to_string(),
+                    BanKind::JsFingerprint,
+                    node_tag,
+                    &reason,
+                    ttl,
+                    now,
+                    now_unix,
+                )
+            }
+            "composite_fp" => {
+                if !self.ban_fingerprints.load(Ordering::Relaxed) {
+                    return Err(
+                        "fingerprint bans are disabled (auto_ban.ban_fingerprints=false)".into(),
+                    );
+                }
+                self.prune_if_needed(&self.banned_composite_fps, MAX_BANNED_FPS, now);
+                upsert_manual_ban(
+                    &self.banned_composite_fps,
+                    t.to_string(),
+                    t.to_string(),
+                    BanKind::CompositeFingerprint,
+                    node_tag,
+                    &reason,
+                    ttl,
+                    now,
+                    now_unix,
+                )
+            }
+            _ => {
+                return Err(format!(
+                    "unsupported ban kind '{kind}' (expected ip, js_fp, composite_fp)"
+                ));
+            }
+        };
+
+        Ok((record, created))
     }
 
     /// Manually unban an IP, JS fingerprint, composite TLS+UA fingerprint, or `"all"`.
@@ -925,6 +1117,12 @@ impl AutoBanManager {
     }
 
     pub fn save_to_file(&self, path: &Path) -> Result<()> {
+        // Hold the lock across snapshot + atomic rename: a later save therefore always observes
+        // every mutation that happened before it, and the final file reflects the newest state.
+        let _persist_guard = self
+            .persist_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let state = PersistedBanState {
             total_auto_bans: self.total_auto_bans.load(Ordering::Relaxed),
             total_ban_drops: self.total_ban_drops.load(Ordering::Relaxed),
@@ -1197,6 +1395,12 @@ mod tests {
         });
         assert_eq!(o1.offense_level, 1);
         assert_eq!(o1.ban_ttl_secs, 300);
+        let first_rec = o1
+            .created_bans
+            .iter()
+            .find(|b| b.kind == "ip")
+            .cloned()
+            .expect("first ip ban record");
 
         let o2 = mgr.record_offense(OffenseContext {
             client_ip: ip,
@@ -1211,6 +1415,22 @@ mod tests {
         });
         assert_eq!(o2.offense_level, 2);
         assert_eq!(o2.ban_ttl_secs, 600);
+        assert!(
+            !o2.newly_banned_ip,
+            "an already-active ban must not be reported as newly created"
+        );
+        let second_rec = o2
+            .created_bans
+            .iter()
+            .find(|b| b.kind == "ip")
+            .cloned()
+            .expect("second ip ban record");
+        assert_eq!(
+            second_rec.banned_at_unix, first_rec.banned_at_unix,
+            "repeat offenses must update the same ban row, not create duplicates"
+        );
+        assert_eq!(second_rec.offense_level, 2);
+        assert!(second_rec.expires_at_unix > first_rec.expires_at_unix);
     }
 
     #[test]
@@ -1277,6 +1497,148 @@ mod tests {
         assert!(mgr.unban("composite_fp", &comp_target));
         assert!(mgr.unban("all", "*"));
         assert_eq!(mgr.snapshot().active_bans.len(), 0);
+    }
+
+    #[test]
+    fn manual_ban_enforces_ip_and_fp_and_rejects_exempt_or_disabled() {
+        let mgr = AutoBanManager::new(&AutoBanConfig {
+            enabled: true,
+            ban_ttl_secs: 600,
+            max_ban_ttl_secs: 3600,
+            confirm_hits: 2,
+            ban_fingerprints: true,
+            drop_at_tcp: true,
+        });
+        let ip: IpAddr = "198.51.100.123".parse().unwrap();
+        let (rec, created) = mgr
+            .ban_manual("edge-1", "ip", "198.51.100.123", "dashboard test", 120)
+            .expect("manual ip ban");
+        assert!(created);
+        assert_eq!(rec.kind, "ip");
+        assert_eq!(rec.node_tag, "edge-1");
+        assert_eq!(rec.expires_at_unix - rec.banned_at_unix, 120);
+        assert!(mgr.is_ip_banned_for_tcp(ip));
+        assert!(
+            mgr.check_request(ip, None, "curl/8", None)
+                .is_some_and(|m| m.kind == BanKind::Ip)
+        );
+
+        // Re-banning an active target reuses the same ban identity (so Maintainer upserts one row
+        // instead of accumulating duplicate "active" rows), extends expiry, and keeps hit counts.
+        let expected_hits = mgr
+            .snapshot()
+            .active_bans
+            .iter()
+            .find(|b| b.target == "198.51.100.123")
+            .map(|b| b.hits_blocked)
+            .unwrap_or(0);
+        let (rec_again, created_again) = mgr
+            .ban_manual("edge-1", "ip", "198.51.100.123", "again", 600)
+            .expect("manual ip re-ban");
+        assert!(!created_again);
+        assert_eq!(rec_again.banned_at_unix, rec.banned_at_unix);
+        assert!(rec_again.expires_at_unix > rec.expires_at_unix);
+        assert_eq!(rec_again.hits_blocked, expected_hits);
+        assert_eq!(rec_again.reason, "again");
+
+        // A later shorter re-ban must never shorten the active ban.
+        let (rec_short, _) = mgr
+            .ban_manual("edge-1", "ip", "198.51.100.123", "short", 60)
+            .expect("manual ip short re-ban");
+        assert_eq!(rec_short.expires_at_unix, rec_again.expires_at_unix);
+
+        // Existing auto-ban rows are updated in place too (no duplicate active row per target).
+        let auto_ip: IpAddr = "198.51.100.124".parse().unwrap();
+        let out = mgr.record_offense(OffenseContext {
+            client_ip: auto_ip,
+            tls_ja3: None,
+            user_agent: "curl/8",
+            js_fp_hash: None,
+            service_tag: None,
+            host: None,
+            kind: OffenseKind::VerifiedExploit,
+            reason: "auto",
+            payload_hash: None,
+        });
+        let auto_rec = out
+            .created_bans
+            .iter()
+            .find(|b| b.kind == "ip")
+            .cloned()
+            .expect("auto ip ban record");
+        let (merged, created2) = mgr
+            .ban_manual("edge-1", "ip", "198.51.100.124", "manual override", 600)
+            .expect("manual override of auto ban");
+        assert!(!created2);
+        assert_eq!(merged.banned_at_unix, auto_rec.banned_at_unix);
+        assert_eq!(merged.reason, "manual override");
+
+        // An automatic offense must never shorten a longer manual ban for the same IP.
+        let long_ip: IpAddr = "198.51.100.125".parse().unwrap();
+        let (long_rec, _) = mgr
+            .ban_manual("edge-1", "ip", "198.51.100.125", "long manual", 3600)
+            .expect("long manual ban");
+        let auto_out = mgr.record_offense(OffenseContext {
+            client_ip: long_ip,
+            tls_ja3: None,
+            user_agent: "curl/8",
+            js_fp_hash: None,
+            service_tag: Some("web"),
+            host: Some("example.test"),
+            kind: OffenseKind::VerifiedExploit,
+            reason: "auto offense",
+            payload_hash: None,
+        });
+        assert!(!auto_out.newly_banned_ip);
+        let auto_merged = auto_out
+            .created_bans
+            .iter()
+            .find(|b| b.kind == "ip")
+            .cloned()
+            .expect("merged ip record");
+        assert_eq!(auto_merged.banned_at_unix, long_rec.banned_at_unix);
+        assert_eq!(
+            auto_merged.expires_at_unix, long_rec.expires_at_unix,
+            "auto-ban TTL must not shorten an existing manual ban"
+        );
+
+        let (fp_rec, fp_created) = mgr
+            .ban_manual("edge-1", "js_fp", "jsfp-manual", "bad js", 600)
+            .expect("manual js fp ban");
+        assert!(fp_created);
+        assert_eq!(fp_rec.kind, "js_fp");
+        assert!(
+            mgr.check_request(
+                "203.0.113.9".parse().unwrap(),
+                None,
+                "curl/8",
+                Some("jsfp-manual")
+            )
+            .is_some_and(|m| m.kind == BanKind::JsFingerprint)
+        );
+
+        // Exempt IPs and unsupported kinds are rejected explicitly instead of no-oping.
+        mgr.set_exempt_ips(Arc::new(IpMatcher::parse(&["198.51.100.0/24".to_string()])));
+        assert!(
+            mgr.ban_manual("edge-1", "ip", "198.51.100.123", "exempt", 600)
+                .is_err()
+        );
+        assert!(mgr.ban_manual("edge-1", "all", "*", "nope", 600).is_err());
+
+        // Manual fingerprint bans require the fingerprint sub-switch.
+        let no_fp = AutoBanManager::new(&AutoBanConfig {
+            enabled: true,
+            ban_ttl_secs: 600,
+            max_ban_ttl_secs: 3600,
+            confirm_hits: 2,
+            ban_fingerprints: false,
+            drop_at_tcp: true,
+        });
+        assert!(
+            no_fp
+                .ban_manual("edge-1", "js_fp", "jsfp-manual", "bad js", 600)
+                .is_err()
+        );
     }
 
     #[test]

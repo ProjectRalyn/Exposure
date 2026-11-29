@@ -297,6 +297,8 @@ impl AbuseIpDbClient {
             self.cache.clear();
         }
         if key_changed {
+            // A new API key should not inherit negative entries produced by an invalid/expired key.
+            self.cache.clear();
             self.backoff_until_unix.store(0, Ordering::Relaxed);
             self.report_backoff_until_unix.store(0, Ordering::Relaxed);
         }
@@ -782,7 +784,7 @@ mod tests {
             cache_ttl_secs: 3600,
             ..Default::default()
         };
-        let client = AbuseIpDbClient::with_endpoint(cfg, format!("http://{addr}/api/v2/check"));
+        let client = AbuseIpDbClient::with_endpoint(cfg.clone(), format!("http://{addr}/api/v2/check"));
 
         let ip1: IpAddr = "8.8.8.8".parse().unwrap();
         let r1 = client.lookup(ip1).await.expect("first lookup succeeds");
@@ -796,10 +798,146 @@ mod tests {
         assert_eq!(r2.abuse_confidence_score, 88);
         assert_eq!(hits.load(Ordering::SeqCst), 1);
 
+        // A config hot-reload with an unchanged key must not throw the cache away.
+        client.reconfigure(cfg).await;
+        let r3 = client.lookup(ip1).await.expect("cache survives config reload");
+        assert_eq!(r3.abuse_confidence_score, 88);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
         // Different IP denied because daily quota = 1 exhausted
         let ip2: IpAddr = "1.1.1.1".parse().unwrap();
         assert!(client.lookup(ip2).await.is_none());
         assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn negative_cache_suppresses_repeat_upstream_calls() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicU32::new(0));
+        let hits_srv = Arc::clone(&hits);
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let n = hits_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                if n == 1 {
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                } else {
+                    let body = r#"{"data":{"ipAddress":"8.8.4.4","abuseConfidenceScore":10}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+
+        let cfg = AbuseIpDbConfig {
+            enabled: true,
+            api_key: "test-key".into(),
+            max_daily_lookups: 10,
+            cache_ttl_secs: 3600,
+            ..Default::default()
+        };
+        let client = AbuseIpDbClient::with_endpoint(cfg.clone(), format!("http://{addr}/api/v2/check"));
+        let ip: IpAddr = "8.8.4.4".parse().unwrap();
+
+        // First upstream attempt fails -> None is cached for NEGATIVE_CACHE_TTL.
+        assert!(client.lookup(ip).await.is_none());
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert!(client.lookup(ip).await.is_none());
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "negative cache must prevent a repeat upstream call within its TTL"
+        );
+
+        // Disabling the integration clears the whole cache, so re-enabling refetches.
+        let mut off = cfg.clone();
+        off.enabled = false;
+        client.reconfigure(off).await;
+        client.reconfigure(cfg).await;
+        let report = client.lookup(ip).await.expect("refetch after cache clear");
+        assert_eq!(report.abuse_confidence_score, 10);
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn positive_cache_expires_and_refetches() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicU32::new(0));
+        let hits_srv = Arc::clone(&hits);
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let body = r#"{"data":{"ipAddress":"8.8.4.4","abuseConfidenceScore":77}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let cfg = AbuseIpDbConfig {
+            enabled: true,
+            api_key: "test-key".into(),
+            max_daily_lookups: 10,
+            cache_ttl_secs: 3600,
+            ..Default::default()
+        };
+        let client = AbuseIpDbClient::with_endpoint(cfg, format!("http://{addr}/api/v2/check"));
+        let ip: IpAddr = "8.8.4.4".parse().unwrap();
+
+        // Seed a positive entry without touching the network.
+        client.insert_cache(
+            ip,
+            Some(AbuseIpReport {
+                abuse_confidence_score: 42,
+                country_code: Some("AU".into()),
+                isp: None,
+                usage_type: None,
+                is_tor: false,
+                total_reports: 1,
+            }),
+            Duration::from_secs(3600),
+        );
+        let cached = client.lookup(ip).await.expect("fresh cache hit");
+        assert_eq!(cached.abuse_confidence_score, 42);
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        // Force expiry deterministically instead of sleeping on a short TTL.
+        client
+            .cache
+            .get_mut(&ip)
+            .expect("cache entry")
+            .expires_at = Instant::now() - Duration::from_secs(1);
+        let refetched = client.lookup(ip).await.expect("refetch after expiry");
+        assert_eq!(refetched.abuse_confidence_score, 77);
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "expired positive entry must trigger exactly one refetch"
+        );
     }
 
     fn facts(ip: IpAddr, level: u8) -> AbuseReportFacts {

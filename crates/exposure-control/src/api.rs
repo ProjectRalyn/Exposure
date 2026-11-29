@@ -104,6 +104,10 @@ pub fn build_router(state: ApiState) -> Router {
         .route("/api/nodes", get(list_nodes))
         .route("/api/nodes/{tag}/push", post(push_single_node))
         .route(
+            "/api/nodes/{tag}/reconnect",
+            post(reconnect_node_links),
+        )
+        .route(
             "/api/topology",
             get(get_topology).post(save_topology).put(save_topology),
         )
@@ -139,6 +143,7 @@ pub fn build_router(state: ApiState) -> Router {
         .route("/api/waf/rules", get(get_waf_rules))
         .route("/api/waf/crs/sync", post(sync_waf_crs))
         .route("/api/security/abuseipdb/test", post(test_abuseipdb_key))
+        .route("/api/security/ban", post(ban_security_target))
         .route("/api/security/unban", post(unban_security_target))
         .route("/api/security/geoip/status", get(get_geoip_status))
         .route("/api/security/geoip/sync", post(sync_geoip))
@@ -5261,6 +5266,86 @@ struct UnbanTargetReq {
     target: String,
     #[serde(default)]
     node_tag: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct BanTargetReq {
+    #[serde(alias = "ban_kind")]
+    kind: String,
+    target: String,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    ttl_secs: Option<u64>,
+    #[serde(default)]
+    node_tag: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct ReconnectNodeReq {
+    /// Optional peer/link to reconnect; omitted reconnects every configured peer on the node.
+    #[serde(default)]
+    peer_tag: Option<String>,
+}
+
+/// `POST /api/nodes/{tag}/reconnect`: force a node to drop and re-establish its mesh links.
+async fn reconnect_node_links(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Path(tag): Path<String>,
+    body: Option<Json<ReconnectNodeReq>>,
+) -> Response {
+    let actor = match verify_admin_auth(&state, &headers) {
+        Ok(u) => u,
+        Err(r) => return *r,
+    };
+    if let Err(r) = require_active_role(&state) {
+        return *r;
+    }
+    let peer_tag = body
+        .and_then(|Json(b)| b.peer_tag)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    match state
+        .client
+        .reconnect_node(&actor, &tag, peer_tag.as_deref())
+        .await
+    {
+        Ok(val) => Json(val).into_response(),
+        Err(e) => json_err(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+/// `POST /api/security/ban`: install a manual ban on one or all ingress nodes.
+async fn ban_security_target(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Json(req): Json<BanTargetReq>,
+) -> Response {
+    let actor = match verify_admin_auth(&state, &headers) {
+        Ok(u) => u,
+        Err(r) => return *r,
+    };
+    if let Err(r) = require_active_role(&state) {
+        return *r;
+    }
+    let kind = req.kind.trim();
+    let target = req.target.trim();
+    let reason = req.reason.as_deref().unwrap_or("");
+    let ttl_secs = req.ttl_secs.unwrap_or(3600).clamp(60, 7 * 86_400);
+    let node_tag = req
+        .node_tag
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
+    match state
+        .client
+        .ban_target(&actor, kind, target, reason, ttl_secs, node_tag)
+        .await
+    {
+        Ok(val) => Json(val).into_response(),
+        Err(e) => json_err(StatusCode::BAD_REQUEST, e.to_string()),
+    }
 }
 
 /// `POST /api/security/unban`: remove an active ban on one or all ingress nodes and update cached telemetry.

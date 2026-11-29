@@ -1325,6 +1325,7 @@ mod tests {
             "/manager/html",
             "/.svn/entries",
             "/server-status",
+            "/xmlrpc.php",
             "/vendor/phpunit/phpunit/src/Util/PHP/eval-stdin.php",
         ] {
             let verdict = crs.inspect_head(&cfg, p, Some("step=1"), &headers);
@@ -1349,10 +1350,7 @@ mod tests {
             "/api/v1/users",
         ] {
             assert!(
-                matches!(
-                    crs.inspect_head(&cfg, p, None, &headers),
-                    WafVerdict::Allow
-                ),
+                matches!(crs.inspect_head(&cfg, p, None, &headers), WafVerdict::Allow),
                 "unexpected WAF block for benign path: {p}"
             );
         }
@@ -1365,11 +1363,61 @@ mod tests {
             ..Default::default()
         };
         assert!(matches!(
-            crs.inspect_head(&sqli_only, "/wp-admin/install.php", Some("step=1"), &headers),
+            crs.inspect_head(
+                &sqli_only,
+                "/wp-admin/install.php",
+                Some("step=1"),
+                &headers
+            ),
             WafVerdict::Allow
         ));
         assert!(
             crs.inspect_head(&sqli_only, "/search", Some("q=' OR '1'='1"), &headers)
+                .is_block()
+        );
+    }
+
+    #[test]
+    fn sensitive_config_file_probes_are_blocked() {
+        let cfg = block_cfg();
+        let crs = builtin_engine();
+        let headers = HeaderMap::new();
+
+        // `/.env` and friends are real OWASP CRS 930120 targets; make sure the curated builtin
+        // snapshot actually enforces them instead of silently losing the rule during compile.
+        for p in [
+            "/.env",
+            "/app/.env",
+            "/.git/config",
+            "/.git/HEAD",
+            "/.aws/credentials",
+            "/.ssh/id_rsa",
+            "/.htaccess",
+            "/web.config",
+        ] {
+            let verdict = crs.inspect_head(&cfg, p, None, &headers);
+            assert!(
+                verdict.is_block(),
+                "expected sensitive file probe to be blocked: {p}"
+            );
+            if let WafVerdict::Block(f) = verdict {
+                assert_eq!(f.category, "path-traversal");
+            }
+        }
+
+        // `xmlrpc.php` is a stock CRS scanner-url target (fed by @pmFromFile upstream, which our
+        // parser deliberately skips), so it must be covered by the curated scanner rule instead.
+        match crs.inspect_head(&cfg, "/xmlrpc.php", None, &headers) {
+            WafVerdict::Block(f) => {
+                assert_eq!(f.category, "scanner");
+                assert_eq!(f.rule_id, Some(913120));
+            }
+            other => panic!("expected scanner block for /xmlrpc.php, got {other:?}"),
+        }
+
+        // A literal `.env` filename inside a query string is also server-side file access intent.
+        assert!(
+            crs.inspect_head(&cfg, "/download", Some("file=../../../../.env"), &headers)
                 .is_block()
         );
     }

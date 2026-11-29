@@ -774,6 +774,24 @@ impl MaintainerService {
                     .await?;
                 Ok(serde_json::json!({ "updated": updated }))
             }
+            MaintainerQuery::RecordBans { bans, actor } => {
+                let retention = self.cfg.read().await.logger.retention.clone();
+                let accepted = db
+                    .ingest_batch(
+                        &actor,
+                        false,
+                        &retention,
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        bans,
+                        Vec::new(),
+                    )
+                    .await?;
+                Ok(serde_json::json!({ "accepted": accepted }))
+            }
         }
     }
 

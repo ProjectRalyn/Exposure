@@ -27,7 +27,7 @@ use rustls::{
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex as AsyncMutex, RwLock};
 use tokio_rustls::TlsConnector;
 use tracing::{debug, warn};
 
@@ -41,6 +41,13 @@ const ERROR_SNIPPET_READ_TIMEOUT: Duration = Duration::from_millis(500);
 const ERROR_SUMMARY_MAX_CHARS: usize = 240;
 const BACKEND_POOL_IDLE_TTL: Duration = Duration::from_secs(60);
 const BACKEND_H1_POOL_MAX_IDLE: usize = 64;
+/// HTTP/2 flow-control and concurrency tuning for high-BDP mesh/backend links.
+/// hyper/h2 defaults (64 KiB windows) cap a single stream at ~640 KiB/s on a 100 ms RTT path.
+/// 512 KiB stream / 2 MiB connection windows with adaptive sizing raise that while keeping the
+/// worst-case per-connection receive buffer bounded for public ingress traffic.
+pub(crate) const H2_INITIAL_STREAM_WINDOW: u32 = 512 * 1024;
+pub(crate) const H2_INITIAL_CONN_WINDOW: u32 = 2 * 1024 * 1024;
+pub(crate) const H2_MAX_CONCURRENT_STREAMS: u32 = 2048;
 
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
 struct BackendPoolKey {
@@ -71,6 +78,98 @@ impl BackendPoolKey {
 struct PooledH1Sender {
     sender: hyper::client::conn::http1::SendRequest<ProxyBody>,
     last_used: Instant,
+}
+
+type H1Pool =
+    Arc<DashMap<BackendPoolKey, Arc<std::sync::Mutex<Vec<PooledH1Sender>>>>>;
+
+/// Response body wrapper that returns an HTTP/1.1 keep-alive connection to the pool only after the
+/// body has been fully consumed.
+///
+/// Returning the `SendRequest` immediately after response headers (the previous behavior) is
+/// unsafe under concurrency: the connection is still occupied by the body, so another request can
+/// block behind a slow/large response, and an eviction/drop of that sender can abort the in-flight
+/// body. Completion-driven return keeps one in-flight request per connection and makes the pool
+/// contain only genuinely idle connections.
+struct PooledH1Body {
+    inner: ProxyBody,
+    ret: Option<(
+        H1Pool,
+        BackendPoolKey,
+        hyper::client::conn::http1::SendRequest<ProxyBody>,
+    )>,
+}
+
+impl PooledH1Body {
+    fn finish(&mut self) {
+        if let Some((pool, key, sender)) = self.ret.take() {
+            push_h1_pool_raw(&pool, &key, sender);
+        }
+    }
+}
+
+impl Body for PooledH1Body {
+    type Data = Bytes;
+    type Error = hyper::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<std::result::Result<Frame<Self::Data>, Self::Error>>> {
+        match Pin::new(&mut self.inner).poll_frame(cx) {
+            Poll::Ready(None) => {
+                self.finish();
+                Poll::Ready(None)
+            }
+            Poll::Ready(Some(Err(e))) => {
+                // Broken/aborted body: the connection may be poisoned, never reuse it.
+                self.ret = None;
+                Poll::Ready(Some(Err(e)))
+            }
+            other => other,
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+impl Drop for PooledH1Body {
+    fn drop(&mut self) {
+        // Only safe to reuse when the body reached EOF; a dropped partial body leaves unread bytes.
+        if self.inner.is_end_stream() {
+            self.finish();
+        }
+    }
+}
+
+fn push_h1_pool_raw(
+    pool: &H1Pool,
+    key: &BackendPoolKey,
+    sender: hyper::client::conn::http1::SendRequest<ProxyBody>,
+) {
+    if sender.is_closed() {
+        return;
+    }
+    let bucket = pool
+        .entry(key.clone())
+        .or_insert_with(|| Arc::new(std::sync::Mutex::new(Vec::new())))
+        .clone();
+    let mut guard = bucket.lock().unwrap_or_else(|e| e.into_inner());
+    guard.retain(|item| {
+        !item.sender.is_closed() && item.last_used.elapsed() < BACKEND_POOL_IDLE_TTL
+    });
+    if guard.len() < BACKEND_H1_POOL_MAX_IDLE {
+        guard.push(PooledH1Sender {
+            sender,
+            last_used: Instant::now(),
+        });
+    }
 }
 
 #[derive(Clone)]
@@ -430,8 +529,11 @@ pub struct EgressHandler {
     /// Multi-hop origin signature replay guard keyed by `(origin_node_tag, request_id) -> expires_at`.
     origin_replay_cache: Arc<DashMap<(String, String), i64>>,
     /// Keepalive connection pools for upstream backends.
-    h1_pool: Arc<DashMap<BackendPoolKey, Arc<std::sync::Mutex<Vec<PooledH1Sender>>>>>,
+    h1_pool: H1Pool,
     h2_pool: Arc<DashMap<BackendPoolKey, PooledH2Sender>>,
+    /// Per-key single-flight lock for explicit H2/H2C cold starts, so a burst of requests creates
+    /// one multiplexed connection instead of one connection per in-flight request.
+    h2_locks: Arc<DashMap<BackendPoolKey, Arc<AsyncMutex<()>>>>,
 }
 
 impl EgressHandler {
@@ -459,6 +561,7 @@ impl EgressHandler {
             origin_replay_cache: Arc::new(DashMap::new()),
             h1_pool: Arc::new(DashMap::new()),
             h2_pool: Arc::new(DashMap::new()),
+            h2_locks: Arc::new(DashMap::new()),
         })
     }
 
@@ -475,6 +578,7 @@ impl EgressHandler {
         self.last_hc_run.clear();
         self.h1_pool.clear();
         self.h2_pool.clear();
+        self.h2_locks.clear();
     }
 
     pub(crate) async fn get_tls_client_config(
@@ -783,6 +887,10 @@ impl EgressHandler {
         builder
             .http2()
             .timer(TokioTimer::new())
+            .initial_stream_window_size(H2_INITIAL_STREAM_WINDOW)
+            .initial_connection_window_size(H2_INITIAL_CONN_WINDOW)
+            .adaptive_window(true)
+            .max_concurrent_streams(H2_MAX_CONCURRENT_STREAMS)
             .keep_alive_interval(Duration::from_secs(30))
             .keep_alive_timeout(Duration::from_secs(15));
         if let Err(e) = builder.serve_connection_with_upgrades(io, service).await {
@@ -983,6 +1091,39 @@ impl EgressHandler {
             }
         }
 
+        // Explicit H2/H2C cold-start single-flight: serialize the first dial and let the burst
+        // multiplex onto the inserted sender. TLS `auto` is excluded because it may negotiate
+        // HTTP/1.1, where per-request connections are required for concurrency.
+        let expect_h2 = (h2c_upstream || svc.protocol == BackendProtocol::H2)
+            && (backend_tls || h2c_upstream);
+        let h2_dial_guard = if !is_upgrade && pooled_res.is_none() && expect_h2 {
+            let lock = self
+                .h2_locks
+                .entry(pool_key.clone())
+                .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+                .clone();
+            let guard = lock.lock_owned().await;
+            match self
+                .try_send_pooled_h2(
+                    &pool_key,
+                    req_opt.take().unwrap(),
+                    backend_tls,
+                    &svc.backend,
+                    timeout,
+                )
+                .await
+            {
+                Ok(res) => {
+                    upstream_proto = "HTTP/2";
+                    pooled_res = Some(res);
+                }
+                Err(returned_req) => req_opt = Some(returned_req),
+            }
+            Some(guard)
+        } else {
+            None
+        };
+
         let resp_res: std::result::Result<Response<ProxyBody>, (StatusCode, String)> =
             if let Some(res) = pooled_res {
                 res
@@ -1153,6 +1294,8 @@ impl EgressHandler {
                     .await
                 }
             };
+
+        drop(h2_dial_guard);
 
         let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
         match resp_res {
@@ -1463,12 +1606,18 @@ impl EgressHandler {
             None => return Err(req),
         };
 
-        if !matches!(
-            tokio::time::timeout(timeout, sender.ready()).await,
-            Ok(Ok(()))
-        ) {
-            self.h2_pool.remove(key);
-            return Err(req);
+        match tokio::time::timeout(timeout, sender.ready()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => {
+                // Connection actually closed/broken: drop it from the pool.
+                self.h2_pool.remove(key);
+                return Err(req);
+            }
+            Err(_) => {
+                // Temporarily saturated (stream concurrency), not broken. Keep it for later reuse;
+                // the caller may open another connection for this request.
+                return Err(req);
+            }
         }
 
         prepare_h2_request(&mut req, use_tls, backend_addr);
@@ -1501,76 +1650,65 @@ impl EgressHandler {
         std::result::Result<Response<ProxyBody>, (StatusCode, String)>,
         Request<ProxyBody>,
     > {
-        loop {
-            let popped = {
-                let Some(bucket) = self.h1_pool.get(key) else {
-                    return Err(req);
-                };
-                let mut guard = bucket.lock().unwrap_or_else(|e| e.into_inner());
-                let mut found = None;
-                while let Some(item) = guard.pop() {
-                    if !item.sender.is_closed()
-                        && item.last_used.elapsed() < BACKEND_POOL_IDLE_TTL
-                    {
-                        found = Some(item.sender);
-                        break;
-                    }
-                }
-                found
-            };
-
-            let Some(mut sender) = popped else {
+        // Only take a connection that is immediately ready. A connection whose previous response
+        // body is still being streamed is NOT idle: waiting on it (the old `ready().await` loop)
+        // caused cross-request head-of-line blocking behind large/slow downloads. Busy senders are
+        // returned to the pool and will be picked up once hyper marks them ready again.
+        let sender = {
+            let Some(bucket) = self.h1_pool.get(key) else {
                 return Err(req);
             };
-
-            if !matches!(
-                tokio::time::timeout(timeout, sender.ready()).await,
-                Ok(Ok(()))
-            ) {
-                continue;
-            }
-
-            prepare_h1_request(&mut req, backend_addr, false);
-            return match tokio::time::timeout(timeout, sender.send_request(req)).await {
-                Ok(Ok(mut resp)) => {
-                    let close = response_requests_close(&resp);
-                    strip_hop_by_hop_headers(resp.headers_mut(), false, false);
-                    if !close && !sender.is_closed() {
-                        self.push_h1_pool(key, sender);
-                    }
-                    Ok(Ok(resp.map(|b| b.boxed())))
+            let mut guard = bucket.lock().unwrap_or_else(|e| e.into_inner());
+            let mut ready = None;
+            let mut busy = Vec::new();
+            while let Some(item) = guard.pop() {
+                if item.sender.is_closed() || item.last_used.elapsed() >= BACKEND_POOL_IDLE_TTL {
+                    continue;
                 }
-                Ok(Err(e)) => Ok(Err((
-                    StatusCode::BAD_GATEWAY,
-                    format!("http1 upstream error: {e}"),
-                ))),
-                Err(_) => Ok(Err((
-                    StatusCode::GATEWAY_TIMEOUT,
-                    "http1 upstream timeout".into(),
-                ))),
-            };
-        }
-    }
+                if item.sender.is_ready() {
+                    ready = Some(item.sender);
+                    break;
+                }
+                busy.push(item);
+            }
+            for item in busy {
+                if guard.len() < BACKEND_H1_POOL_MAX_IDLE {
+                    guard.push(item);
+                }
+            }
+            ready
+        };
 
-    fn push_h1_pool(
-        &self,
-        key: &BackendPoolKey,
-        sender: hyper::client::conn::http1::SendRequest<ProxyBody>,
-    ) {
-        let bucket = self
-            .h1_pool
-            .entry(key.clone())
-            .or_insert_with(|| Arc::new(std::sync::Mutex::new(Vec::new())))
-            .clone();
-        let mut guard = bucket.lock().unwrap_or_else(|e| e.into_inner());
-        guard.retain(|item| {
-            !item.sender.is_closed() && item.last_used.elapsed() < BACKEND_POOL_IDLE_TTL
-        });
-        if guard.len() < BACKEND_H1_POOL_MAX_IDLE {
-            guard.push(PooledH1Sender {
-                sender,
-                last_used: Instant::now(),
-            });
+        let Some(mut sender) = sender else {
+            // No idle connection: let the caller dial a fresh one. This preserves HTTP/1.1
+            // concurrency instead of serializing requests through a busy keep-alive connection.
+            return Err(req);
+        };
+
+        prepare_h1_request(&mut req, backend_addr, false);
+        match tokio::time::timeout(timeout, sender.send_request(req)).await {
+            Ok(Ok(mut resp)) => {
+                let close = response_requests_close(&resp);
+                strip_hop_by_hop_headers(resp.headers_mut(), false, false);
+                if close || sender.is_closed() {
+                    return Ok(Ok(resp.map(|b| b.boxed())));
+                }
+                // Return the connection to the pool only after the body reaches EOF.
+                let (parts, body) = resp.into_parts();
+                let pooled = PooledH1Body {
+                    inner: body.boxed(),
+                    ret: Some((Arc::clone(&self.h1_pool), key.clone(), sender)),
+                };
+                Ok(Ok(Response::from_parts(parts, pooled.boxed())))
+            }
+            Ok(Err(e)) => Ok(Err((
+                StatusCode::BAD_GATEWAY,
+                format!("http1 upstream error: {e}"),
+            ))),
+            Err(_) => Ok(Err((
+                StatusCode::GATEWAY_TIMEOUT,
+                "http1 upstream timeout".into(),
+            ))),
         }
     }
 
@@ -1593,7 +1731,11 @@ impl EgressHandler {
             prepare_h2_request(&mut req, use_tls, backend_addr);
             let hs = tokio::time::timeout(
                 timeout,
-                hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream)),
+                hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+                    .initial_stream_window_size(H2_INITIAL_STREAM_WINDOW)
+                    .initial_connection_window_size(H2_INITIAL_CONN_WINDOW)
+                    .adaptive_window(true)
+                    .handshake(TokioIo::new(stream)),
             )
             .await;
             match hs {
@@ -1664,14 +1806,25 @@ impl EgressHandler {
                                         }
                                     });
                                 }
+                                Ok(resp.map(|b| b.boxed()))
                             } else {
                                 let close = response_requests_close(&resp);
                                 strip_hop_by_hop_headers(resp.headers_mut(), false, false);
                                 if !is_upgrade && !close && !sender.is_closed() {
-                                    self.push_h1_pool(pool_key, sender);
+                                    let (parts, body) = resp.into_parts();
+                                    let pooled = PooledH1Body {
+                                        inner: body.boxed(),
+                                        ret: Some((
+                                            Arc::clone(&self.h1_pool),
+                                            pool_key.clone(),
+                                            sender,
+                                        )),
+                                    };
+                                    Ok(Response::from_parts(parts, pooled.boxed()))
+                                } else {
+                                    Ok(resp.map(|b| b.boxed()))
                                 }
                             }
-                            Ok(resp.map(|b| b.boxed()))
                         }
                         Ok(Err(e)) => Err((
                             StatusCode::BAD_GATEWAY,
@@ -1744,7 +1897,11 @@ where
 
         let hs = tokio::time::timeout(
             timeout,
-            hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream)),
+            hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+                .initial_stream_window_size(H2_INITIAL_STREAM_WINDOW)
+                .initial_connection_window_size(H2_INITIAL_CONN_WINDOW)
+                .adaptive_window(true)
+                .handshake(TokioIo::new(stream)),
         )
         .await;
         match hs {
@@ -1862,7 +2019,11 @@ where
     let req = builder.body(Empty::<Bytes>::new()).ok()?;
     if use_h2 {
         let (mut sender, conn) =
-            hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
+            hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+                .initial_stream_window_size(H2_INITIAL_STREAM_WINDOW)
+                .initial_connection_window_size(H2_INITIAL_CONN_WINDOW)
+                .adaptive_window(true)
+                .handshake(TokioIo::new(stream))
                 .await
                 .ok()?;
         tokio::spawn(async move {

@@ -509,9 +509,32 @@ impl LinkManager {
         generation: u64,
     ) {
         let mut backoff_ms = 250u64;
+        let mut last_probe_recycle: Option<Instant> = None;
         loop {
             if self.tunnel_gen.load(Ordering::SeqCst) != generation {
                 return;
+            }
+            // Half-open TCP sessions may stay "not closed" while probes fail. Recycle the session
+            // after several consecutive probe failures (with a cooldown) so the tunnel redials.
+            let probe_state = self
+                .probe_trackers
+                .get(&(peer.peer_tag.clone(), addr.clone()))
+                .map(|t| (t.state, t.consecutive_failures))
+                .unwrap_or((LinkHealthState::Up, 0));
+            let cooldown_ok = last_probe_recycle
+                .map(|t| t.elapsed() >= Duration::from_secs(10))
+                .unwrap_or(true);
+            if probe_state.0 == LinkHealthState::Down && probe_state.1 >= 3 && cooldown_ok {
+                if let Some((_, sess)) = self.outbound_sessions.remove(&addr) {
+                    warn!(
+                        peer = %peer.node_tag,
+                        addr = %addr,
+                        failures = probe_state.1,
+                        "recycling outbound tunnel after consecutive probe failures"
+                    );
+                    sess.session.close().await;
+                    last_probe_recycle = Some(Instant::now());
+                }
             }
             let existing_alive = self
                 .outbound_sessions
@@ -579,6 +602,187 @@ impl LinkManager {
             }
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
+    }
+
+    /// Count how many links a manual reconnect would touch without mutating anything.
+    ///
+    /// The dashboard RPC replies before the reconnect actually runs (closing the link that
+    /// carried the request would otherwise drop the reply), so this provides the counts shown
+    /// in the acknowledgement.
+    pub async fn reconnect_plan(&self, peer_tag: &str) -> Result<(usize, usize)> {
+        let peers = self.peers.read().await.clone();
+        let matched: Vec<&PeerConfig> = peers
+            .iter()
+            .filter(|p| p.peer_tag == peer_tag || p.node_tag == peer_tag)
+            .collect();
+        if matched.is_empty() {
+            if self.inbound_sessions.contains_key(peer_tag) {
+                return Ok((0, 1));
+            }
+            return Err(ExposureError::Routing(format!(
+                "unknown peer_tag: {peer_tag}"
+            )));
+        }
+        Ok(matched.iter().fold((0usize, 0usize), |(r, c), peer| {
+            let (pr, pc) = self.peer_reconnect_plan(peer);
+            (r + pr, c + pc)
+        }))
+    }
+
+    /// Aggregate plan for a node-wide reconnect.
+    pub async fn reconnect_plan_all(&self) -> (usize, usize) {
+        let peers = self.peers.read().await.clone();
+        peers.iter().fold((0usize, 0usize), |(r, c), peer| {
+            let (pr, pc) = self.peer_reconnect_plan(peer);
+            (r + pr, c + pc)
+        })
+    }
+
+    fn peer_reconnect_plan(&self, peer: &PeerConfig) -> (usize, usize) {
+        let mut closed = 0usize;
+        for ep in &peer.endpoints {
+            if self.outbound_sessions.contains_key(&ep.address) {
+                closed += 1;
+            }
+        }
+        if self.inbound_sessions.contains_key(&peer.node_tag) {
+            closed += 1;
+        }
+        if self.bootstrap_sessions.contains_key(&peer.node_tag) {
+            closed += 1;
+        }
+        let reconnected = if is_inbound_tunnel(peer) {
+            0
+        } else {
+            peer.endpoints.len()
+        };
+        (reconnected, closed)
+    }
+
+    /// Force-close and immediately re-create this peer's outbound links.
+    ///
+    /// - Outbound sessions are dropped and each configured endpoint is dialed immediately.
+    /// - Inbound-tunnel sessions are closed; the remote side's tunnel maintainer redials us.
+    /// - Bootstrap sessions for the peer are closed.
+    ///
+    /// Returns `(reconnected_outbound, closed_sessions)`. Used by the dashboard "Reconnect"
+    /// action; automatic tunnel recovery is handled by `maintain_outbound_tunnel`.
+    pub async fn reconnect_peer(&self, peer_tag: &str) -> Result<(usize, usize)> {
+        let peers = self.peers.read().await.clone();
+        let matched: Vec<PeerConfig> = peers
+            .iter()
+            .filter(|p| p.peer_tag == peer_tag || p.node_tag == peer_tag)
+            .cloned()
+            .collect();
+        if matched.is_empty() {
+            // Still allow closing a direct inbound/control session keyed by node tag.
+            if let Some((_, sess)) = self.inbound_sessions.remove(peer_tag) {
+                sess.session.close().await;
+                return Ok((0, 1));
+            }
+            return Err(ExposureError::Routing(format!(
+                "unknown peer_tag: {peer_tag}"
+            )));
+        }
+
+        let mut reconnected = 0usize;
+        let mut closed = 0usize;
+        for peer in &matched {
+            for ep in &peer.endpoints {
+                if let Some((_, sess)) = self.outbound_sessions.remove(&ep.address) {
+                    closed += 1;
+                    sess.session.close().await;
+                }
+                self.probe_trackers
+                    .remove(&(peer.peer_tag.clone(), ep.address.clone()));
+            }
+            if let Some((_, sess)) = self.inbound_sessions.remove(&peer.node_tag) {
+                closed += 1;
+                sess.session.close().await;
+            }
+            if let Some((_, sess)) = self.bootstrap_sessions.remove(&peer.node_tag) {
+                closed += 1;
+                sess.session.close().await;
+            }
+
+            // Inbound tunnels are dialed by the remote side; closing is enough to trigger its
+            // maintainer. On-demand/tunnel peers are dialed proactively here.
+            if is_inbound_tunnel(peer) {
+                continue;
+            }
+            for ep in &peer.endpoints {
+                let cap = peer
+                    .effective_max_bandwidth_bps(Some(ep))
+                    .or_else(|| peer.effective_max_bandwidth_bps(None));
+                match self
+                    .dial_endpoint_with_limit(
+                        &ep.address,
+                        Some(&peer.node_tag),
+                        peer.public_key.as_deref(),
+                        peer.pubkey_fingerprint.as_deref(),
+                        None,
+                        false,
+                        cap,
+                    )
+                    .await
+                {
+                    Ok((session, outcome)) => {
+                        if let Some(old) = self.outbound_sessions.insert(
+                            ep.address.clone(),
+                            ActiveSession {
+                                session,
+                                authenticated: outcome.authenticated,
+                                is_control: false,
+                                remote_public_key: outcome.remote_public_key,
+                                endpoint: ep.address.clone(),
+                            },
+                        ) {
+                            old.session.close().await;
+                        }
+                        let cfg = self.probe_cfg.read().await.clone();
+                        self.probe_trackers
+                            .entry((peer.peer_tag.clone(), ep.address.clone()))
+                            .or_default()
+                            .record_success(0, &cfg);
+                        reconnected += 1;
+                    }
+                    Err(e) => {
+                        warn!(
+                            peer = %peer.node_tag,
+                            addr = %ep.address,
+                            error = %e,
+                            "manual reconnect dial failed; automatic tunnel reconnect will retry"
+                        );
+                        let cfg = self.probe_cfg.read().await.clone();
+                        self.probe_trackers
+                            .entry((peer.peer_tag.clone(), ep.address.clone()))
+                            .or_default()
+                            .record_failure(&cfg);
+                    }
+                }
+            }
+        }
+        Ok((reconnected, closed))
+    }
+
+    /// Reconnect every configured peer (used for a node-wide manual reconnect).
+    pub async fn reconnect_all(&self) -> (usize, usize) {
+        let tags: Vec<String> = self
+            .peers
+            .read()
+            .await
+            .iter()
+            .map(|p| p.peer_tag.clone())
+            .collect();
+        let mut reconnected = 0usize;
+        let mut closed = 0usize;
+        for tag in tags {
+            if let Ok((r, c)) = self.reconnect_peer(&tag).await {
+                reconnected += r;
+                closed += c;
+            }
+        }
+        (reconnected, closed)
     }
 
     /// Spawn background concurrent active probing loop updating UP / DEGRADED / DOWN states
@@ -956,14 +1160,17 @@ impl LinkManager {
         kind: StreamKind,
         qos: ServiceQos,
     ) -> Result<MuxStream> {
-        let peers = self.peers.read().await.clone();
-        // Prioritize exact peer_tag match before falling back to node_tag match
-        let peer = peers
-            .iter()
-            .find(|p| p.peer_tag == peer_tag)
-            .or_else(|| peers.iter().find(|p| p.node_tag == peer_tag))
-            .cloned()
-            .ok_or_else(|| ExposureError::Routing(format!("unknown peer_tag: {peer_tag}")))?;
+        // Hold the peer-registry read lock only for the lookup; never clone the whole registry
+        // (or hold it across an await) on the per-request hot path.
+        let peer = {
+            let peers = self.peers.read().await;
+            peers
+                .iter()
+                .find(|p| p.peer_tag == peer_tag)
+                .or_else(|| peers.iter().find(|p| p.node_tag == peer_tag))
+                .cloned()
+        }
+        .ok_or_else(|| ExposureError::Routing(format!("unknown peer_tag: {peer_tag}")))?;
 
         if is_inbound_tunnel(&peer) {
             if let Some(entry) = self.inbound_sessions.get(&peer.node_tag) {
@@ -1001,6 +1208,37 @@ impl LinkManager {
                 "peer {} has no configured endpoints",
                 peer.peer_tag
             )));
+        }
+
+        // Fast path for the overwhelmingly common single-endpoint peer: no HashMaps, no sorting,
+        // no endpoint clones on the per-request hot path.
+        if peer.endpoints.len() == 1 {
+            let ep = &peer.endpoints[0];
+            let (_, load) = self.effective_endpoint_load(&peer.peer_tag, &ep.address);
+            if load.congested {
+                self.emit_rate_limited_warn(
+                    &format!("congestion:{}:{}", peer.peer_tag, ep.address),
+                    format!(
+                        "link peer={} endpoint={} degraded due to bandwidth congestion (tx_bps={}, cap_bps={:?}, queued_requests={})",
+                        peer.peer_tag, ep.address, load.tx_bps, load.max_bandwidth_bps, load.queued_requests
+                    ),
+                )
+                .await;
+            }
+            return match self
+                .open_stream_to_endpoint(&peer, &ep.address, kind, qos)
+                .await
+            {
+                Ok(stream) => Ok(stream),
+                Err(e) => {
+                    let cfg = self.probe_cfg.read().await.clone();
+                    self.probe_trackers
+                        .entry((peer.peer_tag.clone(), ep.address.clone()))
+                        .or_default()
+                        .record_failure(&cfg);
+                    Err(e)
+                }
+            };
         }
 
         // Build health + load map for this peer's endpoints

@@ -301,9 +301,13 @@ pub(crate) fn parse_quic_transport_parameters(
 }
 
 /// Non-destructively peek at the TCP stream's TLS ClientHello before rustls consumes it.
+/// The caller skips this entirely when no guard/WAF/auto-ban feature consumes the fingerprint.
+/// A well-behaved client sends its ClientHello immediately, so the polling budget only exists for
+/// TCP-segmented Hello records; it is deliberately short (100 ms, 1 ms poll) to bound any added
+/// pre-handshake latency.
 pub async fn peek_client_hello(stream: &TcpStream) -> ClientHelloSignal {
     let mut buf = [0u8; 4096];
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(250);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(100);
     let mut last_n = 0usize;
     loop {
         let now = tokio::time::Instant::now();
@@ -322,7 +326,7 @@ pub async fn peek_client_hello(stream: &TcpStream) -> ClientHelloSignal {
                         break;
                     }
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
             }
             _ => break,
         }

@@ -69,7 +69,7 @@ export function createSystemView({ api, store }) {
     const ll = defs.link_listener;
     const gl = store.spec.global_logger || {
       store_raw_ip: false,
-      sample_rate: 1.0,
+      sample_rate: 0.1,
       segment: {
         flush_interval_secs: 30,
         max_batch_records: 500,
@@ -179,7 +179,7 @@ export function createSystemView({ api, store }) {
             ${renderBinSlider({ attrName: "data-sd-logp-bin", attrVal: "access_log_stdout", label: t("Emit Stdout Access Logs"), val: prot.access_log_stdout })}
           </div>
           <div class="inspector-row" style="margin-top:8px;">
-            <label><span>Sample Rate</span><input id="sd-log-sr" type="number" step="0.05" min="0.01" max="1" value="${gl.sample_rate ?? 1.0}" /></label>
+            <label><span>Sample Rate</span><input id="sd-log-sr" type="number" step="0.05" min="0.01" max="1" value="${gl.sample_rate ?? 0.1}" /></label>
             <label><span>${esc(t("Node Push Interval (s)"))}</span><input id="sd-log-flush" type="number" min="5" value="${seg.flush_interval_secs ?? 30}" /></label>
             <label><span>${esc(t("Early Flush Records"))}</span><input id="sd-log-brec" type="number" min="50" value="${seg.max_batch_records ?? 500}" /></label>
             <label><span>${esc(t("Early Flush Size (KiB)"))}</span><input id="sd-log-bkb" type="number" min="16" value="${Math.max(16, Math.round((seg.max_batch_bytes ?? 1048576) / 1024))}" /></label>
@@ -245,7 +245,7 @@ export function createSystemView({ api, store }) {
         s.global_logger = {
           hmac_key: "",
           store_raw_ip: false,
-          sample_rate: 1.0,
+          sample_rate: 0.1,
           hll_precision: 12,
           segment: {
             flush_interval_secs: 30,
@@ -266,7 +266,7 @@ export function createSystemView({ api, store }) {
     };
     wireBinSliders(container, "data-sd-log-bin", (f, v) => store.mutate((s) => { ensureGl(s)[f] = v; }, false));
     wireBinSliders(container, "data-sd-logp-bin", (f, v) => store.mutate((s) => { ensureGl(s).protection[f] = v; }, false));
-    el("sd-log-sr")?.addEventListener("input", (ev) => store.mutate((s) => { ensureGl(s).sample_rate = parseNum(ev.target.value, 1.0, 0.01, 1.0); }, false));
+    el("sd-log-sr")?.addEventListener("input", (ev) => store.mutate((s) => { ensureGl(s).sample_rate = parseNum(ev.target.value, 0.1, 0.01, 1.0); }, false));
     el("sd-log-flush")?.addEventListener("input", (ev) => store.mutate((s) => { ensureGl(s).segment.flush_interval_secs = parseNum(ev.target.value, 30, 5); }, false));
     el("sd-log-brec")?.addEventListener("input", (ev) => store.mutate((s) => { ensureGl(s).segment.max_batch_records = parseNum(ev.target.value, 500, 50); }, false));
     el("sd-log-bkb")?.addEventListener("input", (ev) => store.mutate((s) => { ensureGl(s).segment.max_batch_bytes = parseNum(ev.target.value, 1024, 16) * 1024; }, false));

@@ -159,7 +159,7 @@ export function normalizeAbuseIpDbConfig(raw) {
     challenge_threshold: Math.min(100, Math.max(0, Number(s.challenge_threshold ?? b.challenge_threshold) || 0)),
     block_threshold: Math.min(100, Math.max(0, Number(s.block_threshold ?? b.block_threshold) || 0)),
     high_risk_action: act,
-    cache_ttl_secs: Math.max(60, Number(s.cache_ttl_secs ?? b.cache_ttl_secs) || b.cache_ttl_secs),
+    cache_ttl_secs: Math.min(86400, Math.max(300, Number(s.cache_ttl_secs ?? b.cache_ttl_secs) || b.cache_ttl_secs)),
     max_daily_lookups: Math.max(10, Number(s.max_daily_lookups ?? b.max_daily_lookups) || b.max_daily_lookups),
     report_enabled: Boolean(s.report_enabled ?? b.report_enabled),
     report_daily_quota: Math.max(1, Math.min(1000, Number(s.report_daily_quota ?? b.report_daily_quota) || b.report_daily_quota)),

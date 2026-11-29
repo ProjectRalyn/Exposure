@@ -4,6 +4,7 @@ import { t } from "../i18n.js";
 import {
   defaultAbuseIpDbConfig,
   defaultAntibotProfile,
+  defaultAutoBanConfig,
   defaultEvilpotConfig,
   defaultGeoIpConfig,
   defaultGeoPolicyConfig,
@@ -1704,7 +1705,7 @@ export function createSecurityView({ api, store }) {
           </div>
           <div class="inspector-row" style="margin-top:6px;">
             <label><span>${esc(t("Max Age (days)"))}</span><input id="sd-ab-age" type="number" min="1" max="365" value="${ab.max_age_days ?? 90}" /></label>
-            <label><span>${esc(t("Cache TTL (s)"))}</span><input id="sd-ab-ttl" type="number" min="60" value="${ab.cache_ttl_secs ?? 21600}" /></label>
+            <label><span>${esc(t("Cache TTL (s)"))}</span><input id="sd-ab-ttl" type="number" min="300" max="86400" value="${ab.cache_ttl_secs ?? 21600}" /></label>
             <label><span>${esc(t("Daily Quota Cap / Node"))}</span><input id="sd-ab-cap" type="number" min="10" value="${ab.max_daily_lookups ?? 900}" /></label>
           </div>
           <div class="tri-stack" style="margin-top:10px;">
@@ -1757,7 +1758,7 @@ export function createSecurityView({ api, store }) {
     el("sd-ab-ch")?.addEventListener("input", (ev) => store.mutate((s) => { ensureAb(s).challenge_threshold = parseNum(ev.target.value, 25, 0, 100); }, false));
     el("sd-ab-blk")?.addEventListener("input", (ev) => store.mutate((s) => { ensureAb(s).block_threshold = parseNum(ev.target.value, 75, 0, 100); }, false));
     el("sd-ab-age")?.addEventListener("input", (ev) => store.mutate((s) => { ensureAb(s).max_age_days = parseNum(ev.target.value, 90, 1, 365); }, false));
-    el("sd-ab-ttl")?.addEventListener("input", (ev) => store.mutate((s) => { ensureAb(s).cache_ttl_secs = parseNum(ev.target.value, 21600, 60); }, false));
+    el("sd-ab-ttl")?.addEventListener("input", (ev) => store.mutate((s) => { ensureAb(s).cache_ttl_secs = parseNum(ev.target.value, 21600, 300, 86400); }, false));
     el("sd-ab-cap")?.addEventListener("input", (ev) => store.mutate((s) => { ensureAb(s).max_daily_lookups = parseNum(ev.target.value, 900, 10); }, false));
     wireBinSliders(container, "data-sd-abrep-bin", (f, v) => store.mutate((s) => { ensureAb(s)[f] = v; }, false));
     el("sd-abrep-q")?.addEventListener("input", (ev) => store.mutate((s) => { ensureAb(s).report_daily_quota = parseNum(ev.target.value, 100, 1, 1000); }, false));
@@ -1844,6 +1845,320 @@ export function createSecurityView({ api, store }) {
     });
   }
 
+  /* ---------- Manual Bans (live Ingress ban management) ---------- */
+
+  let bansData = null;
+  let bansLoading = false;
+  let bansBusy = false;
+  let bansStatus = "all"; // all | active | expired | unbanned
+  let bansQuery = "";
+  let banForm = { kind: "ip", target: "", reason: "", ttl_hours: 24, node_tag: "" };
+
+  async function loadBans() {
+    if (!api) return;
+    bansLoading = true;
+    try {
+      const qs = new URLSearchParams({ limit: "200" });
+      if (bansStatus !== "all") qs.set("status", bansStatus);
+      if (bansQuery.trim()) qs.set("q", bansQuery.trim());
+      bansData = await api(`/api/bans?${qs.toString()}`);
+    } catch (e) {
+      showToast(e.message, true);
+    } finally {
+      bansLoading = false;
+      if (subTab === "bans") render();
+    }
+  }
+
+  function maxBanTtlHours() {
+    const secs = Number(store.spec.defaults?.ingress?.auto_ban?.max_ban_ttl_secs ?? 86400);
+    const hours = (Number.isFinite(secs) ? secs : 86400) / 3600;
+    return Math.max(0.017, Math.round(hours * 1000) / 1000);
+  }
+
+  function ensureAutoBan(s) {
+    if (!s.defaults) s.defaults = defaultTopologyDefaults();
+    if (!s.defaults.ingress) s.defaults.ingress = defaultTopologyDefaults().ingress;
+    if (!s.defaults.ingress.auto_ban) {
+      s.defaults.ingress.auto_ban = defaultAutoBanConfig();
+    }
+    return s.defaults.ingress.auto_ban;
+  }
+
+  function currentAutoBan() {
+    const raw = store.spec.defaults?.ingress?.auto_ban;
+    return { ...defaultAutoBanConfig(), ...(raw && typeof raw === "object" ? raw : {}) };
+  }
+
+  function autoBanTtlMinutes(ab) {
+    return Math.min(1440, Math.max(1, Math.round(Number(ab.ban_ttl_secs ?? 1800) / 60)));
+  }
+
+  function autoBanMaxMinutes(ab) {
+    const ttl = autoBanTtlMinutes(ab);
+    return Math.min(10080, Math.max(ttl, Math.round(Number(ab.max_ban_ttl_secs ?? 86400) / 60)));
+  }
+
+  async function submitBan() {
+    if (!api || bansBusy) return;
+    const target = banForm.target.trim();
+    if (!target) {
+      showToast(t("Enter a ban target first"), true);
+      return;
+    }
+    bansBusy = true;
+    el("btn-ban-submit")?.setAttribute("disabled", "disabled");
+    try {
+      const ttl_secs = Math.round(parseNum(banForm.ttl_hours, 24, 0.017, maxBanTtlHours()) * 3600);
+      const res = await api("/api/security/ban", {
+        method: "POST",
+        body: JSON.stringify({
+          kind: banForm.kind,
+          target,
+          reason: banForm.reason,
+          ttl_secs,
+          node_tag: banForm.node_tag || null,
+        }),
+      });
+      const nodes = res.nodes || [];
+      const okCnt = nodes.filter((n) => n.ok).length;
+      if (okCnt === 0) {
+        const err = nodes.map((n) => n.error).filter(Boolean)[0];
+        throw new Error(err || t("Ban failed on all Ingress nodes"));
+      }
+      showToast(
+        t("Ban applied on {ok}/{total} Ingress node(s)", { ok: okCnt, total: nodes.length })
+      );
+      banForm.target = "";
+      banForm.reason = "";
+      await loadBans();
+    } catch (e) {
+      showToast(e.message, true);
+    } finally {
+      bansBusy = false;
+      if (subTab === "bans") render();
+    }
+  }
+
+  async function unbanTarget(kind, target, nodeTag) {
+    if (!api || bansBusy) return;
+    if (!window.confirm(t("Remove this ban? The target can reach the edge again immediately."))) {
+      return;
+    }
+    bansBusy = true;
+    try {
+      const res = await api("/api/security/unban", {
+        method: "POST",
+        body: JSON.stringify({ kind, target, node_tag: nodeTag || null }),
+      });
+      showToast(
+        t("Unban dispatched to {n} Ingress node(s)", { n: (res.nodes || []).length })
+      );
+      await loadBans();
+    } catch (e) {
+      showToast(e.message, true);
+    } finally {
+      bansBusy = false;
+      if (subTab === "bans") render();
+    }
+  }
+
+  function banStatusPill(status) {
+    let cls = "muted";
+    let label = t("Expired");
+    if (status === "active") {
+      cls = "ok";
+      label = t("Active");
+    } else if (status === "unbanned") {
+      cls = "warn";
+      label = t("Unbanned");
+    }
+    return `<span class="pill ${cls}">${esc(label)}</span>`;
+  }
+
+  function renderBansSubTab(container) {
+    const sum = bansData?.summary || {};
+    const items = bansData?.items || [];
+    const nodes = ingressNodes();
+    const ab = currentAutoBan();
+
+    container.innerHTML = `
+      <div class="panel" style="margin-bottom:14px;">
+        <div class="panel-header"><h3>${esc(t("Automatic Ban Policy"))}</h3></div>
+        <p class="muted-sm" style="margin:0 0 10px;">
+          ${esc(t("Applies to every Ingress node. Offending clients are banned after confirm_hits blocked requests; the ban TTL grows with the offense level up to the maximum. Changes are written to the topology draft and take effect after Push."))}
+        </p>
+        <div class="fp-search-bar" style="align-items:end;">
+          <label><span>${esc(t("Initial Ban TTL (minutes)"))}</span>
+            <input id="ab-policy-ttl-min" type="number" min="1" max="1440" step="1" value="${esc(autoBanTtlMinutes(ab))}" />
+          </label>
+          <label><span>${esc(t("Max Ban TTL (minutes)"))}</span>
+            <input id="ab-policy-max-min" type="number" min="${esc(autoBanTtlMinutes(ab))}" max="10080" step="1" value="${esc(autoBanMaxMinutes(ab))}" />
+          </label>
+          <label><span>${esc(t("Confirm Hits"))}</span>
+            <input id="ab-policy-hits" type="number" min="1" max="50" step="1" value="${esc(Math.min(50, Math.max(1, Number(ab.confirm_hits ?? 4))))}" />
+          </label>
+        </div>
+        <div style="margin-top:10px;">
+          ${renderBinSlider({ attrName: "data-ban-policy-bin", attrVal: "enabled", label: t("Enable Automatic Banning"), val: ab.enabled !== false })}
+          ${renderBinSlider({ attrName: "data-ban-policy-bin", attrVal: "ban_fingerprints", label: t("Ban Attacker Fingerprints (JS / TLS+UA)"), val: ab.ban_fingerprints !== false })}
+          ${renderBinSlider({ attrName: "data-ban-policy-bin", attrVal: "drop_at_tcp", label: t("Drop Banned IPs at TCP Accept"), val: ab.drop_at_tcp !== false })}
+        </div>
+      </div>
+
+      <div class="panel" style="margin-bottom:14px;">
+        <div class="panel-header"><h3>${esc(t("Manual Ban"))}</h3></div>
+        <div class="fp-search-bar" style="align-items:end;">
+          <label><span>${esc(t("Kind"))}</span>
+            <select id="ban-kind">
+              <option value="ip" ${banForm.kind === "ip" ? "selected" : ""}>${esc(t("IP Address"))}</option>
+              <option value="js_fp" ${banForm.kind === "js_fp" ? "selected" : ""}>${esc(t("JS Fingerprint"))}</option>
+              <option value="composite_fp" ${banForm.kind === "composite_fp" ? "selected" : ""}>${esc(t("Composite TLS+UA FP"))}</option>
+            </select>
+          </label>
+          <label style="flex:2;"><span>${esc(t("Target"))}</span>
+            <input id="ban-target" value="${esc(banForm.target)}" spellcheck="false"
+              placeholder="${esc(banForm.kind === "ip" ? t("198.51.100.7 or 2001:db8::7") : t("Exact fingerprint hash"))}" />
+          </label>
+          <label style="flex:2;"><span>${esc(t("Reason (optional)"))}</span>
+            <input id="ban-reason" value="${esc(banForm.reason)}" maxlength="128" placeholder="${esc(t("manual dashboard ban"))}" />
+          </label>
+          <label><span>${esc(t("TTL (hours)"))}</span>
+            <input id="ban-ttl" type="number" min="0.017" max="${maxBanTtlHours()}" step="0.5" value="${esc(Math.min(banForm.ttl_hours, maxBanTtlHours()))}" />
+          </label>
+          <label><span>${esc(t("Ingress Node"))}</span>
+            <select id="ban-node">
+              <option value="">${esc(t("All Ingress Nodes"))}</option>
+              ${nodes.map(([tag]) => `<option value="${esc(tag)}" ${banForm.node_tag === tag ? "selected" : ""}>${esc(tag)}</option>`).join("")}
+            </select>
+          </label>
+          <button type="button" id="btn-ban-submit" class="btn sm primary" ${bansBusy ? "disabled" : ""}>${esc(t("Ban"))}</button>
+        </div>
+        <p class="muted-sm" style="margin:8px 0 0;">
+          ${esc(t("Manual bans are signed by Control and applied immediately on the selected Ingress node(s). IP bans are enforced at TCP accept; fingerprint bans require auto_ban.ban_fingerprints to be enabled."))}
+        </p>
+      </div>
+
+      <div class="kpi-grid" style="margin-bottom:14px;">
+        <div class="kpi"><div class="kpi-label">${esc(t("Active IP Bans"))}</div><div class="kpi-val">${esc(sum.active_ip_bans ?? 0)}</div><div class="kpi-sub">${esc(t("Dropped at TCP accept"))}</div></div>
+        <div class="kpi"><div class="kpi-label">${esc(t("Active FP Bans"))}</div><div class="kpi-val">${esc(sum.active_fp_bans ?? 0)}</div><div class="kpi-sub">${esc(t("JS / composite fingerprints"))}</div></div>
+        <div class="kpi"><div class="kpi-label">${esc(t("Total Bans"))}</div><div class="kpi-val">${esc(sum.total_bans ?? bansData?.total_matched ?? 0)}</div><div class="kpi-sub">${esc(t("Expired {e} · Unbanned {u}", { e: sum.expired_bans ?? 0, u: sum.unbanned_bans ?? 0 }))}</div></div>
+        <div class="kpi"><div class="kpi-label">${esc(t("Blocked Hits"))}</div><div class="kpi-val">${esc((sum.total_hits_blocked ?? 0).toLocaleString())}</div><div class="kpi-sub">${esc(bansData?.last_pulled_at ? t("Updated {t}", { t: formatDateTime(bansData.last_pulled_at) }) : t("No telemetry yet"))}</div></div>
+      </div>
+
+      <div class="panel">
+        <div class="fp-search-bar" style="margin-bottom:10px;">
+          <label style="flex:2;"><span>${esc(t("Search…"))}</span>
+            <input id="ban-search" type="search" value="${esc(bansQuery)}" placeholder="${esc(t("Target, reason, node…"))}" />
+          </label>
+          <label><span>${esc(t("Status"))}</span>
+            <select id="ban-status">
+              <option value="all" ${bansStatus === "all" ? "selected" : ""}>${esc(t("All Status"))}</option>
+              <option value="active" ${bansStatus === "active" ? "selected" : ""}>${esc(t("Active"))}</option>
+              <option value="expired" ${bansStatus === "expired" ? "selected" : ""}>${esc(t("Expired"))}</option>
+              <option value="unbanned" ${bansStatus === "unbanned" ? "selected" : ""}>${esc(t("Unbanned"))}</option>
+            </select>
+          </label>
+          <button type="button" id="btn-bans-refresh" class="btn sm" ${bansLoading ? "disabled" : ""}>${esc(bansLoading ? t("Refreshing…") : t("Refresh"))}</button>
+        </div>
+        <div class="table-scroll">
+          <table class="table">
+            <thead>
+              <tr>
+                <th>${esc(t("Status"))}</th>
+                <th>${esc(t("Kind"))}</th>
+                <th>${esc(t("Target"))}</th>
+                <th>${esc(t("Node"))}</th>
+                <th>${esc(t("Reason"))}</th>
+                <th>${esc(t("Banned"))}</th>
+                <th>${esc(t("Expires"))}</th>
+                <th>${esc(t("Hits"))}</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody>
+              ${
+                items
+                  .map((b) => {
+                    const active = b.status === "active";
+                    return `<tr class="fp-table-row">
+                      <td>${banStatusPill(b.status || "active")}</td>
+                      <td><span class="pill">${esc(b.kind)}</span></td>
+                      <td style="max-width:260px;"><code style="word-break:break-all;">${esc(b.target)}</code></td>
+                      <td>${esc(b.node_tag || "-")}</td>
+                      <td style="max-width:260px;">${esc(b.reason || "-")}</td>
+                      <td>${esc(formatDateTime(b.banned_at_unix))}</td>
+                      <td>${esc(formatDateTime(b.expires_at_unix))}</td>
+                      <td>${esc((b.hits_blocked ?? 0).toLocaleString())}</td>
+                      <td>
+                        ${active ? `<button type="button" class="btn sm ghost" data-unban-kind="${esc(b.kind)}" data-unban-target="${esc(b.target)}" data-unban-node="${esc(b.node_tag || "")}">${esc(t("Unban"))}</button>` : ""}
+                      </td>
+                    </tr>`;
+                  })
+                  .join("") || `<tr><td colspan="9" class="muted">${bansLoading ? esc(t("Loading…")) : esc(t("No bans match the current filter."))}</td></tr>`
+              }
+            </tbody>
+          </table>
+        </div>
+      </div>
+    `;
+
+    el("ban-kind")?.addEventListener("change", (ev) => {
+      banForm.kind = ev.target.value;
+      render();
+    });
+    el("ban-target")?.addEventListener("input", (ev) => { banForm.target = ev.target.value; });
+    el("ban-reason")?.addEventListener("input", (ev) => { banForm.reason = ev.target.value; });
+    el("ban-ttl")?.addEventListener("input", (ev) => {
+      banForm.ttl_hours = parseNum(ev.target.value, 24, 0.017, maxBanTtlHours());
+    });
+    el("ban-node")?.addEventListener("change", (ev) => { banForm.node_tag = ev.target.value; });
+    el("btn-ban-submit")?.addEventListener("click", submitBan);
+    el("btn-bans-refresh")?.addEventListener("click", () => loadBans());
+    el("ban-status")?.addEventListener("change", (ev) => {
+      bansStatus = ev.target.value;
+      loadBans();
+    });
+    el("ban-search")?.addEventListener("change", (ev) => {
+      bansQuery = ev.target.value;
+      loadBans();
+    });
+    el("ab-policy-ttl-min")?.addEventListener("input", (ev) => {
+      const mins = parseNum(ev.target.value, 30, 1, 1440);
+      store.mutate((s) => {
+        const a = ensureAutoBan(s);
+        a.ban_ttl_secs = mins * 60;
+        a.max_ban_ttl_secs = Math.max(Number(a.max_ban_ttl_secs) || 0, mins * 60);
+      }, false);
+      const maxEl = el("ab-policy-max-min");
+      if (maxEl) maxEl.min = String(mins);
+    });
+    el("ab-policy-max-min")?.addEventListener("input", (ev) => {
+      const mins = parseNum(ev.target.value, autoBanTtlMinutes(currentAutoBan()), 1, 10080);
+      ev.target.value = String(mins);
+      store.mutate((s) => {
+        const a = ensureAutoBan(s);
+        a.max_ban_ttl_secs = Math.max(mins, Math.round(Number(a.ban_ttl_secs || 1800) / 60)) * 60;
+      }, false);
+    });
+    el("ab-policy-hits")?.addEventListener("input", (ev) => {
+      const hits = parseNum(ev.target.value, 4, 1, 50);
+      store.mutate((s) => {
+        ensureAutoBan(s).confirm_hits = hits;
+      }, false);
+    });
+    wireBinSliders(container, "data-ban-policy-bin", (key, val) => {
+      store.mutate((s) => {
+        ensureAutoBan(s)[key] = val;
+      }, false);
+    });
+    container.querySelectorAll("[data-unban-target]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        unbanTarget(btn.dataset.unbanKind, btn.dataset.unbanTarget, btn.dataset.unbanNode);
+      });
+    });
+  }
+
   function render() {
     const root = el("tab-security");
     if (!root) return;
@@ -1869,6 +2184,9 @@ export function createSecurityView({ api, store }) {
           </button>
           <button type="button" class="subtab-btn ${subTab === "exempt" ? "active" : ""}" data-sec-sub="exempt">
             ${esc(t("IP Exemption List"))}
+          </button>
+          <button type="button" class="subtab-btn ${subTab === "bans" ? "active" : ""}" data-sec-sub="bans">
+            ${esc(t("Bans"))}
           </button>
           <button type="button" class="subtab-btn ${subTab === "geoip" ? "active" : ""}" data-sec-sub="geoip">
             ${esc(t("GeoIP DB"))}
@@ -1898,6 +2216,7 @@ export function createSecurityView({ api, store }) {
         subTab = btn.dataset.secSub;
         if (subTab === "waf" && !wafRulesData) loadWafRules();
         else if (subTab === "geoip" && !geoipData) loadGeoIpStatus();
+        else if (subTab === "bans") loadBans();
         render();
       });
     });
@@ -1908,6 +2227,7 @@ export function createSecurityView({ api, store }) {
     else if (subTab === "waf") renderWafSubTab(body);
     else if (subTab === "intel") renderThreatIntelSubTab(body);
     else if (subTab === "exempt") renderExemptSubTab(body);
+    else if (subTab === "bans") renderBansSubTab(body);
     else if (subTab === "geoip") renderGeoIpSubTab(body);
     else renderPagesSubTab(body);
   }
@@ -1916,7 +2236,7 @@ export function createSecurityView({ api, store }) {
     if (opts.subTab) {
       if (opts.subTab === "waf-rules") subTab = "waf";
       else if (opts.subTab === "guards") subTab = "antibot";
-      else if (["buckets", "antibot", "waf", "intel", "exempt", "geoip", "pages"].includes(opts.subTab)) subTab = opts.subTab;
+      else if (["buckets", "antibot", "waf", "intel", "exempt", "bans", "geoip", "pages"].includes(opts.subTab)) subTab = opts.subTab;
     }
     if (!store.loaded) await store.loadTopology(false);
     if (subTab === "waf") {
@@ -1925,6 +2245,10 @@ export function createSecurityView({ api, store }) {
     }
     if (subTab === "geoip") {
       await loadGeoIpStatus();
+      return;
+    }
+    if (subTab === "bans") {
+      await loadBans();
       return;
     }
     render();

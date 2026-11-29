@@ -54,7 +54,10 @@ fn default_histogram_buckets() -> Vec<f64> {
     ]
 }
 fn default_sample_rate() -> f64 {
-    1.0
+    // Production-safe default: exact minute summaries are always updated, and security events
+    // (WAF/autoban/evilpot/5xx) bypass sampling entirely, so only benign detailed access logs are
+    // downsampled. This keeps Maintainer SQLite write amplification bounded under high RPS.
+    0.1
 }
 fn default_flush_interval_secs() -> u64 {
     10
@@ -628,7 +631,9 @@ pub struct AbuseIpDbConfig {
     /// Automatic action when an IP's abuse score >= `block_threshold` (`monitor` | `challenge` | `block` | `evilpot`).
     #[serde(default)]
     pub high_risk_action: AbuseIpDbAction,
-    /// In-memory per-IP cache TTL in seconds (default 21600s = 6h, preserves daily API quota).
+    /// In-memory per-IP cache TTL in seconds for successful lookups (default 21600s = 6h,
+    /// preserves daily API quota). Effective range is clamped to 300..=86400; transient failures
+    /// are cached separately for a fixed 300s.
     #[serde(default = "default_abuse_cache_ttl_secs")]
     pub cache_ttl_secs: u64,
     /// Hard daily API lookup budget per node (default 900, safe for 1000/day free keys).

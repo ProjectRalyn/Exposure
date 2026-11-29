@@ -14,7 +14,68 @@ use tokio::time::Sleep;
 use tokio_util::compat::Compat;
 
 const MAX_WRITE_QUANTUM: usize = 16 * 1024;
-const RATE_WINDOW: Duration = Duration::from_secs(1);
+const RATE_WINDOW_BUCKETS: usize = 10;
+const RATE_BUCKET: Duration = Duration::from_millis(100);
+
+/// Fixed-size sliding-window byte counter.
+///
+/// The previous implementation pushed one `(Instant, bytes)` sample per `poll_read`/`poll_write`
+/// chunk and pruned them one-by-one. Under a busy link that queue grows to tens of thousands of
+/// entries per second, making every chunk an O(n) operation and a memory amplifier. A 10-bucket
+/// ring gives the same 1s window with O(1) memory and O(1) updates.
+struct RateWindow {
+    buckets: [u64; RATE_WINDOW_BUCKETS],
+    slot: usize,
+    slot_start: Instant,
+    total: u64,
+}
+
+impl RateWindow {
+    fn new(now: Instant) -> Self {
+        Self {
+            buckets: [0; RATE_WINDOW_BUCKETS],
+            slot: 0,
+            slot_start: now,
+            total: 0,
+        }
+    }
+
+    fn advance(&mut self, now: Instant) {
+        let steps = (now.saturating_duration_since(self.slot_start).as_millis()
+            / RATE_BUCKET.as_millis()) as usize;
+        if steps == 0 {
+            return;
+        }
+        if steps >= RATE_WINDOW_BUCKETS {
+            self.buckets = [0; RATE_WINDOW_BUCKETS];
+            self.slot = 0;
+            self.slot_start = now;
+            self.total = 0;
+            return;
+        }
+        for _ in 0..steps {
+            self.slot = (self.slot + 1) % RATE_WINDOW_BUCKETS;
+            self.total = self.total.saturating_sub(self.buckets[self.slot]);
+            self.buckets[self.slot] = 0;
+            self.slot_start += RATE_BUCKET;
+        }
+    }
+
+    fn record(&mut self, now: Instant, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        self.advance(now);
+        let bytes = bytes as u64;
+        self.buckets[self.slot] = self.buckets[self.slot].saturating_add(bytes);
+        self.total = self.total.saturating_add(bytes);
+    }
+
+    fn total(&mut self, now: Instant) -> u64 {
+        self.advance(now);
+        self.total
+    }
+}
 
 /// Default QoS class by `StreamKind`:
 /// control commands (`Special`), link probes (`Probe`), and onboarding (`Bootstrap`)
@@ -52,10 +113,8 @@ struct ShaperState {
     last_congested_at: Option<Instant>,
     next_waiter_id: u64,
     waiters: [VecDeque<WaiterEntry>; 4],
-    tx_samples: VecDeque<(Instant, usize)>,
-    tx_window_bytes: u64,
-    rx_samples: VecDeque<(Instant, usize)>,
-    rx_window_bytes: u64,
+    tx: RateWindow,
+    rx: RateWindow,
 }
 
 impl ShaperState {
@@ -67,29 +126,8 @@ impl ShaperState {
             last_congested_at: None,
             next_waiter_id: 1,
             waiters: Default::default(),
-            tx_samples: VecDeque::with_capacity(64),
-            tx_window_bytes: 0,
-            rx_samples: VecDeque::with_capacity(64),
-            rx_window_bytes: 0,
-        }
-    }
-
-    fn prune_rate_windows(&mut self, now: Instant) {
-        while let Some(&(ts, bytes)) = self.tx_samples.front() {
-            if now.duration_since(ts) > RATE_WINDOW {
-                self.tx_samples.pop_front();
-                self.tx_window_bytes = self.tx_window_bytes.saturating_sub(bytes as u64);
-            } else {
-                break;
-            }
-        }
-        while let Some(&(ts, bytes)) = self.rx_samples.front() {
-            if now.duration_since(ts) > RATE_WINDOW {
-                self.rx_samples.pop_front();
-                self.rx_window_bytes = self.rx_window_bytes.saturating_sub(bytes as u64);
-            } else {
-                break;
-            }
+            tx: RateWindow::new(now),
+            rx: RateWindow::new(now),
         }
     }
 
@@ -226,9 +264,7 @@ impl LinkBandwidthController {
         }
         let now = Instant::now();
         let mut st = self.state.lock().unwrap();
-        st.prune_rate_windows(now);
-        st.tx_samples.push_back((now, bytes));
-        st.tx_window_bytes = st.tx_window_bytes.saturating_add(bytes as u64);
+        st.tx.record(now, bytes);
     }
 
     pub fn record_rx(&self, bytes: usize) {
@@ -237,9 +273,7 @@ impl LinkBandwidthController {
         }
         let now = Instant::now();
         let mut st = self.state.lock().unwrap();
-        st.prune_rate_windows(now);
-        st.rx_samples.push_back((now, bytes));
-        st.rx_window_bytes = st.rx_window_bytes.saturating_add(bytes as u64);
+        st.rx.record(now, bytes);
     }
 
     pub fn refund_tokens(&self, bytes: usize) {
@@ -260,9 +294,8 @@ impl LinkBandwidthController {
         let cap = self.max_bandwidth_bps.load(Ordering::Relaxed);
         let now = Instant::now();
         let mut st = self.state.lock().unwrap();
-        st.prune_rate_windows(now);
-        let tx_bps = st.tx_window_bytes;
-        let rx_bps = st.rx_window_bytes;
+        let tx_bps = st.tx.total(now);
+        let rx_bps = st.rx.total(now);
         let active_streams = self.active_streams.load(Ordering::Relaxed);
         let queued_writers = self.queued_writers.load(Ordering::Relaxed);
         let pending_opens = self.pending_opens.load(Ordering::Relaxed);
