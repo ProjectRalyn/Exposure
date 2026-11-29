@@ -561,10 +561,6 @@ pub enum WafCategory {
     Scanner,
 }
 
-pub fn default_waf_min_confidence() -> f32 {
-    0.65
-}
-
 pub fn default_waf_max_body_bytes() -> usize {
     32 * 1024
 }
@@ -710,9 +706,6 @@ pub struct WafConfig {
     /// WAF evaluation mode (`off | monitor | block | evilpot`).
     #[serde(default)]
     pub mode: WafMode,
-    /// Legacy confidence field preserved for YAML backwards compatibility.
-    #[serde(default = "default_waf_min_confidence")]
-    pub min_confidence: f32,
     /// Enabled attack categories; empty means all OWASP CRS categories.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub categories: Vec<WafCategory>,
@@ -728,9 +721,6 @@ pub struct WafConfig {
     /// URL path prefixes exempt from WAF inspection (e.g. `"/api/webhooks/"`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exempt_paths: Vec<String>,
-    /// Legacy toggle preserved for YAML backwards compatibility (OWASP CRS is always active when `mode != off`).
-    #[serde(default = "default_true")]
-    pub crs_enabled: bool,
     /// OWASP CRS Paranoia Level for this WAF set (1..=4, default 1).
     #[serde(default = "default_waf_paranoia_level")]
     pub crs_paranoia_level: u8,
@@ -743,13 +733,11 @@ impl Default for WafConfig {
     fn default() -> Self {
         Self {
             mode: WafMode::Off,
-            min_confidence: default_waf_min_confidence(),
             categories: Vec::new(),
             inspect_headers: true,
             inspect_body: true,
             max_body_bytes: default_waf_max_body_bytes(),
             exempt_paths: Vec::new(),
-            crs_enabled: true,
             crs_paranoia_level: default_waf_paranoia_level(),
             disabled_rule_ids: Vec::new(),
         }
@@ -1758,7 +1746,6 @@ pub enum DnsProviderAccountConfig {
     Cloudflare {
         api_token: String,
     },
-    #[serde(alias = "alidns")]
     Aliyun {
         access_key_id: String,
         access_key_secret: String,
@@ -1834,7 +1821,7 @@ impl Default for DomainLineRoute {
 }
 
 /// Binding between a domain (apex, subdomain, or wildcard) and a named DNS provider account,
-/// optionally carrying zone metadata, flat `target_nodes`, or split-horizon `line_routes` for declarative DNS sync.
+/// optionally carrying zone metadata or split-horizon `line_routes` for declarative DNS sync.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DomainBindingConfig {
     /// Named account key in `dns_providers`.
@@ -1845,10 +1832,7 @@ pub struct DomainBindingConfig {
     /// Optional hosted root/apex domain name (auto-detected when omitted).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_domain: Option<String>,
-    /// Legacy flat target node tags (treated as `default` line when `line_routes` is empty).
-    #[serde(default)]
-    pub target_nodes: Vec<String>,
-    /// Split-horizon per-line routing rules (e.g. Aliyun ISP/geo lines). Takes precedence over `target_nodes` when non-empty.
+    /// Split-horizon per-line routing rules (e.g. Aliyun ISP/geo lines).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub line_routes: Vec<DomainLineRoute>,
     /// DNS record TTL in seconds (default 600).
@@ -1865,7 +1849,6 @@ impl Default for DomainBindingConfig {
             provider: String::new(),
             zone_id: None,
             root_domain: None,
-            target_nodes: Vec::new(),
             line_routes: Vec::new(),
             ttl: default_dns_ttl(),
             proxied: false,
@@ -2700,7 +2683,7 @@ mod tests {
     }
 
     #[test]
-    fn aliyun_dns_provider_account_serde_yaml_and_alias() {
+    fn aliyun_dns_provider_account_serde_yaml() {
         let yaml = r#"
 type: aliyun
 access_key_id: LTAI5tExampleKeyId
@@ -2718,26 +2701,6 @@ region_id: cn-hangzhou
                 assert_eq!(access_key_id, "LTAI5tExampleKeyId");
                 assert_eq!(access_key_secret, "ExampleSecretValue");
                 assert_eq!(region_id.as_deref(), Some("cn-hangzhou"));
-            }
-            other => panic!("unexpected variant: {other:?}"),
-        }
-
-        let alias_yaml = r#"
-type: alidns
-access_key_id: LTAI5tAliasKey
-access_key_secret: AliasSecret
-"#;
-        let alias_parsed: DnsProviderAccountConfig =
-            serde_yaml::from_str(alias_yaml).expect("parse alidns alias yaml");
-        match alias_parsed {
-            DnsProviderAccountConfig::Aliyun {
-                access_key_id,
-                access_key_secret,
-                region_id,
-            } => {
-                assert_eq!(access_key_id, "LTAI5tAliasKey");
-                assert_eq!(access_key_secret, "AliasSecret");
-                assert!(region_id.is_none());
             }
             other => panic!("unexpected variant: {other:?}"),
         }

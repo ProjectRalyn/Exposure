@@ -438,10 +438,6 @@ impl IngressServer {
         self.default_ttl.store(ttl.max(1), Ordering::Relaxed);
     }
 
-    pub fn edge_cache(&self) -> &Arc<EdgeCache> {
-        &self.cache
-    }
-
     pub fn auto_ban(&self) -> &Arc<AutoBanManager> {
         &self.auto_ban
     }

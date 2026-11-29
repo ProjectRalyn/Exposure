@@ -880,36 +880,6 @@ impl ControlDb {
         }
     }
 
-    pub async fn list_audit_logs(&self, limit: i64) -> Result<Vec<AuditLogRecord>> {
-        self.run(move |conn| {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT id, created_at, actor, action, target, success, detail
-                     FROM audit_logs ORDER BY id DESC LIMIT ?1",
-                )
-                .map_err(|e| ExposureError::Storage(e.to_string()))?;
-            let rows = stmt
-                .query_map(params![limit], |r| {
-                    Ok(AuditLogRecord {
-                        id: r.get(0)?,
-                        created_at: r.get(1)?,
-                        actor: r.get(2)?,
-                        action: r.get(3)?,
-                        target: r.get(4)?,
-                        success: r.get::<_, i64>(5)? != 0,
-                        detail: r.get(6)?,
-                    })
-                })
-                .map_err(|e| ExposureError::Storage(e.to_string()))?;
-            let mut out = Vec::new();
-            for row in rows {
-                out.push(row.map_err(|e| ExposureError::Storage(e.to_string()))?);
-            }
-            Ok(out)
-        })
-        .await
-    }
-
     /// Query audit logs with optional time window, facets, search text, and pagination.
     #[allow(clippy::too_many_arguments)]
     pub async fn query_audit_logs(

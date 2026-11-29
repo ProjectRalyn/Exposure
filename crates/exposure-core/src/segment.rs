@@ -95,10 +95,6 @@ impl<T: Serialize> SegmentWriter<T> {
         Ok(flushed)
     }
 
-    pub fn pending_count(&self) -> usize {
-        self.buffer.len()
-    }
-
     pub fn pending_bytes(&self) -> usize {
         self.pending_bytes
     }

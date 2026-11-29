@@ -77,21 +77,13 @@ impl HyperLogLog {
         if self.precision != other.precision || self.seed != other.seed {
             return;
         }
-        let self_has_nonzero_regs = self.registers.iter().any(|&r| r > 0);
-        let other_has_nonzero_regs = other.registers.iter().any(|&r| r > 0);
-        // Handle legacy sketches serialized without exact_set populated
-        let self_legacy =
-            !self.exact_overflow && self.exact_set.is_empty() && self_has_nonzero_regs;
-        let other_legacy =
-            !other.exact_overflow && other.exact_set.is_empty() && other_has_nonzero_regs;
-
         for (a, &b) in self.registers.iter_mut().zip(other.registers.iter()) {
             if b > *a {
                 *a = b;
             }
         }
 
-        if self.exact_overflow || other.exact_overflow || self_legacy || other_legacy {
+        if self.exact_overflow || other.exact_overflow {
             self.exact_set.clear();
             self.exact_overflow = true;
         } else {

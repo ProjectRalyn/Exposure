@@ -238,10 +238,6 @@ impl LinkManager {
         self.bootstrap_state.set(pass).await;
     }
 
-    pub async fn peers_snapshot(&self) -> Vec<PeerConfig> {
-        self.peers.read().await.clone()
-    }
-
     pub async fn update_peers(self: &Arc<Self>, peers: Vec<PeerConfig>, probe_cfg: ProbeConfig) {
         let ctrl_keys = self.trusted_control_pubkeys.read().await.clone();
         *self.peers.write().await = peers.clone();
@@ -1146,11 +1142,6 @@ impl LinkManager {
     }
 
     /// Open a stream to a Peer Tag using default QoS for `StreamKind`.
-    pub async fn open_stream_to_peer(&self, peer_tag: &str, kind: StreamKind) -> Result<MuxStream> {
-        self.open_stream_to_peer_with_qos(peer_tag, kind, default_qos_for_stream_kind(kind))
-            .await
-    }
-
     /// Open a stream to a Peer Tag with explicit QoS scheduling class.
     /// Applies priority, weight, weight-0 backup, live probe + congestion health states,
     /// automatic offload from degraded/congested endpoints, and multi-endpoint failover.

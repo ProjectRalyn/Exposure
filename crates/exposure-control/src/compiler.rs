@@ -104,7 +104,6 @@ fn opt_non_empty(v: &Option<String>) -> Option<String> {
 }
 
 fn normalize_waf_config(mut waf: WafConfig) -> WafConfig {
-    waf.min_confidence = waf.min_confidence.clamp(0.1, 1.0);
     waf.max_body_bytes = waf.max_body_bytes.min(256 * 1024);
     waf.crs_paranoia_level = waf.crs_paranoia_level.clamp(1, 4);
     waf
@@ -1502,17 +1501,6 @@ pub fn compile_topology_full(
                         ));
                     }
                 }
-            }
-        }
-        for target in &binding.target_nodes {
-            match topo.nodes.get(target) {
-                None => errors.push(format!(
-                    "domain '{dom_key}' target_nodes references unknown node '{target}'"
-                )),
-                Some(n) if n.external_ips.is_empty() => warnings.push(format!(
-                    "domain '{dom_key}' targets node '{target}' which has no external_ips configured"
-                )),
-                _ => {}
             }
         }
         let mut seen_lines = HashSet::new();
@@ -2957,7 +2945,6 @@ mod tests {
             "example.com".into(),
             DomainBindingConfig {
                 provider: "ali-acct1".into(),
-                target_nodes: vec!["ingress-a".into()],
                 ..Default::default()
             },
         );
@@ -3270,20 +3257,17 @@ mod tests {
         let mut defs = GuardDefaults::default();
         defs.waf = WafConfig {
             mode: WafMode::Monitor,
-            min_confidence: 0.7,
             max_body_bytes: 512 * 1024, // exceeds 256 KiB hard ceiling
             ..Default::default()
         };
         let inherited = resolve_guard_profile(&GuardProfile::default(), &defs);
         let iw = inherited.waf.expect("inherited waf");
         assert_eq!(iw.mode, WafMode::Monitor);
-        assert_eq!(iw.min_confidence, 0.7);
         assert_eq!(iw.max_body_bytes, 256 * 1024);
 
         let custom = GuardProfile {
             waf: Some(WafConfig {
                 mode: WafMode::Block,
-                min_confidence: 0.01, // clamped to 0.1
                 max_body_bytes: 16 * 1024,
                 ..Default::default()
             }),
@@ -3292,7 +3276,6 @@ mod tests {
         let resolved = resolve_guard_profile(&custom, &defs);
         let rw = resolved.waf.expect("custom waf");
         assert_eq!(rw.mode, WafMode::Block);
-        assert!((rw.min_confidence - 0.1).abs() < 1e-6);
         assert_eq!(rw.max_body_bytes, 16 * 1024);
     }
 

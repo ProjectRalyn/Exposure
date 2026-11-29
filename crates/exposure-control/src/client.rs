@@ -161,10 +161,6 @@ impl ControlClient {
         &self.cfg.control_id
     }
 
-    pub fn signing_public_key_b64(&self) -> String {
-        self.signing_kp.public_key_b64()
-    }
-
     pub fn link_public_key_b64(&self) -> String {
         self.link_manager.keypair().public_key_b64()
     }
@@ -2093,48 +2089,12 @@ impl ControlClient {
                     continue;
                 }
             } else {
-                if binding.target_nodes.is_empty() {
-                    if explicitly_requested {
-                        return Err(ExposureError::Config(format!(
-                            "domain '{dom}' has no target_nodes or line_routes configured for DNS sync"
-                        )));
-                    }
-                    continue;
+                if explicitly_requested {
+                    return Err(ExposureError::Config(format!(
+                        "domain '{dom}' has no line_routes configured for DNS sync"
+                    )));
                 }
-
-                for node_tag in &binding.target_nodes {
-                    let node_spec = topo.nodes.get(node_tag).ok_or_else(|| {
-                        ExposureError::Config(format!(
-                            "domain '{dom}' references unknown target node '{node_tag}'"
-                        ))
-                    })?;
-                    for raw_ip in &node_spec.external_ips {
-                        let ip: IpAddr = raw_ip.trim().parse().map_err(|_| {
-                            ExposureError::Config(format!(
-                                "node '{node_tag}' has invalid external_ip '{raw_ip}'"
-                            ))
-                        })?;
-                        match canonical_ip(ip) {
-                            IpAddr::V4(addr) => {
-                                flat_v4.insert(addr.to_string());
-                            }
-                            IpAddr::V6(addr) => {
-                                flat_v6.insert(addr.to_string());
-                            }
-                        }
-                    }
-                }
-
-                if flat_v4.is_empty() && flat_v6.is_empty() {
-                    if explicitly_requested {
-                        return Err(ExposureError::Config(format!(
-                            "domain '{dom}' target_nodes ({}) have no external_ips configured",
-                            binding.target_nodes.join(", ")
-                        )));
-                    }
-                    // Don't let a single misconfigured, unrequested domain abort the whole sync.
-                    continue;
-                }
+                continue;
             }
 
             records.push(DnsSyncRecordSpec {
@@ -2152,7 +2112,7 @@ impl ControlClient {
 
         if records.is_empty() {
             return Err(ExposureError::Config(
-                "no domains with target_nodes or line_routes configured for DNS sync".into(),
+                "no domains with line_routes configured for DNS sync".into(),
             ));
         }
 

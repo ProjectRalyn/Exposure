@@ -58,9 +58,6 @@ impl WafVerdict {
         matches!(self, WafVerdict::Block(_))
     }
 
-    pub fn is_evilpot(&self) -> bool {
-        matches!(self, WafVerdict::Evilpot(_))
-    }
 }
 
 /// Checks whether a request path is exempt from WAF inspection.

@@ -5,7 +5,6 @@ use std::sync::{Arc, Mutex as StdMutex};
 use chrono::{DateTime, Utc};
 use exposure_core::config::MaintainerRetentionConfig;
 use exposure_core::crypto::{restrict_dir_permissions_0700, restrict_file_permissions_0600};
-use exposure_core::segment::read_json_snapshot;
 use exposure_core::telemetry::{
     AlertRecord, BanRecord, ClientJsFingerprint, EvilpotEventInfo, EvilpotSessionInfo,
     FingerprintObservation, HyperLogLog, LatencyHistogram, MaintainerStorageStats, MinuteSummary,
@@ -15,21 +14,8 @@ use exposure_core::{ExposureError, Result};
 use rusqlite::{Connection, OptionalExtension, params, types::Value};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tracing::{info, warn};
 
 const MAX_BOUNDED_LIST: usize = 32;
-
-#[derive(Debug, Default, Deserialize)]
-struct LegacyMaintainerPersistedState {
-    #[serde(default)]
-    summaries: Vec<MinuteSummary>,
-    #[serde(default)]
-    fingerprints: Vec<FingerprintObservation>,
-    #[serde(default)]
-    recent_logs: Vec<SessionSummary>,
-    #[serde(default)]
-    alerts: Vec<AlertRecord>,
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct CleanupReport {
@@ -66,11 +52,6 @@ fn safe_maintainer_name(node_tag: &str) -> String {
 pub fn maintainer_db_path(dir: &str, node_tag: &str) -> PathBuf {
     let name = safe_maintainer_name(node_tag);
     PathBuf::from(dir).join(format!("maintainer-{name}.db"))
-}
-
-fn legacy_state_path(dir: &str, node_tag: &str) -> PathBuf {
-    let name = safe_maintainer_name(node_tag);
-    PathBuf::from(dir).join(format!("maintainer-state-{name}.json"))
 }
 
 fn escape_like_needle(raw: &str) -> String {
@@ -498,48 +479,6 @@ impl MaintainerDb {
                 write_conn
                     .execute("ALTER TABLE access_logs ADD COLUMN block_reason TEXT", [])
                     .map_err(|e| ExposureError::Storage(format!("migrate block_reason column: {e}")))?;
-            }
-        }
-
-        // One-time import from legacy maintainer-state-{tag}.json if DB is brand new
-        let legacy_path = legacy_state_path(dir, &tag);
-        if legacy_path.exists() {
-            let empty_db: bool = write_conn
-                .query_row(
-                    "SELECT (SELECT COUNT(*) FROM access_logs) + (SELECT COUNT(*) FROM minute_summaries) + (SELECT COUNT(*) FROM alerts) = 0",
-                    [],
-                    |r| r.get(0),
-                )
-                .unwrap_or(false);
-            if empty_db {
-                if let Ok(Some(st)) =
-                    read_json_snapshot::<LegacyMaintainerPersistedState>(&legacy_path)
-                {
-                    let count = st.recent_logs.len()
-                        + st.summaries.len()
-                        + st.fingerprints.len()
-                        + st.alerts.len();
-                    if count > 0 {
-                        if let Err(e) = Self::ingest_sync(
-                            &write_conn,
-                            &tag,
-                            true,
-                            &MaintainerRetentionConfig::default(),
-                            st.recent_logs,
-                            st.summaries,
-                            st.fingerprints,
-                            Vec::new(),
-                            Vec::new(),
-                            Vec::new(),
-                            st.alerts,
-                        ) {
-                            warn!(error = %e, "failed to import legacy maintainer-state json");
-                        } else {
-                            info!(node = %tag, imported = count, "migrated legacy maintainer state into SQLite WAL");
-                        }
-                    }
-                    let _ = std::fs::remove_file(&legacy_path);
-                }
             }
         }
 

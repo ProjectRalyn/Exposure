@@ -191,18 +191,10 @@ pub fn load_web_asset_negotiated(
 
     #[cfg(not(debug_assertions))]
     {
-        // Same alias fallbacks as `load_web_asset` (legacy `/cdn-cgi/pow.js` + `styles.css`).
-        let served_rel: &str = if get_embedded(app.name(), &rel).is_some() {
-            rel.as_str()
-        } else if app == WebApp::Challenge {
-            match rel.as_str() {
-                "pow.js" => "assets/app.min.js",
-                "styles.css" => "assets/styles.min.css",
-                _ => return None,
-            }
-        } else {
+        let served_rel: &str = rel.as_str();
+        if get_embedded(app.name(), served_rel).is_none() {
             return None;
-        };
+        }
         if let Some(encoding) = negotiate_encoding(accept_encoding) {
             if let Some(bytes) = get_embedded_encoded(app.name(), served_rel, encoding) {
                 return Some(WebAsset {

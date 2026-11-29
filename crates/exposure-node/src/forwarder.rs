@@ -109,15 +109,6 @@ impl Forwarder {
     /// Open a service stream to `next_peer`.
     /// If `next_peer` equals this node's own `node_tag` (or `"local"`), dispatches directly into
     /// local `EgressHandler` via an in-memory duplex pipe using the exact same ServiceTag + ACL path.
-    pub async fn open_service_stream(
-        &self,
-        next_peer: &str,
-        header: ServiceStreamHeader,
-    ) -> Result<BoxedServiceIo> {
-        self.open_service_stream_with_fallbacks(next_peer, &[], header)
-            .await
-    }
-
     /// Open a service stream to `next_peer` with optional `fallback_peers` for automatic
     /// congestion/degraded offload across alternate mesh paths.
     pub async fn open_service_stream_with_fallbacks(

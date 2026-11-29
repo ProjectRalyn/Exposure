@@ -57,7 +57,6 @@ guard_templates:
     waf:
       # Supported modes: off | monitor | block | evilpot (divert attacks to embedded honeypot & behavior analysis)
       mode: monitor
-      min_confidence: 0.65
       inspect_headers: true
       inspect_body: true
       max_body_bytes: 32768
@@ -70,7 +69,6 @@ guard_templates:
     require_client_fp: true
     waf:
       mode: evilpot
-      min_confidence: 0.60
       inspect_headers: true
       inspect_body: true
       max_body_bytes: 32768

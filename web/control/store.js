@@ -885,7 +885,6 @@ export function normalizeSpec(raw) {
       provider: dVal?.provider || "",
       zone_id: dVal?.zone_id || null,
       root_domain: dVal?.root_domain || null,
-      target_nodes: Array.isArray(dVal?.target_nodes) ? dVal.target_nodes.map(String).filter(Boolean) : [],
       line_routes: rawLines.map((lr) => ({
         line: lr?.line || "default",
         target_nodes: Array.isArray(lr?.target_nodes) ? lr.target_nodes.map(String).filter(Boolean) : [],

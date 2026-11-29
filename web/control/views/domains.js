@@ -39,12 +39,7 @@ export function createDomainsView({ api, store }) {
   function resolveDesiredSet(domCfg) {
     // Returns array of { line, record_type, value, ttl }
     const desired = [];
-    const routes =
-      domCfg.line_routes && domCfg.line_routes.length
-        ? domCfg.line_routes
-        : domCfg.target_nodes?.length
-        ? [{ line: "default", target_nodes: domCfg.target_nodes, values: [], record_type: "auto", ttl: domCfg.ttl, enabled: true }]
-        : [];
+    const routes = domCfg.line_routes || [];
     for (const lr of routes) {
       if (lr.enabled === false) continue;
       const line = (lr.line || "default").trim() || "default";
@@ -211,7 +206,6 @@ export function createDomainsView({ api, store }) {
                 provider: prov,
                 zone_id: null,
                 root_domain: el("nd-root")?.value.trim() || null,
-                target_nodes: [],
                 line_routes: [
                   { line: "default", target_nodes: [], values: [], record_type: "auto", ttl: null, proxied: null, enabled: true },
                 ],
@@ -257,7 +251,7 @@ export function createDomainsView({ api, store }) {
       supports_remote_edit: supportsLines || isCf,
     };
 
-    // Ensure line_routes view reflects legacy target_nodes smoothly
+    // Line routes drive the declarative split-horizon records shown below.
     const lineRoutes = cfg.line_routes || [];
     const ingressNodes = Object.entries(store.spec.nodes || {})
       .filter(([, n]) => n.roles?.ingress || (n.external_ips || []).length > 0)
@@ -296,7 +290,7 @@ export function createDomainsView({ api, store }) {
       .map((dk) => {
         const dc = store.spec.domains[dk];
         const pType = getProviderType(dc.provider) || "?";
-        const routeCnt = (dc.line_routes || []).length || (dc.target_nodes?.length ? 1 : 0);
+        const routeCnt = (dc.line_routes || []).length;
         return `
           <button type="button" class="domain-list-item ${dk === dom ? "active" : ""}" data-sel-dom="${esc(dk)}">
             <div class="domain-list-name">${esc(dk)}</div>
@@ -475,14 +469,6 @@ export function createDomainsView({ api, store }) {
               </div>
               <button type="button" id="btn-add-line-route" class="btn sm primary">${esc(t("+ Add Line Route"))}</button>
             </div>
-            ${
-              !lineRoutes.length && cfg.target_nodes?.length
-                ? `<div class="callout-banner">
-                    <span>Legacy flat targets: <code>${esc(cfg.target_nodes.join(", "))}</code></span>
-                    <button type="button" id="btn-convert-legacy-dns" class="btn sm">Convert to Line Routes</button>
-                  </div>`
-                : ""
-            }
             <div style="display:flex;flex-direction:column;gap:10px;">
               ${lineRowsHtml || `<div class="muted-sm">No line routes configured yet (domain currently serves as ACME DNS-01 / parent-zone binding only).</div>`}
             </div>
@@ -567,17 +553,6 @@ export function createDomainsView({ api, store }) {
     });
     el("dw-proxied")?.addEventListener("change", (ev) => {
       store.mutate((s) => { s.domains[dom].proxied = ev.target.checked; }, false);
-    });
-
-    el("btn-convert-legacy-dns")?.addEventListener("click", () => {
-      store.mutate((s) => {
-        const d = s.domains[dom];
-        d.line_routes = [
-          { line: "default", target_nodes: [...(d.target_nodes || [])], values: [], record_type: "auto", ttl: null, proxied: null, enabled: true },
-        ];
-        d.target_nodes = [];
-      });
-      render();
     });
 
     el("btn-add-line-route")?.addEventListener("click", () => {

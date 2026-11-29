@@ -5261,7 +5261,6 @@ async fn test_abuseipdb_key(
 
 #[derive(Deserialize)]
 struct UnbanTargetReq {
-    #[serde(alias = "ban_kind")]
     kind: String,
     target: String,
     #[serde(default)]
@@ -5270,7 +5269,6 @@ struct UnbanTargetReq {
 
 #[derive(Deserialize)]
 struct BanTargetReq {
-    #[serde(alias = "ban_kind")]
     kind: String,
     target: String,
     #[serde(default)]
@@ -5427,7 +5425,7 @@ async fn sync_geoip(
 #[derive(Deserialize)]
 struct LookupGeoIpQuery {
     ip: String,
-    #[serde(default, alias = "node_tag")]
+    #[serde(default)]
     node: Option<String>,
 }
 

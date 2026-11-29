@@ -456,11 +456,6 @@ impl AutoBanManager {
         }
     }
 
-    #[inline]
-    pub fn is_enabled(&self) -> bool {
-        self.enabled.load(Ordering::Relaxed)
-    }
-
     /// Ultra-fast O(1) check called at TCP `accept()` before TLS handshake or task spawn.
     #[inline]
     pub fn is_ip_banned_for_tcp(&self, ip: IpAddr) -> bool {

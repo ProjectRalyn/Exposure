@@ -34,15 +34,6 @@ impl EndpointProbeTracker {
         self.congested = congested;
     }
 
-    pub fn effective_state(&self) -> LinkHealthState {
-        if self.state == LinkHealthState::Down {
-            LinkHealthState::Down
-        } else if self.congested || self.state == LinkHealthState::Degraded {
-            LinkHealthState::Degraded
-        } else {
-            LinkHealthState::Up
-        }
-    }
     pub fn record_success(&mut self, rtt_ms: u64, cfg: &ProbeConfig) {
         self.last_rtt_ms = Some(rtt_ms);
         self.consecutive_failures = 0;

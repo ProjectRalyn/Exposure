@@ -24,15 +24,6 @@ const VALID_TABS = new Set([
   "topology",
   "system",
 ]);
-const LEGACY_TAB_MAP = {
-  nodes: { tab: "hosts" },
-  onboarding: { tab: "hosts", subTab: "onboarding" },
-  observability: { tab: "analytics" },
-  fingerprints: { tab: "logging", subTab: "visitors" },
-  logs: { tab: "logging", subTab: "access" },
-  audit: { tab: "logging", subTab: "audit" },
-};
-
 const appState = {
   authenticated: false,
   activeTab: "overview",
@@ -247,7 +238,6 @@ store.subscribe((reason) => {
 function getRouteFromLocation() {
   const rawHash = (window.location.hash || "").replace(/^#\/?/, "").trim().toLowerCase();
   if (VALID_TABS.has(rawHash)) return { tab: rawHash };
-  if (LEGACY_TAB_MAP[rawHash]) return LEGACY_TAB_MAP[rawHash];
   const qTab = new URLSearchParams(window.location.search).get("tab");
   if (qTab && VALID_TABS.has(qTab)) return { tab: qTab };
   return { tab: "overview" };

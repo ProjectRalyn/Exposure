@@ -227,9 +227,6 @@ export function applyI18n(root = document) {
   });
 }
 
-/** Backwards-compatible alias for the previous attribute-based API. */
-export const applyStaticI18n = applyI18n;
-
 // Common Aliyun DNS line display names fallback when DescribeSupportLines hasn't been fetched yet
 export const COMMON_ALIYUN_LINES = [
   { code: "default", en: "Default", zh: "默认 (Default)" },
