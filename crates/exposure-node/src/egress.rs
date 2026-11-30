@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::io::BufReader;
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -41,6 +42,18 @@ const ERROR_SNIPPET_READ_TIMEOUT: Duration = Duration::from_millis(500);
 const ERROR_SUMMARY_MAX_CHARS: usize = 240;
 const BACKEND_POOL_IDLE_TTL: Duration = Duration::from_secs(60);
 const BACKEND_H1_POOL_MAX_IDLE: usize = 64;
+/// How long a backend hostname resolution is reused before re-resolving.
+const BACKEND_DNS_TTL: Duration = Duration::from_secs(60);
+
+/// Try each resolved address in order; returns the first successful connection.
+async fn try_connect_addrs(addrs: &[SocketAddr]) -> Option<TcpStream> {
+    for addr in addrs {
+        if let Ok(stream) = TcpStream::connect(*addr).await {
+            return Some(stream);
+        }
+    }
+    None
+}
 /// HTTP/2 flow-control and concurrency tuning for high-BDP mesh/backend links.
 /// hyper/h2 defaults (64 KiB windows) cap a single stream at ~640 KiB/s on a 100 ms RTT path.
 /// 512 KiB stream / 2 MiB connection windows with adaptive sizing raise that while keeping the
@@ -534,6 +547,9 @@ pub struct EgressHandler {
     /// Per-key single-flight lock for explicit H2/H2C cold starts, so a burst of requests creates
     /// one multiplexed connection instead of one connection per in-flight request.
     h2_locks: Arc<DashMap<BackendPoolKey, Arc<AsyncMutex<()>>>>,
+    /// In-process DNS cache for backend dials (`backend -> (addrs, resolved_at)`), so a request
+    /// that misses the keep-alive pool does not pay a resolver round-trip on the hot path.
+    backend_dns: Arc<DashMap<String, (Vec<SocketAddr>, Instant)>>,
 }
 
 impl EgressHandler {
@@ -562,7 +578,46 @@ impl EgressHandler {
             h1_pool: Arc::new(DashMap::new()),
             h2_pool: Arc::new(DashMap::new()),
             h2_locks: Arc::new(DashMap::new()),
+            backend_dns: Arc::new(DashMap::new()),
         })
+    }
+
+    /// Dial a backend address, caching DNS results.
+    ///
+    /// `backend` is normally `host:port`; IP literals (including `[::1]:port`) connect directly
+    /// with no resolver involvement. Cached addresses are reused for `BACKEND_DNS_TTL`; if a
+    /// cached address fails to connect we fall through to a fresh resolution.
+    async fn connect_backend(&self, backend: &str) -> std::io::Result<TcpStream> {
+        if let Ok(addr) = backend.parse::<SocketAddr>() {
+            return TcpStream::connect(addr).await;
+        }
+        let cached = self
+            .backend_dns
+            .get(backend)
+            .filter(|e| e.1.elapsed() < BACKEND_DNS_TTL)
+            .map(|e| e.0.clone());
+        if let Some(addrs) = cached {
+            if let Some(stream) = try_connect_addrs(&addrs).await {
+                return Ok(stream);
+            }
+        }
+        let addrs: Vec<SocketAddr> = tokio::net::lookup_host(backend).await?.collect();
+        if addrs.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AddrNotAvailable,
+                "backend resolved to no addresses",
+            ));
+        }
+        // Remember the resolution (even if the connect below fails: the addresses are valid).
+        self.backend_dns
+            .insert(backend.to_string(), (addrs.clone(), Instant::now()));
+        if let Some(stream) = try_connect_addrs(&addrs).await {
+            return Ok(stream);
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            "backend unreachable",
+        ))
     }
 
     pub async fn update_config(&self, cfg: EgressConfig, trusted_origins: Vec<TrustedOrigin>) {
@@ -578,6 +633,7 @@ impl EgressHandler {
         self.last_hc_run.clear();
         self.h1_pool.clear();
         self.h2_pool.clear();
+        self.backend_dns.clear();
         self.h2_locks.clear();
     }
 
@@ -649,7 +705,7 @@ impl EgressHandler {
                             this.check_http_health(&svc, http_path, timeout).await
                         } else {
                             matches!(
-                                tokio::time::timeout(timeout, TcpStream::connect(&svc.backend))
+                                tokio::time::timeout(timeout, this.connect_backend(&svc.backend))
                                     .await,
                                 Ok(Ok(_))
                             )
@@ -684,7 +740,7 @@ impl EgressHandler {
         let backend_tls = svc.effective_tls();
         let offer_h2 = svc.protocol != BackendProtocol::Http1;
         let fut = async {
-            let tcp = TcpStream::connect(&svc.backend).await.ok()?;
+            let tcp = self.connect_backend(&svc.backend).await.ok()?;
             if backend_tls {
                 let tls_cfg = self.get_tls_client_config(svc, offer_h2).await.ok()?;
                 let tls_stream = connect_backend_tls(tcp, svc, &tls_cfg).await.ok()?;
@@ -1129,7 +1185,8 @@ impl EgressHandler {
                 res
             } else {
                 let req = req_opt.take().unwrap();
-                let tcp = match tokio::time::timeout(timeout, TcpStream::connect(&svc.backend)).await
+                let tcp = match tokio::time::timeout(timeout, self.connect_backend(&svc.backend))
+                    .await
                 {
                     Ok(Ok(s)) => {
                         let _ = s.set_nodelay(true);

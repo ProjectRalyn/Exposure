@@ -362,6 +362,363 @@ fn validate_custom_pages(pages: &CustomPagesConfig, label: &str, errors: &mut Ve
     }
 }
 
+/// Per-field inheritance of the global `defaults.ingress.cache` block into a node's own block.
+///
+/// Control writes a *full* cache block on every node, so "field still equals the struct
+/// default" has to be read as "not configured here" and the global value wins. Previously the
+/// whole block was only inherited when it matched `NodeCacheConfig::default()` exactly, so a
+/// single legacy field (e.g. `override_ttl_secs: 0`) silently disabled cache inheritance for
+/// every node.
+///
+/// A node that wants its block used verbatim (for example keeping caching off while the global
+/// default is on) sets `inherit: false`.
+fn merge_cache_config(node: &NodeCacheConfig, defaults: &NodeCacheConfig) -> NodeCacheConfig {
+    if !node.inherit {
+        return node.clone();
+    }
+    let d = NodeCacheConfig::default();
+    NodeCacheConfig {
+        inherit: node.inherit,
+        enabled: if node.enabled == d.enabled {
+            defaults.enabled
+        } else {
+            node.enabled
+        },
+        max_memory_bytes: if node.max_memory_bytes == d.max_memory_bytes {
+            defaults.max_memory_bytes
+        } else {
+            node.max_memory_bytes
+        },
+        max_object_bytes: if node.max_object_bytes == d.max_object_bytes {
+            defaults.max_object_bytes
+        } else {
+            node.max_object_bytes
+        },
+        max_entries: if node.max_entries == d.max_entries {
+            defaults.max_entries
+        } else {
+            node.max_entries
+        },
+        // `0` is the legacy "no override" sentinel, so it inherits instead of pinning zero.
+        override_ttl_secs: if node.override_ttl_secs == 0
+            || node.override_ttl_secs == d.override_ttl_secs
+        {
+            defaults.override_ttl_secs
+        } else {
+            node.override_ttl_secs
+        },
+        stale_if_error_secs: if node.stale_if_error_secs == d.stale_if_error_secs {
+            defaults.stale_if_error_secs
+        } else {
+            node.stale_if_error_secs
+        },
+        respect_cache_control: if node.respect_cache_control == d.respect_cache_control {
+            defaults.respect_cache_control
+        } else {
+            node.respect_cache_control
+        },
+        ignore_query_string: if node.ignore_query_string == d.ignore_query_string {
+            defaults.ignore_query_string
+        } else {
+            node.ignore_query_string
+        },
+        cacheable_statuses: if node.cacheable_statuses.is_empty() {
+            defaults.cacheable_statuses.clone()
+        } else {
+            node.cacheable_statuses.clone()
+        },
+        bypass_cookie_prefixes: if node.bypass_cookie_prefixes.is_empty() {
+            defaults.bypass_cookie_prefixes.clone()
+        } else {
+            node.bypass_cookie_prefixes.clone()
+        },
+    }
+}
+
+/// Pick the global value when the node still carries the struct default (i.e. "not set here").
+macro_rules! inherit_eq {
+    ($node:expr, $def:expr, $fallback:expr) => {
+        if $node == $def {
+            $fallback
+        } else {
+            $node
+        }
+    };
+}
+
+/// Per-field inheritance of `defaults.ingress.evilpot` into a node's own evilpot block.
+fn merge_evilpot_config(
+    node: &EvilpotNodeConfig,
+    defaults: &EvilpotNodeConfig,
+) -> EvilpotNodeConfig {
+    if !node.inherit {
+        return node.clone();
+    }
+    let d = EvilpotNodeConfig::default();
+    EvilpotNodeConfig {
+        inherit: node.inherit,
+        rotation_interval_secs: inherit_eq!(
+            node.rotation_interval_secs,
+            d.rotation_interval_secs,
+            defaults.rotation_interval_secs
+        ),
+        persona_slots: inherit_eq!(node.persona_slots, d.persona_slots, defaults.persona_slots),
+        max_tarpit_connections: inherit_eq!(
+            node.max_tarpit_connections,
+            d.max_tarpit_connections,
+            defaults.max_tarpit_connections
+        ),
+        tarpit_drip_bytes_per_sec: inherit_eq!(
+            node.tarpit_drip_bytes_per_sec,
+            d.tarpit_drip_bytes_per_sec,
+            defaults.tarpit_drip_bytes_per_sec
+        ),
+        sqli_time_delay_ms: inherit_eq!(
+            node.sqli_time_delay_ms,
+            d.sqli_time_delay_ms,
+            defaults.sqli_time_delay_ms
+        ),
+        canary_webhook_url: if node.canary_webhook_url.trim().is_empty()
+            || node.canary_webhook_url == d.canary_webhook_url
+        {
+            defaults.canary_webhook_url.clone()
+        } else {
+            node.canary_webhook_url.clone()
+        },
+        max_tracked_sessions: inherit_eq!(
+            node.max_tracked_sessions,
+            d.max_tracked_sessions,
+            defaults.max_tracked_sessions
+        ),
+        identical_payload_decoy_hits: node
+            .identical_payload_decoy_hits
+            .or(defaults.identical_payload_decoy_hits),
+        multi_step_min_distinct_requests: inherit_eq!(
+            node.multi_step_min_distinct_requests,
+            d.multi_step_min_distinct_requests,
+            defaults.multi_step_min_distinct_requests
+        ),
+    }
+}
+
+/// Per-field inheritance of `defaults.ingress.auto_ban` into a node's own ban policy.
+fn merge_auto_ban_config(node: &AutoBanConfig, defaults: &AutoBanConfig) -> AutoBanConfig {
+    if !node.inherit {
+        return node.clone();
+    }
+    let d = AutoBanConfig::default();
+    AutoBanConfig {
+        inherit: node.inherit,
+        enabled: inherit_eq!(node.enabled, d.enabled, defaults.enabled),
+        ban_ttl_secs: inherit_eq!(node.ban_ttl_secs, d.ban_ttl_secs, defaults.ban_ttl_secs),
+        max_ban_ttl_secs: inherit_eq!(
+            node.max_ban_ttl_secs,
+            d.max_ban_ttl_secs,
+            defaults.max_ban_ttl_secs
+        ),
+        confirm_hits: inherit_eq!(node.confirm_hits, d.confirm_hits, defaults.confirm_hits),
+        ban_fingerprints: inherit_eq!(
+            node.ban_fingerprints,
+            d.ban_fingerprints,
+            defaults.ban_fingerprints
+        ),
+        drop_at_tcp: inherit_eq!(node.drop_at_tcp, d.drop_at_tcp, defaults.drop_at_tcp),
+    }
+}
+
+/// Per-field inheritance of `defaults.ingress.geoip` into a node's own GeoIP settings.
+fn merge_geoip_config(node: &GeoIpConfig, defaults: &GeoIpConfig) -> GeoIpConfig {
+    if !node.inherit {
+        return node.clone();
+    }
+    let d = GeoIpConfig::default();
+    GeoIpConfig {
+        inherit: node.inherit,
+        enabled: inherit_eq!(node.enabled, d.enabled, defaults.enabled),
+        auto_update: inherit_eq!(node.auto_update, d.auto_update, defaults.auto_update),
+        update_interval_hours: inherit_eq!(
+            node.update_interval_hours,
+            d.update_interval_hours,
+            defaults.update_interval_hours
+        ),
+        ipv4_url: node.ipv4_url.clone().or_else(|| defaults.ipv4_url.clone()),
+        ipv6_url: node.ipv6_url.clone().or_else(|| defaults.ipv6_url.clone()),
+        cache_dir: node.cache_dir.clone().or_else(|| defaults.cache_dir.clone()),
+    }
+}
+
+/// Per-field inheritance of `defaults.ingress.crs` into a node's own CRS sync settings.
+fn merge_crs_config(node: &CrsUpdateConfig, defaults: &CrsUpdateConfig) -> CrsUpdateConfig {
+    if !node.inherit {
+        return node.clone();
+    }
+    let d = CrsUpdateConfig::default();
+    CrsUpdateConfig {
+        inherit: node.inherit,
+        auto_update: inherit_eq!(node.auto_update, d.auto_update, defaults.auto_update),
+        update_interval_hours: inherit_eq!(
+            node.update_interval_hours,
+            d.update_interval_hours,
+            defaults.update_interval_hours
+        ),
+        paranoia_level: inherit_eq!(
+            node.paranoia_level,
+            d.paranoia_level,
+            defaults.paranoia_level
+        ),
+        disabled_rule_ids: if node.disabled_rule_ids.is_empty() {
+            defaults.disabled_rule_ids.clone()
+        } else {
+            node.disabled_rule_ids.clone()
+        },
+    }
+}
+
+/// Per-field inheritance of `defaults.ingress.abuseipdb` into a node's own reputation settings.
+/// An empty API key always inherits: a per-node key is meaningless without the global key.
+fn merge_abuseipdb_config(
+    node: &AbuseIpDbConfig,
+    defaults: &AbuseIpDbConfig,
+) -> AbuseIpDbConfig {
+    if !node.inherit {
+        return node.clone();
+    }
+    let d = AbuseIpDbConfig::default();
+    AbuseIpDbConfig {
+        inherit: node.inherit,
+        enabled: inherit_eq!(node.enabled, d.enabled, defaults.enabled),
+        api_key: if node.api_key.trim().is_empty() {
+            defaults.api_key.clone()
+        } else {
+            node.api_key.clone()
+        },
+        lookup_wait_ms: inherit_eq!(
+            node.lookup_wait_ms,
+            d.lookup_wait_ms,
+            defaults.lookup_wait_ms
+        ),
+        max_age_days: inherit_eq!(node.max_age_days, d.max_age_days, defaults.max_age_days),
+        challenge_threshold: inherit_eq!(
+            node.challenge_threshold,
+            d.challenge_threshold,
+            defaults.challenge_threshold
+        ),
+        block_threshold: inherit_eq!(
+            node.block_threshold,
+            d.block_threshold,
+            defaults.block_threshold
+        ),
+        high_risk_action: inherit_eq!(
+            node.high_risk_action,
+            d.high_risk_action,
+            defaults.high_risk_action
+        ),
+        cache_ttl_secs: inherit_eq!(
+            node.cache_ttl_secs,
+            d.cache_ttl_secs,
+            defaults.cache_ttl_secs
+        ),
+        max_daily_lookups: inherit_eq!(
+            node.max_daily_lookups,
+            d.max_daily_lookups,
+            defaults.max_daily_lookups
+        ),
+        report_enabled: inherit_eq!(
+            node.report_enabled,
+            d.report_enabled,
+            defaults.report_enabled
+        ),
+        report_daily_quota: inherit_eq!(
+            node.report_daily_quota,
+            d.report_daily_quota,
+            defaults.report_daily_quota
+        ),
+        report_min_offense_level: inherit_eq!(
+            node.report_min_offense_level,
+            d.report_min_offense_level,
+            defaults.report_min_offense_level
+        ),
+        report_categories: if node.report_categories.is_empty() {
+            defaults.report_categories.clone()
+        } else {
+            node.report_categories.clone()
+        },
+    }
+}
+
+/// Per-field inheritance of the cluster-wide Maintainer retention policy.
+fn merge_maintainer_retention(
+    node: &MaintainerRetentionConfig,
+    defaults: &MaintainerRetentionConfig,
+) -> MaintainerRetentionConfig {
+    let d = MaintainerRetentionConfig::default();
+    MaintainerRetentionConfig {
+        access_logs_retention_hours: inherit_eq!(
+            node.access_logs_retention_hours,
+            d.access_logs_retention_hours,
+            defaults.access_logs_retention_hours
+        ),
+        access_logs_max_rows: inherit_eq!(
+            node.access_logs_max_rows,
+            d.access_logs_max_rows,
+            defaults.access_logs_max_rows
+        ),
+        stats_retention_days: inherit_eq!(
+            node.stats_retention_days,
+            d.stats_retention_days,
+            defaults.stats_retention_days
+        ),
+        max_summaries: inherit_eq!(node.max_summaries, d.max_summaries, defaults.max_summaries),
+        fingerprints_retention_days: inherit_eq!(
+            node.fingerprints_retention_days,
+            d.fingerprints_retention_days,
+            defaults.fingerprints_retention_days
+        ),
+        max_fingerprints: inherit_eq!(
+            node.max_fingerprints,
+            d.max_fingerprints,
+            defaults.max_fingerprints
+        ),
+        evilpot_retention_days: inherit_eq!(
+            node.evilpot_retention_days,
+            d.evilpot_retention_days,
+            defaults.evilpot_retention_days
+        ),
+        evilpot_max_events: inherit_eq!(
+            node.evilpot_max_events,
+            d.evilpot_max_events,
+            defaults.evilpot_max_events
+        ),
+        evilpot_max_sessions: inherit_eq!(
+            node.evilpot_max_sessions,
+            d.evilpot_max_sessions,
+            defaults.evilpot_max_sessions
+        ),
+        bans_retention_days: inherit_eq!(
+            node.bans_retention_days,
+            d.bans_retention_days,
+            defaults.bans_retention_days
+        ),
+        bans_max_rows: inherit_eq!(node.bans_max_rows, d.bans_max_rows, defaults.bans_max_rows),
+        alerts_retention_days: inherit_eq!(
+            node.alerts_retention_days,
+            d.alerts_retention_days,
+            defaults.alerts_retention_days
+        ),
+        alerts_max_rows: inherit_eq!(
+            node.alerts_max_rows,
+            d.alerts_max_rows,
+            defaults.alerts_max_rows
+        ),
+        max_db_bytes: inherit_eq!(node.max_db_bytes, d.max_db_bytes, defaults.max_db_bytes),
+        cleanup_interval_mins: inherit_eq!(
+            node.cleanup_interval_mins,
+            d.cleanup_interval_mins,
+            defaults.cleanup_interval_mins
+        ),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn resolve_ingress_config(
     src: &IngressConfig,
@@ -471,14 +828,10 @@ fn resolve_ingress_config(
             .max(60),
     );
 
-    if out.geoip == GeoIpConfig::default() {
-        out.geoip = ingress_defs.geoip.clone();
-    }
+    out.geoip = merge_geoip_config(&out.geoip, &ingress_defs.geoip);
     out.geoip.update_interval_hours = out.geoip.update_interval_hours.clamp(6, 720);
 
-    if out.crs == CrsUpdateConfig::default() {
-        out.crs = ingress_defs.crs.clone();
-    }
+    out.crs = merge_crs_config(&out.crs, &ingress_defs.crs);
     out.crs.paranoia_level = out.crs.paranoia_level.clamp(1, 4);
     out.crs.update_interval_hours = out.crs.update_interval_hours.clamp(1, 720);
     // Merge cluster-wide disabled rule IDs into both legacy guards and modular WAF sets.
@@ -600,15 +953,9 @@ fn resolve_ingress_config(
     }
     inherit_opt_page(&mut out.pages.error, &page_defs.error);
     inherit_opt_page(&mut out.pages.pow, &page_defs.pow);
-    if out.cache == NodeCacheConfig::default() {
-        out.cache = ingress_defs.cache.clone();
-    }
-    if out.evilpot == EvilpotNodeConfig::default() {
-        out.evilpot = ingress_defs.evilpot.clone();
-    }
-    if out.auto_ban == AutoBanConfig::default() {
-        out.auto_ban = ingress_defs.auto_ban.clone();
-    }
+    out.cache = merge_cache_config(&out.cache, &ingress_defs.cache);
+    out.evilpot = merge_evilpot_config(&out.evilpot, &ingress_defs.evilpot);
+    out.auto_ban = merge_auto_ban_config(&out.auto_ban, &ingress_defs.auto_ban);
     out.auto_ban.ban_ttl_secs = out.auto_ban.ban_ttl_secs.clamp(60, 86_400);
     out.auto_ban.max_ban_ttl_secs = out
         .auto_ban
@@ -616,9 +963,7 @@ fn resolve_ingress_config(
         .max(out.auto_ban.ban_ttl_secs)
         .clamp(60, 7 * 86_400);
     out.auto_ban.confirm_hits = out.auto_ban.confirm_hits.clamp(1, 50);
-    if out.abuseipdb == AbuseIpDbConfig::default() {
-        out.abuseipdb = ingress_defs.abuseipdb.clone();
-    }
+    out.abuseipdb = merge_abuseipdb_config(&out.abuseipdb, &ingress_defs.abuseipdb);
     if out.exempt_ips.is_empty() {
         out.exempt_ips = ingress_defs.exempt_ips.clone();
     }
@@ -2320,11 +2665,9 @@ pub fn compile_topology_full(
                 mc.logger.segment.max_recent_logs =
                     mc.logger.segment.max_recent_logs.clamp(100, 10_000);
             }
-            if mc.logger.retention == MaintainerRetentionConfig::default() {
-                mc.logger.retention = effective_logger.retention.clone();
-            } else {
-                clamp_maintainer_retention(&mut mc.logger.retention);
-            }
+            mc.logger.retention =
+                merge_maintainer_retention(&mc.logger.retention, &effective_logger.retention);
+            clamp_maintainer_retention(&mut mc.logger.retention);
             mc.logger.protection = effective_logger.protection.clone();
             if mc.is_primary_cert_manager {
                 if let Some((sec, _)) = maintainer_keys.get(node_tag) {
@@ -3693,5 +4036,165 @@ mod tests {
             .find(|p| p.node_tag == "ing-1")
             .unwrap();
         assert_eq!(ra_ing.max_bandwidth_bps, Some(1_000_000));
+    }
+
+    /// A node cache block that Control auto-filled with legacy defaults (`enabled: false`,
+    /// `override_ttl_secs: 0`, …) must still inherit every unset field from
+    /// `defaults.ingress.cache` — and `inherit: false` must keep the block verbatim.
+    #[test]
+    fn node_cache_block_inherits_global_defaults_per_field() {
+        fn compile_with(node_cache: NodeCacheConfig) -> NodeCacheConfig {
+            let mut topo = TopologySpec::default();
+            topo.defaults.ingress.clearance_secret =
+                "super-secret-global-clearance-key-0123456789".into();
+            topo.defaults.ingress.cache = NodeCacheConfig {
+                enabled: true,
+                max_memory_bytes: 128 * 1024 * 1024,
+                override_ttl_secs: 30,
+                ..Default::default()
+            };
+            topo.nodes.insert(
+                "ing-1".into(),
+                TopologyNodeSpec {
+                    roles: NodeRoles {
+                        ingress: true,
+                        ..Default::default()
+                    },
+                    ingress: IngressConfig {
+                        cache: node_cache,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            );
+            let (report, compiled) = compile_topology_full(
+                &topo,
+                "ctl",
+                "ctl",
+                &HashMap::new(),
+                &HashMap::new(),
+                false,
+                None,
+            );
+            assert!(report.errors.is_empty(), "errors: {:?}", report.errors);
+            compiled["ing-1"].ingress.cache.clone()
+        }
+
+        // Shape written by older Control versions: explicit `false` + legacy `0` TTL.
+        let legacy = NodeCacheConfig {
+            enabled: false,
+            override_ttl_secs: 0,
+            ..Default::default()
+        };
+        let merged = compile_with(legacy.clone());
+        assert!(merged.enabled, "node must inherit defaults.ingress.cache.enabled");
+        assert_eq!(merged.override_ttl_secs, 30);
+        assert_eq!(merged.max_memory_bytes, 128 * 1024 * 1024);
+
+        // Full opt-out keeps the block verbatim.
+        let opted_out = compile_with(NodeCacheConfig {
+            inherit: false,
+            ..legacy.clone()
+        });
+        assert!(!opted_out.enabled);
+        assert_eq!(opted_out.override_ttl_secs, 0);
+    }
+
+    /// The same per-field inheritance applies to the other node-level blocks that Control writes
+    /// as full copies (evilpot / auto_ban / geoip / crs / abuseipdb), and `inherit: false` still
+    /// opts out block by block.
+    #[test]
+    fn node_security_blocks_inherit_global_defaults_per_field() {
+        fn compile_with(mut node_ingress: IngressConfig) -> IngressConfig {
+            let mut topo = TopologySpec::default();
+            topo.defaults.ingress.clearance_secret =
+                "super-secret-global-clearance-key-0123456789".into();
+            topo.defaults.ingress.evilpot = EvilpotNodeConfig {
+                rotation_interval_secs: 900,
+                canary_webhook_url: "https://global.example/t".into(),
+                ..Default::default()
+            };
+            topo.defaults.ingress.auto_ban = AutoBanConfig {
+                ban_ttl_secs: 7200,
+                confirm_hits: 9,
+                ..Default::default()
+            };
+            topo.defaults.ingress.geoip = GeoIpConfig {
+                update_interval_hours: 720,
+                ipv4_url: Some("https://global.example/ipv4.csv".into()),
+                ..Default::default()
+            };
+            topo.defaults.ingress.crs = CrsUpdateConfig {
+                paranoia_level: 3,
+                disabled_rule_ids: vec![942100],
+                ..Default::default()
+            };
+            topo.defaults.ingress.abuseipdb = AbuseIpDbConfig {
+                enabled: true,
+                api_key: "global-key".into(),
+                ..Default::default()
+            };
+            node_ingress.pages = Default::default();
+            topo.nodes.insert(
+                "ing-1".into(),
+                TopologyNodeSpec {
+                    roles: NodeRoles {
+                        ingress: true,
+                        ..Default::default()
+                    },
+                    ingress: node_ingress,
+                    ..Default::default()
+                },
+            );
+            let (report, compiled) = compile_topology_full(
+                &topo,
+                "ctl",
+                "ctl",
+                &HashMap::new(),
+                &HashMap::new(),
+                false,
+                None,
+            );
+            assert!(report.errors.is_empty(), "errors: {:?}", report.errors);
+            compiled["ing-1"].ingress.clone()
+        }
+
+        // Control's legacy full-copy shape: every field still at its struct default.
+        let merged = compile_with(IngressConfig::default());
+        assert_eq!(merged.evilpot.rotation_interval_secs, 900);
+        assert_eq!(merged.evilpot.canary_webhook_url, "https://global.example/t");
+        assert_eq!(merged.auto_ban.ban_ttl_secs, 7200);
+        assert_eq!(merged.auto_ban.confirm_hits, 9);
+        assert_eq!(merged.geoip.update_interval_hours, 720);
+        assert_eq!(
+            merged.geoip.ipv4_url.as_deref(),
+            Some("https://global.example/ipv4.csv")
+        );
+        assert_eq!(merged.crs.paranoia_level, 3);
+        assert_eq!(merged.crs.disabled_rule_ids, vec![942100]);
+        assert!(merged.abuseipdb.enabled);
+        assert_eq!(merged.abuseipdb.api_key, "global-key");
+
+        // Explicit non-default values on the node still win.
+        let explicit = compile_with(IngressConfig {
+            evilpot: EvilpotNodeConfig {
+                rotation_interval_secs: 120,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        assert_eq!(explicit.evilpot.rotation_interval_secs, 120);
+        assert_eq!(explicit.evilpot.canary_webhook_url, "https://global.example/t");
+
+        // `inherit: false` keeps the whole block verbatim (e.g. no AbuseIPDB quota on this node).
+        let opted_out = compile_with(IngressConfig {
+            abuseipdb: AbuseIpDbConfig {
+                inherit: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        assert!(!opted_out.abuseipdb.enabled);
+        assert!(opted_out.abuseipdb.api_key.is_empty());
     }
 }

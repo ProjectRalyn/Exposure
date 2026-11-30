@@ -3659,7 +3659,6 @@ impl IngressServer {
         };
         let mut cache_store_key: Option<String> = None;
         let mut stale_fallback: Option<(String, Arc<CachedEntry>)> = None;
-        let mut sent_cache_revalidation = false;
 
         if cache_policy.enabled {
             let lookup_headers = orig_req_headers.as_ref().unwrap();
@@ -3773,13 +3772,11 @@ impl IngressServer {
                         if let Some(ref etag) = entry.etag {
                             if let Ok(hv) = HeaderValue::from_str(etag) {
                                 req.headers_mut().insert(header::IF_NONE_MATCH, hv);
-                                sent_cache_revalidation = true;
                             }
                         }
                         if let Some(ref lm) = entry.last_modified {
                             if let Ok(hv) = HeaderValue::from_str(lm) {
                                 req.headers_mut().insert(header::IF_MODIFIED_SINCE, hv);
-                                sent_cache_revalidation = true;
                             }
                         }
                     }
@@ -3799,10 +3796,10 @@ impl IngressServer {
             // Request fresh uncompressed HTML from upstream for this single probe request only (once per TTL per browser)
             // and never store the uncompressed/probe response in edge cache.
             cache_store_key = None;
+            stale_fallback = None;
             req.headers_mut().remove(header::ACCEPT_ENCODING);
             req.headers_mut().remove(header::IF_NONE_MATCH);
             req.headers_mut().remove(header::IF_MODIFIED_SINCE);
-            sent_cache_revalidation = false;
         }
 
         let use_h2_mesh = !is_upgrade;
@@ -4030,7 +4027,7 @@ impl IngressServer {
             Ok(Ok(s)) => s,
             Ok(Err(e)) => {
                 if let Some((_, ref stale_entry)) = stale_fallback {
-                    if stale_entry.is_usable_stale(Instant::now()) {
+                    if stale_entry.is_servable(Instant::now()) {
                         self.cache.record_stale();
                         let lookup_h = orig_req_headers.as_ref().unwrap();
                         let mut stale_resp =
@@ -4105,7 +4102,7 @@ impl IngressServer {
             }
             Err(_) => {
                 if let Some((_, ref stale_entry)) = stale_fallback {
-                    if stale_entry.is_usable_stale(Instant::now()) {
+                    if stale_entry.is_servable(Instant::now()) {
                         self.cache.record_stale();
                         let lookup_h = orig_req_headers.as_ref().unwrap();
                         let mut stale_resp =
@@ -4295,7 +4292,12 @@ impl IngressServer {
                     .map(str::to_string);
                 if cache_policy.enabled {
                     let lookup_h = orig_req_headers.as_ref().unwrap();
-                    if sent_cache_revalidation && resp.status() == StatusCode::NOT_MODIFIED {
+                    // Any `304 Not Modified` confirms our stored body is current — refresh the
+                    // entry regardless of whether *we* injected the conditional headers or the
+                    // client brought its own `If-None-Match`/`If-Modified-Since`. Skipping the
+                    // refresh for client-driven validations left the entry permanently stale and
+                    // made every subsequent request revalidate the origin again.
+                    if resp.status() == StatusCode::NOT_MODIFIED {
                         if let Some((ref base_key, ref stale_entry)) = stale_fallback {
                             match self.cache.revalidate_304(
                                 &cache_policy,
@@ -4339,7 +4341,7 @@ impl IngressServer {
                         }
                     } else if resp.status().is_server_error() {
                         if let Some((_, ref stale_entry)) = stale_fallback {
-                            if stale_entry.is_usable_stale(Instant::now()) {
+                            if stale_entry.is_servable(Instant::now()) {
                                 self.cache.record_stale();
                                 resp = build_response_from_cache(
                                     stale_entry,
@@ -4358,7 +4360,7 @@ impl IngressServer {
                         )
                     {
                         let base_key = cache_store_key.as_ref().unwrap();
-                        resp = maybe_store_in_cache(
+                        match maybe_store_in_cache(
                             &self.cache,
                             &cache_policy,
                             base_key,
@@ -4366,7 +4368,32 @@ impl IngressServer {
                             Arc::clone(&self.buffer_sem),
                             resp,
                         )
-                        .await;
+                        .await
+                        {
+                            CacheStoreOutcome::Ready(stored) => resp = stored,
+                            CacheStoreOutcome::UpstreamStreamError => {
+                                // A truncated origin body is an *upstream* failure, not a cache
+                                // failure: never turn it into a synthetic 502 while we still hold
+                                // a servable copy.
+                                if let Some((_, ref stale_entry)) = stale_fallback {
+                                    self.cache.record_stale();
+                                    resp = build_response_from_cache(
+                                        stale_entry,
+                                        &orig_method,
+                                        lookup_h,
+                                        "STALE",
+                                    );
+                                } else {
+                                    resp = Response::builder()
+                                        .status(StatusCode::BAD_GATEWAY)
+                                        .header(header::CACHE_CONTROL, "no-store")
+                                        .body(full_body(
+                                            "502 Bad Gateway: upstream body stream truncated",
+                                        ))
+                                        .unwrap();
+                                }
+                            }
+                        }
                     } else {
                         self.cache.record_bypass();
                         resp.headers_mut()
@@ -4389,6 +4416,13 @@ impl IngressServer {
                     .get(CACHE_STATUS_HEADER)
                     .and_then(|v| v.to_str().ok())
                     .map(str::to_string);
+                // Make "cache not enabled for this rule" explicit in the access log instead of
+                // leaving the badge empty (empty is reserved for requests that never reached the
+                // cache stage: guard blocks, redirects, unmatched hosts, …). The `x-cache`
+                // response header is intentionally left untouched so clients see nothing.
+                let cache_log = cache_hdr
+                    .clone()
+                    .or_else(|| (!cache_policy.enabled).then(|| "OFF".to_string()));
                 let logged_err = if resp.status().is_server_error() {
                     let err_msg = match upstream_err_hdr {
                         Some(msg) => msg,
@@ -4446,7 +4480,7 @@ impl IngressServer {
                         Some(client_fp.browser_family.to_string()),
                         Some(client_fp.os_family.to_string()),
                         fp_verified,
-                        log_ctx.meta(log_action, cache_hdr.as_deref(), w_rule_id, w_category),
+                        log_ctx.meta(log_action, cache_log.as_deref(), w_rule_id, w_category),
                     )
                     .await;
                 self.logger
@@ -4478,7 +4512,7 @@ impl IngressServer {
             }
             Err((err_status, err)) => {
                 if let Some((_, ref stale_entry)) = stale_fallback {
-                    if stale_entry.is_usable_stale(Instant::now()) {
+                    if stale_entry.is_servable(Instant::now()) {
                         self.cache.record_stale();
                         let lookup_h = orig_req_headers.as_ref().unwrap();
                         let mut stale_resp =
@@ -4597,6 +4631,15 @@ fn build_ingress_5xx_response(
         .unwrap()
 }
 
+/// Result of buffering an upstream response in order to store it in the edge cache.
+enum CacheStoreOutcome {
+    /// Body fully buffered; response is ready to be sent (cached or explicitly bypassed).
+    Ready(Response<ProxyBody>),
+    /// The upstream body stream failed mid-way. The caller decides how to degrade (serve a
+    /// stored copy, or synthesise a 502 when nothing usable is available).
+    UpstreamStreamError,
+}
+
 /// Collect up to `policy.max_object_bytes` from an eligible upstream response to store in `EdgeCache`.
 /// If the response exceeds the single-object limit mid-stream, transparently falls back to streaming via `PrefixBody`.
 async fn maybe_store_in_cache(
@@ -4606,7 +4649,7 @@ async fn maybe_store_in_cache(
     req_headers: &http::HeaderMap,
     buffer_sem: Arc<Semaphore>,
     resp: Response<ProxyBody>,
-) -> Response<ProxyBody> {
+) -> CacheStoreOutcome {
     let limit = policy.max_object_bytes as usize;
     // Bound concurrent in-flight buffering globally (memory-amplification DoS protection).
     // Under heavy buffering load, bypass cache instead of blocking upstream response streaming.
@@ -4615,7 +4658,7 @@ async fn maybe_store_in_cache(
         let mut resp = resp;
         resp.headers_mut()
             .insert(CACHE_STATUS_HEADER, HeaderValue::from_static("BYPASS"));
-        return resp;
+        return CacheStoreOutcome::Ready(resp);
     };
     let (mut parts, mut body) = resp.into_parts();
     let mut collected = Vec::new();
@@ -4642,11 +4685,7 @@ async fn maybe_store_in_cache(
     }
 
     if stream_err {
-        return Response::builder()
-            .status(StatusCode::BAD_GATEWAY)
-            .header(header::CACHE_CONTROL, "no-store")
-            .body(full_body("502 Bad Gateway: upstream body stream truncated"))
-            .unwrap();
+        return CacheStoreOutcome::UpstreamStreamError;
     }
 
     if exceeded {
@@ -4658,7 +4697,7 @@ async fn maybe_store_in_cache(
             prefix: Some(Bytes::from(collected)),
             rest: body,
         };
-        return Response::from_parts(parts, chained.boxed());
+        return CacheStoreOutcome::Ready(Response::from_parts(parts, chained.boxed()));
     }
 
     let bytes = Bytes::from(collected);
@@ -4685,7 +4724,7 @@ async fn maybe_store_in_cache(
         CACHE_STATUS_HEADER,
         HeaderValue::from_static(if stored { "MISS" } else { "BYPASS" }),
     );
-    Response::from_parts(parts, full_body(bytes))
+    CacheStoreOutcome::Ready(Response::from_parts(parts, full_body(bytes)))
 }
 
 /// Inject `<script defer src="/cdn-cgi/fp.js" data-t="..."></script>` into eligible uncompressed 2xx HTML responses.
@@ -5621,6 +5660,7 @@ mod tests {
             // Disable auto-ban in this multi-payload rule-coverage test so one loopback client
             // can exercise all 6 sequential SQLi/CMDi/XSS/canary traps in a row.
             auto_ban: exposure_core::config::AutoBanConfig {
+                inherit: true,
                 enabled: false,
                 ..Default::default()
             },
@@ -5807,6 +5847,7 @@ mod tests {
         let abuse_cfg = AbuseIpDbConfig {
             enabled: true,
             api_key: "mock-key".into(),
+            lookup_wait_ms: 500,
             challenge_threshold: 25,
             block_threshold: 95, // allow reaching Guard/WAF/404 with score 88 so we test all non-HTML paths
             high_risk_action: AbuseIpDbAction::Monitor,
@@ -6009,6 +6050,7 @@ mod tests {
             }],
             guards,
             auto_ban: AutoBanConfig {
+                inherit: true,
                 enabled: true,
                 ban_ttl_secs: 600,
                 max_ban_ttl_secs: 3600,
@@ -6473,6 +6515,7 @@ mod tests {
             }],
             guards,
             auto_ban: AutoBanConfig {
+                inherit: true,
                 enabled: false,
                 ..Default::default()
             },
@@ -7111,6 +7154,7 @@ mod tests {
             }],
             guards,
             auto_ban: AutoBanConfig {
+                inherit: true,
                 enabled: true,
                 confirm_hits: 2,
                 ..Default::default()

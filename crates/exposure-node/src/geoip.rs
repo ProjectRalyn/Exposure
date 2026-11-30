@@ -442,6 +442,7 @@ mod tests {
 
         let tmp = std::env::temp_dir().join(format!("exp-geoip-mgr-{}", uuid::Uuid::new_v4()));
         let cfg = GeoIpConfig {
+            inherit: true,
             enabled: true,
             auto_update: true,
             update_interval_hours: 168,

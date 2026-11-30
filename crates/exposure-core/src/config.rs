@@ -122,6 +122,13 @@ fn default_cache_stale_if_error_secs() -> u64 {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct NodeCacheConfig {
+    /// Per-field inheritance from `defaults.ingress.cache` (default true).
+    ///
+    /// Node blocks are usually *full* copies written by the Control UI, so a field that still
+    /// equals its struct default is treated as "not configured on this node" and the global
+    /// value wins. Set `inherit: false` to use this block verbatim (full opt-out).
+    #[serde(default = "default_true")]
+    pub inherit: bool,
     /// Master switch for Ingress edge HTTP response caching (default false).
     #[serde(default)]
     pub enabled: bool,
@@ -157,6 +164,7 @@ pub struct NodeCacheConfig {
 impl Default for NodeCacheConfig {
     fn default() -> Self {
         Self {
+            inherit: true,
             enabled: false,
             max_memory_bytes: default_cache_max_memory_bytes(),
             max_object_bytes: default_cache_max_object_bytes(),
@@ -435,6 +443,10 @@ fn default_evilpot_multi_step_min_distinct_requests() -> usize {
 /// Instantiated lazily only when at least one Ingress GuardProfile selects `waf.mode = evilpot`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct EvilpotNodeConfig {
+    /// Per-field inheritance from `defaults.ingress.evilpot` (default true). Set `false` to use
+    /// this block verbatim instead of inheriting unset fields from the global defaults.
+    #[serde(default = "default_true")]
+    pub inherit: bool,
     /// Persona snapshot rotation interval in seconds (default 300).
     #[serde(default = "default_evilpot_rotation_secs")]
     pub rotation_interval_secs: u64,
@@ -479,6 +491,7 @@ pub struct EvilpotNodeConfig {
 impl Default for EvilpotNodeConfig {
     fn default() -> Self {
         Self {
+            inherit: true,
             rotation_interval_secs: default_evilpot_rotation_secs(),
             persona_slots: default_evilpot_persona_slots(),
             max_tarpit_connections: default_evilpot_max_tarpit_conns(),
@@ -506,6 +519,10 @@ fn default_autoban_confirm_hits() -> u32 {
 /// (e.g. Evilpot canary replay / RCE / sustained tarpit / multi-step exploit, or repeated WAF hits).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AutoBanConfig {
+    /// Per-field inheritance from `defaults.ingress.auto_ban` (default true). Set `false` to use
+    /// this block verbatim (for example to keep auto-banning off while the global default is on).
+    #[serde(default = "default_true")]
+    pub inherit: bool,
     /// Automatically ban IPs and attacker fingerprints once attack behavior is confirmed (default true).
     #[serde(default = "default_true")]
     pub enabled: bool,
@@ -531,6 +548,7 @@ pub struct AutoBanConfig {
 impl Default for AutoBanConfig {
     fn default() -> Self {
         Self {
+            inherit: true,
             enabled: true,
             ban_ttl_secs: default_autoban_ttl_secs(),
             max_ban_ttl_secs: default_autoban_max_ttl_secs(),
@@ -610,11 +628,22 @@ fn default_abuse_report_min_offense_level() -> u8 {
 /// AbuseIPDB returns `abuseConfidenceScore` in 0..=100 (higher = more abusive / lower reputation).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AbuseIpDbConfig {
+    /// Per-field inheritance from `defaults.ingress.abuseipdb` (default true). Set `false` to use
+    /// this block verbatim — e.g. to keep lookups off on a node while the global default is on
+    /// (the daily lookup quota is per node).
+    #[serde(default = "default_true")]
+    pub inherit: bool,
     #[serde(default)]
     pub enabled: bool,
     /// User's AbuseIPDB v2 API key (redacted in Control GET responses).
     #[serde(default)]
     pub api_key: String,
+    /// Maximum time (ms) an Ingress request may block on a *cold* AbuseIPDB lookup before the
+    /// answer is deferred to background enrichment (default 0 = never block a client request).
+    /// Only worth raising if the API consistently answers within the budget — otherwise the
+    /// wait is pure added latency on the hot path.
+    #[serde(default)]
+    pub lookup_wait_ms: u16,
     /// Lookback window in days (1..=365, default 90).
     #[serde(default = "default_abuse_max_age_days")]
     pub max_age_days: u16,
@@ -657,8 +686,10 @@ pub struct AbuseIpDbConfig {
 impl Default for AbuseIpDbConfig {
     fn default() -> Self {
         Self {
+            inherit: true,
             enabled: false,
             api_key: String::new(),
+            lookup_wait_ms: 0,
             max_age_days: default_abuse_max_age_days(),
             challenge_threshold: default_abuse_challenge_threshold(),
             block_threshold: default_abuse_block_threshold(),
@@ -676,6 +707,10 @@ impl Default for AbuseIpDbConfig {
 /// Cluster-wide OWASP Core Rule Set (https://coreruleset.org/) automatic sync & rule tuning settings.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CrsUpdateConfig {
+    /// Per-field inheritance from `defaults.ingress.crs` (default true). Set `false` to use this
+    /// block verbatim.
+    #[serde(default = "default_true")]
+    pub inherit: bool,
     /// Automatically sync latest OWASP CRS release from GitHub on schedule (default true).
     #[serde(default = "default_true")]
     pub auto_update: bool,
@@ -693,6 +728,7 @@ pub struct CrsUpdateConfig {
 impl Default for CrsUpdateConfig {
     fn default() -> Self {
         Self {
+            inherit: true,
             auto_update: true,
             update_interval_hours: default_crs_update_interval_hours(),
             paranoia_level: default_waf_paranoia_level(),
@@ -776,6 +812,10 @@ fn default_geoip_update_interval_hours() -> u64 {
 /// Automatic free CC0 GeoIP database sync & local lookup configuration per Ingress node.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct GeoIpConfig {
+    /// Per-field inheritance from `defaults.ingress.geoip` (default true). Set `false` to use this
+    /// block verbatim.
+    #[serde(default = "default_true")]
+    pub inherit: bool,
     /// Enable local IP-to-country/continent GeoIP lookup & enforcement (default true).
     #[serde(default = "default_true")]
     pub enabled: bool,
@@ -799,6 +839,7 @@ pub struct GeoIpConfig {
 impl Default for GeoIpConfig {
     fn default() -> Self {
         Self {
+            inherit: true,
             enabled: true,
             auto_update: true,
             update_interval_hours: default_geoip_update_interval_hours(),

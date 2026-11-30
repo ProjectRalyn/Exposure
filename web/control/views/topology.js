@@ -334,10 +334,16 @@ export function createTopologyView({ api, store, navigate }) {
       const midCtrl = { x: (cA.x + cB.x) / 2 + nx * curveOffset, y: (cA.y + cB.y) / 2 + ny * curveOffset };
       const start = rectAnchor(rA, curveOffset ? midCtrl : cB);
       const end = rectAnchor(rB, curveOffset ? midCtrl : cA);
-      const d = `M ${start.x.toFixed(1)} ${start.y.toFixed(1)} Q ${midCtrl.x.toFixed(1)} ${midCtrl.y.toFixed(1)} ${end.x.toFixed(1)} ${end.y.toFixed(1)}`;
+      // A tunnel is dialed by exactly one side, so the arrowhead must follow the *initiating*
+      // direction instead of being drawn as bidirectional: `outbound` = `from` dials `to`,
+      // `inbound` = `to` dials `from`.
+      const isInboundTunnel = link.mode === "tunnel" && link.tunnel_direction === "inbound";
+      const arrowFrom = isInboundTunnel ? end : start;
+      const arrowTo = isInboundTunnel ? start : end;
+      const d = `M ${arrowFrom.x.toFixed(1)} ${arrowFrom.y.toFixed(1)} Q ${midCtrl.x.toFixed(1)} ${midCtrl.y.toFixed(1)} ${arrowTo.x.toFixed(1)} ${arrowTo.y.toFixed(1)}`;
       const labelPos = {
-        x: 0.25 * start.x + 0.5 * midCtrl.x + 0.25 * end.x,
-        y: 0.25 * start.y + 0.5 * midCtrl.y + 0.25 * end.y,
+        x: 0.25 * arrowFrom.x + 0.5 * midCtrl.x + 0.25 * arrowTo.x,
+        y: 0.25 * arrowFrom.y + 0.5 * midCtrl.y + 0.25 * arrowTo.y,
       };
 
       const isSelected = state.selected?.type === "link" && state.selected.index === idx;
@@ -353,7 +359,7 @@ export function createTopologyView({ api, store, navigate }) {
       if (isSelected) { stroke = tc.warn; marker = "url(#arrow-selected)"; }
       if (isTraced) { stroke = traced.hasErr ? tc.danger : tc.accent; }
 
-      const isBidi = link.mode === "tunnel" || (link.mode === "on-demand" && link.bidirectional !== false && (link.reverse_endpoints || []).length > 0);
+      const isBidi = link.mode === "on-demand" && link.bidirectional !== false && (link.reverse_endpoints || []).length > 0;
 
       const g = document.createElementNS(ns, "g");
       if (isDimmed) g.setAttribute("opacity", "0.22");
@@ -382,7 +388,7 @@ export function createTopologyView({ api, store, navigate }) {
       if (isTraced) vis.classList.add("edge-traced");
       vis.style.pointerEvents = "none";
 
-      let lblText = link.mode === "tunnel" ? "tunnel ⇄" : isBidi ? "on-demand ⇄" : "on-demand";
+      let lblText = link.mode === "tunnel" ? (isInboundTunnel ? "tunnel · in" : "tunnel · out") : isBidi ? "on-demand ⇄" : "on-demand";
       if (liveH) {
         const rtt = liveH.rtt_ms != null ? `${liveH.rtt_ms}ms` : "";
         const q = liveH.queued_requests > 0 ? ` · Q:${liveH.queued_requests}` : "";

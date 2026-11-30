@@ -1185,6 +1185,7 @@ mod tests {
     #[test]
     fn exempt_ips_are_never_dropped_banned_or_scored() {
         let mgr = AutoBanManager::new(&AutoBanConfig {
+            inherit: true,
             enabled: true,
             ban_ttl_secs: 600,
             max_ban_ttl_secs: 3600,
@@ -1254,6 +1255,7 @@ mod tests {
     #[test]
     fn confirms_before_banning_and_protects_benign_shared_fingerprints() {
         let mgr = AutoBanManager::new(&AutoBanConfig {
+            inherit: true,
             enabled: true,
             ban_ttl_secs: 600,
             max_ban_ttl_secs: 7200,
@@ -1369,6 +1371,7 @@ mod tests {
     #[test]
     fn escalating_ttl_grows_for_repeat_offenders() {
         let mgr = AutoBanManager::new(&AutoBanConfig {
+            inherit: true,
             enabled: true,
             ban_ttl_secs: 300,
             max_ban_ttl_secs: 2400,
@@ -1431,6 +1434,7 @@ mod tests {
     #[test]
     fn unban_removes_ip_js_fp_composite_and_resets_escalation() {
         let mgr = AutoBanManager::new(&AutoBanConfig {
+            inherit: true,
             enabled: true,
             ban_ttl_secs: 300,
             max_ban_ttl_secs: 2400,
@@ -1497,6 +1501,7 @@ mod tests {
     #[test]
     fn manual_ban_enforces_ip_and_fp_and_rejects_exempt_or_disabled() {
         let mgr = AutoBanManager::new(&AutoBanConfig {
+            inherit: true,
             enabled: true,
             ban_ttl_secs: 600,
             max_ban_ttl_secs: 3600,
@@ -1622,6 +1627,7 @@ mod tests {
 
         // Manual fingerprint bans require the fingerprint sub-switch.
         let no_fp = AutoBanManager::new(&AutoBanConfig {
+            inherit: true,
             enabled: true,
             ban_ttl_secs: 600,
             max_ban_ttl_secs: 3600,
@@ -1639,6 +1645,7 @@ mod tests {
     #[test]
     fn single_attacker_cannot_self_seed_immunity_and_shared_js_fp_is_protected() {
         let mgr = AutoBanManager::new(&AutoBanConfig {
+            inherit: true,
             enabled: true,
             ban_ttl_secs: 600,
             max_ban_ttl_secs: 3600,
@@ -1693,6 +1700,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("exp-ban-persist-{}", uuid::Uuid::new_v4()));
         let path = dir.join("node-bans-edge1.json");
         let cfg = AutoBanConfig {
+            inherit: true,
             enabled: true,
             ban_ttl_secs: 900,
             max_ban_ttl_secs: 3600,
@@ -1738,6 +1746,7 @@ mod tests {
     #[test]
     fn repeated_identical_payload_does_not_confirm_ban_but_distinct_payloads_do() {
         let mgr = AutoBanManager::new(&AutoBanConfig {
+            inherit: true,
             enabled: true,
             ban_ttl_secs: 600,
             max_ban_ttl_secs: 3600,

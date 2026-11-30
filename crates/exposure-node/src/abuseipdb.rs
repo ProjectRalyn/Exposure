@@ -22,7 +22,8 @@ const MAX_CONCURRENT_BG_LOOKUPS: usize = 16;
 const MAX_ABUSEIPDB_RESP_BYTES: usize = 64 * 1024;
 const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(300);
 const RATE_LIMIT_BACKOFF_SECS: u64 = 600;
-const REQUEST_WAIT_BUDGET: Duration = Duration::from_millis(250);
+/// Upper bound for the operator-configurable synchronous wait (`abuseipdb.lookup_wait_ms`).
+const REQUEST_WAIT_MAX_MS: u16 = 2_000;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(4);
 const DEFAULT_API_BASE: &str = "https://api.abuseipdb.com/api/v2/check";
 const DEFAULT_REPORT_API: &str = "https://api.abuseipdb.com/api/v2/report";
@@ -310,14 +311,14 @@ impl AbuseIpDbClient {
         self.report_active.load(Ordering::Relaxed)
     }
 
-    /// Look up IP reputation. Returns immediately on cache hit; on cache miss, awaits up to
-    /// `REQUEST_WAIT_BUDGET` (250ms) while letting the lookup complete in background if slow.
+    /// Look up IP reputation. Returns immediately on cache hit; on cache miss the lookup runs in
+    /// the background (blocking the caller only up to `abuseipdb.lookup_wait_ms`, default 0).
     pub async fn lookup(self: &Arc<Self>, raw_ip: IpAddr) -> Option<AbuseIpReport> {
         self.lookup_with_backfill(raw_ip, |_| async {}).await
     }
 
     /// Look up IP reputation with an asynchronous backfill hook invoked when the spawned
-    /// background fetch completes (even if `REQUEST_WAIT_BUDGET` timed out on the caller).
+    /// background fetch completes (even if the caller did not wait for it).
     pub async fn lookup_with_backfill<F, Fut>(
         self: &Arc<Self>,
         raw_ip: IpAddr,
@@ -369,6 +370,9 @@ impl AbuseIpDbClient {
             return None;
         }
 
+        // Operator-controlled synchronous budget. Read before `cfg` moves into the task.
+        let wait_ms = cfg.lookup_wait_ms.min(REQUEST_WAIT_MAX_MS);
+
         let this = Arc::clone(self);
         let handle = tokio::spawn(async move {
             let _guard = guard;
@@ -380,10 +384,19 @@ impl AbuseIpDbClient {
             res
         });
 
-        // Wait briefly so first request from an abusive IP gets immediate scoring,
-        // without stalling benign traffic if AbuseIPDB has high latency.
+        // First-seen IP: block the caller only when the operator explicitly opted into a
+        // synchronous budget (`abuseipdb.lookup_wait_ms`). The default (0) adds no latency at
+        // all — the lookup finishes in the background and enriches the *next* request. Against a
+        // remote API whose RTT exceeds the budget, waiting only burns request time.
+        let wait = Duration::from_millis(u64::from(wait_ms));
         let mut handle = handle;
-        match tokio::time::timeout(REQUEST_WAIT_BUDGET, &mut handle).await {
+        if wait.is_zero() {
+            // Detach the task (dropping a JoinHandle does not cancel it): the cache entry and
+            // the backfill hook still run.
+            drop(handle);
+            return None;
+        }
+        match tokio::time::timeout(wait, &mut handle).await {
             Ok(Ok(report)) => report,
             Ok(Err(_)) => None,
             Err(_) => {
@@ -780,6 +793,7 @@ mod tests {
         let cfg = AbuseIpDbConfig {
             enabled: true,
             api_key: "test-key".into(),
+            lookup_wait_ms: 500,
             max_daily_lookups: 1,
             cache_ttl_secs: 3600,
             ..Default::default()
@@ -846,6 +860,7 @@ mod tests {
         let cfg = AbuseIpDbConfig {
             enabled: true,
             api_key: "test-key".into(),
+            lookup_wait_ms: 500,
             max_daily_lookups: 10,
             cache_ttl_secs: 3600,
             ..Default::default()
@@ -901,6 +916,7 @@ mod tests {
         let cfg = AbuseIpDbConfig {
             enabled: true,
             api_key: "test-key".into(),
+            lookup_wait_ms: 500,
             max_daily_lookups: 10,
             cache_ttl_secs: 3600,
             ..Default::default()
@@ -983,6 +999,7 @@ mod tests {
         let cfg = AbuseIpDbConfig {
             enabled: true,
             api_key: "test-key".into(),
+            lookup_wait_ms: 500,
             report_enabled: true,
             report_daily_quota: 5,
             ..Default::default()
@@ -1012,6 +1029,7 @@ mod tests {
         let cfg = AbuseIpDbConfig {
             enabled: true,
             api_key: "test-key".into(),
+            lookup_wait_ms: 500,
             report_enabled: true,
             ..Default::default()
         };
@@ -1040,6 +1058,7 @@ mod tests {
             AbuseIpDbConfig {
                 enabled: true,
                 api_key: "test-key".into(),
+            lookup_wait_ms: 500,
                 report_enabled: false,
                 ..Default::default()
             },
@@ -1054,6 +1073,7 @@ mod tests {
             AbuseIpDbConfig {
                 enabled: true,
                 api_key: "test-key".into(),
+            lookup_wait_ms: 500,
                 report_enabled: true,
                 report_min_offense_level: 3,
                 ..Default::default()
@@ -1073,6 +1093,7 @@ mod tests {
             AbuseIpDbConfig {
                 enabled: true,
                 api_key: "test-key".into(),
+            lookup_wait_ms: 500,
                 report_enabled: true,
                 report_daily_quota: 1,
                 ..Default::default()

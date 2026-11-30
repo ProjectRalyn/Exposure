@@ -2217,6 +2217,7 @@ mod tests {
             AbuseIpDbConfig {
                 enabled: true,
                 api_key: "test-key".into(),
+                lookup_wait_ms: 250,
                 max_daily_lookups: 50,
                 cache_ttl_secs: 3600,
                 ..Default::default()

@@ -14,6 +14,26 @@ import {
 import { t } from "../i18n.js";
 import { el, esc, openModal, showToast } from "../ui.js";
 
+/** Human-readable meaning of each edge-cache status shown in the access log. */
+function cacheStatusHint(status) {
+  switch (status) {
+    case "HIT":
+      return "Served from edge RAM cache (no origin request)";
+    case "MISS":
+      return "Fetched from origin and stored in the edge cache";
+    case "REVALIDATED":
+      return "Origin confirmed 304 Not Modified; body served from cache (freshness renewed)";
+    case "STALE":
+      return "Origin failed/timed out; the previously cached copy was served";
+    case "BYPASS":
+      return "Edge cache evaluated but this request/response was not cacheable";
+    case "OFF":
+      return "Edge cache is not enabled for this rule (no cache header emitted)";
+    default:
+      return "";
+  }
+}
+
 function downloadJson(filename, payload) {
   const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
   const url = URL.createObjectURL(blob);
@@ -344,10 +364,10 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
       uv: { unit: "", series: [{ name: "Unique Visitors", color: tc.ok, values: pts.map((p) => Math.round(p.uv_estimate || 0)), area: true }, { name: "Requests", color: tc.accent, values: pts.map((p) => p.requests), dashed: true }] },
       bandwidth: { unit: "bytes", series: [{ name: "Out", color: tc.accent, values: pts.map((p) => p.bytes_out), area: true }, { name: "In", color: tc.purple, values: pts.map((p) => p.bytes_in), area: true }] },
       guard: { unit: "", series: [{ name: "Blocked", color: "#e07a3c", values: pts.map((p) => p.blocked || 0), area: true }, { name: "PoW Issued", color: tc.purple, values: pts.map((p) => p.challenges_issued), area: true }, { name: "PoW Passed", color: tc.ok, values: pts.map((p) => p.challenges_passed) }, { name: "429", color: tc.warn, values: pts.map((p) => p.rate_limited) }] },
-      latency: { unit: "ms", series: [{ name: "p99", color: tc.danger, values: pts.map((p) => p.p99_ms), dashed: true }, { name: "p95", color: tc.warn, values: pts.map((p) => p.p95_ms) }, { name: "p50", color: tc.ok, values: pts.map((p) => p.p50_ms), area: true }] },
+      latency: { unit: "ms", log: true, series: [{ name: "p99", color: tc.danger, values: pts.map((p) => p.p99_ms), dashed: true }, { name: "p95", color: tc.warn, values: pts.map((p) => p.p95_ms) }, { name: "p50", color: tc.ok, values: pts.map((p) => p.p50_ms), area: true }] },
     };
     const active = cfgs[obsHeroMetric] || cfgs.requests;
-    renderAreaLineChart(el("obs-hero-chart"), { labels, height: 260, unit: active.unit, series: active.series });
+    renderAreaLineChart(el("obs-hero-chart"), { labels, height: 260, unit: active.unit, series: active.series, logScale: active.log === true });
 
     const svcsList = data.service_breakdown || [];
     renderBarList(el("obs-service-bars"), svcsList);
@@ -708,13 +728,17 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
                     const enteredMs = Number(r.ray_entered_ms) || Number(r.timestamp_ms) || 0;
                     const tsSec = Math.floor(enteredMs / 1000);
                     const isIngressHop = String(r.role || "").toLowerCase() === "ingress";
-                    const ingressMs = isIngressHop ? Number(r.latency_ms) || 0 : null;
-                    const egressMs = isIngressHop
-                      ? r.egress && r.egress.latency_ms != null
+                    // The ingress hop measures the whole request; the egress hop only measures the
+                    // backend call. Splitting them into "on-Exposure-network" and "backend" time is
+                    // far easier to reason about than raw ingress/egress latency numbers.
+                    const totalMs = Number(r.latency_ms) || 0;
+                    const backendMs =
+                      isIngressHop && r.egress && r.egress.latency_ms != null
                         ? Number(r.egress.latency_ms) || 0
-                        : null
-                      : Number(r.latency_ms) || 0;
-                    const totalMs = (ingressMs ?? 0) + (egressMs ?? 0);
+                        : !isIngressHop
+                          ? totalMs
+                          : null;
+                    const netMs = backendMs != null && isIngressHop ? Math.max(0, totalMs - backendMs) : isIngressHop ? totalMs : null;
                     const hops = Number(r.hops) || 1;
                     const hopChain = [r.node_tag, r.egress?.node_tag].filter(Boolean).join(" → ");
                     const isMitigated = actCls === "warn" && act !== "unmatched";
@@ -732,13 +756,17 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
                       <div style="display:flex;align-items:center;gap:4px;flex-wrap:wrap;">
                         <span class="pill ${stCls}">${st}</span>
                         <strong>${esc(r.method || "-")}</strong>
-                        ${r.cache_status ? `<span class="pill info">${esc(r.cache_status)}</span>` : ""}
+                        ${r.cache_status ? `<span class="pill ${["HIT", "MISS", "REVALIDATED", "STALE"].includes(r.cache_status) ? "info" : ""}" title="${esc(cacheStatusHint(r.cache_status))}">${esc(r.cache_status)}</span>` : ""}
                       </div>
                       <div class="muted-sm">${esc(r.scheme || "")}${r.protocol ? ` · ${esc(r.protocol)}` : ""}</div>
                     </td>
-                    <td style="max-width:340px;word-break:break-all;">
+                    <td style="max-width:420px;">
                       <div><strong>${esc(r.host || "-")}</strong></div>
-                      <div><span class="fp-code">${esc(r.path || "/")}</span>${r.query ? `<span class="muted-sm">?${esc(r.query)}</span>` : ""}</div>
+                      <div class="log-url" title="${esc(`${r.method || "GET"} ${r.path || "/"}${r.query ? `?${r.query}` : ""}`)}">
+                        <span class="fp-code log-url-path">${esc(r.path || "/")}</span>${
+                          r.query ? `<span class="log-url-query">?${esc(r.query)}</span>` : ""
+                        }
+                      </div>
                     </td>
                     <td>
                       <div style="display:flex;flex-wrap:wrap;gap:4px;align-items:center;">
@@ -757,7 +785,12 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
                       <div class="muted-sm"><code>${esc(hopChain)}</code>${hops > 1 ? ` <span class="pill">${hops}h</span>` : ""}</div>
                     </td>
                     <td>
-                      <div>${totalMs.toFixed(1)} ms</div>
+                      <div><strong>${totalMs.toFixed(1)} ms</strong></div>
+                      <div class="muted-sm">${
+                        isIngressHop
+                          ? `net ${(netMs ?? 0).toFixed(1)} ms${backendMs != null ? ` · backend ${backendMs.toFixed(1)} ms` : ""}`
+                          : "backend only"
+                      }</div>
                       <div class="muted-sm">${formatBytes(r.bytes_in || 0)} / ${formatBytes(r.bytes_out || 0)}</div>
                     </td>
                   </tr>`;
@@ -838,6 +871,16 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
         const r = items[Number(row.dataset.logIdx)];
         if (!r) return;
         const tsSec = Math.floor((Number(r.timestamp_ms) || 0) / 1000);
+        const isIngressHop = String(r.role || "").toLowerCase() === "ingress";
+        const modalTotalMs = Number(r.latency_ms) || 0;
+        const modalBackendMs =
+          isIngressHop && r.egress && r.egress.latency_ms != null
+            ? Number(r.egress.latency_ms) || 0
+            : !isIngressHop
+              ? modalTotalMs
+              : null;
+        const netMs = modalBackendMs != null && isIngressHop ? Math.max(0, modalTotalMs - modalBackendMs) : isIngressHop ? modalTotalMs : null;
+        const backendMs = modalBackendMs;
         const ipKey = r.raw_ip || r.ip_hmac || "";
         const modalActions = [];
         if (ipKey) {
@@ -889,7 +932,7 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
           bodyHtml: `
             <div class="fp-section-hd">${esc(t("Security Decision"))}</div>
             <div class="fp-detail-grid">
-              <div class="fp-kv"><div class="fp-kv-lbl">Action · Cache · Repeat</div><div class="fp-kv-val"><span class="pill ${actionPillCls(r.action || "allow", Number(r.status) || 0)}">${esc(r.action || "allow")}</span> · cache: ${esc(r.cache_status || "-")} · &times;${Number(r.repeat_count) || 1}</div></div>
+              <div class="fp-kv"><div class="fp-kv-lbl">Action · Cache · Repeat</div><div class="fp-kv-val"><span class="pill ${actionPillCls(r.action || "allow", Number(r.status) || 0)}">${esc(r.action || "allow")}</span> · cache: ${esc(r.cache_status || "-")}${r.cache_status && cacheStatusHint(r.cache_status) ? `<br/><span class="muted-sm">${esc(cacheStatusHint(r.cache_status))}</span>` : ""} · &times;${Number(r.repeat_count) || 1}</div></div>
               <div class="fp-kv"><div class="fp-kv-lbl">Block / Mitigation Reason</div><div class="fp-kv-val">${esc(r.block_reason || "-")}</div></div>
               <div class="fp-kv"><div class="fp-kv-lbl">AbuseIPDB · Suspicion</div><div class="fp-kv-val">abuse: ${r.abuse_score != null ? `<strong>${Number(r.abuse_score)}/100</strong>` : "-"} · suspicion: ${r.suspicion_score != null ? `${Number(r.suspicion_score)}/100` : "-"}</div></div>
               <div class="fp-kv"><div class="fp-kv-lbl">WAF · TLS JA3</div><div class="fp-kv-val">rule: ${esc(r.waf_rule_id != null ? String(r.waf_rule_id) : "-")} (${esc(r.waf_category || "-")})<br/><span class="muted-sm">JA3: <code>${esc(r.tls_ja3 || "-")}</code></span></div></div>
@@ -898,16 +941,17 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
             <div class="fp-detail-grid">
               <div class="fp-kv"><div class="fp-kv-lbl">Ray ID · Time</div><div class="fp-kv-val"><code>${esc(r.ray_id || "-")}</code><br/><span class="muted-sm">${esc(formatDateTime(tsSec))}</span></div></div>
               <div class="fp-kv"><div class="fp-kv-lbl">Host · Scheme · Proto</div><div class="fp-kv-val"><strong>${esc(r.host || "-")}</strong><br/><span class="muted-sm">${esc(r.scheme || "-")} · ${esc(r.protocol || "-")}</span></div></div>
-              <div class="fp-kv"><div class="fp-kv-lbl">Path &amp; Query (Redacted)</div><div class="fp-kv-val"><code>${esc(r.path || "/")}</code>${r.query ? `<br/><span class="muted-sm">?${esc(r.query)}</span>` : ""}</div></div>
+              <div class="fp-kv"><div class="fp-kv-lbl">Path &amp; Query (Redacted)</div><div class="fp-kv-val" style="word-break:break-all;"><code>${esc(r.path || "/")}</code>${r.query ? `<br/><span class="muted-sm">?${esc(r.query)}</span>` : ""}</div></div>
               <div class="fp-kv"><div class="fp-kv-lbl">Client IP / Geo / HMAC</div><div class="fp-kv-val">${esc(r.raw_ip || "-")} ${r.client_country ? `<span class="pill info">${esc(r.client_country)}</span>` : ""}<br/><code>${esc(r.ip_hmac || "-")}</code></div></div>
               <div class="fp-kv"><div class="fp-kv-lbl">Node · Service · Perf</div><div class="fp-kv-val">${esc(r.node_tag)} (${esc(r.role)}) → <code>${esc(r.service_tag)}</code><br/><span class="muted-sm">${(Number(r.latency_ms) || 0).toFixed(2)} ms · in ${formatBytes(r.bytes_in || 0)} · out ${formatBytes(r.bytes_out || 0)}</span></div></div>
               ${
                 r.egress
-                  ? `<div class="fp-kv"><div class="fp-kv-lbl">Hops (same Ray ID)</div><div class="fp-kv-val">
-                      <strong>ingress</strong> ${esc(r.node_tag)} · ${esc(r.status)} · ${(Number(r.latency_ms) || 0).toFixed(2)} ms · ${esc(r.protocol || "-")}<br/>
-                      <span class="muted-sm">→ <strong>egress</strong> ${esc(r.egress.node_tag || "-")} · ${esc(r.egress.status ?? "-")} · ${(Number(r.egress.latency_ms) || 0).toFixed(2)} ms · ${esc(r.egress.protocol || "-")}</span>
+                  ? `<div class="fp-kv"><div class="fp-kv-lbl">${esc(t("Latency Breakdown"))}</div><div class="fp-kv-val">
+                      ${esc(t("On Exposure network"))} · <strong>${(netMs ?? 0).toFixed(2)} ms</strong> <span class="muted-sm">(${esc(r.node_tag)} → ${esc(r.egress.node_tag || "-")})</span><br/>
+                      <span class="muted-sm">${esc(t("Backend service"))} · <strong>${(backendMs ?? 0).toFixed(2)} ms</strong> · ${esc(r.egress.protocol || "-")} · status ${esc(r.egress.status ?? "-")}</span><br/>
+                      <span class="muted-sm">${esc(t("Total"))} · ${(Number(r.latency_ms) || 0).toFixed(2)} ms</span>
                     </div></div>`
-                  : ""
+                  : `<div class="fp-kv"><div class="fp-kv-lbl">${esc(t("Latency Breakdown"))}</div><div class="fp-kv-val">${esc(t("Handled at the edge (no backend hop)"))} · <strong>${(Number(r.latency_ms) || 0).toFixed(2)} ms</strong></div></div>`
               }
             </div>
             <div style="margin-top:8px;"><strong>Referer:</strong> <code>${esc(r.referer || "-")}</code></div>

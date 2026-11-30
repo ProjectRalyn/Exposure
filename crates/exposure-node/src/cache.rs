@@ -102,6 +102,14 @@ impl CachedEntry {
     pub fn is_usable_stale(&self, now: Instant) -> bool {
         now >= self.expires_at && now < self.stale_until
     }
+
+    /// True when this entry may still be handed to a client as a fallback even though it is no
+    /// longer fresh (origin error / timeout / mesh dial failure). `lookup()` already prunes
+    /// entries past `stale_until`, so anything it returned is servable — including a *fresh*
+    /// entry that we only went to revalidate because the client asked for revalidation.
+    pub fn is_servable(&self, now: Instant) -> bool {
+        now < self.stale_until
+    }
 }
 
 #[derive(Debug)]
@@ -339,7 +347,12 @@ impl EdgeCache {
         }
         let pragma_no_cache =
             !req_headers.contains_key(header::CACHE_CONTROL) && has_pragma_no_cache(req_headers);
-        let force_revalidate = req_cc.no_cache || pragma_no_cache || req_cc.max_age == Some(0);
+        // `no-cache` / `Pragma: no-cache` mean the client requires validation before reuse.
+        // A bare `Cache-Control: max-age=0` is only a *preference* (RFC 9111 §5.2.1.1) and must
+        // not force an origin round-trip for an object that is still fresh — browsers emit it on
+        // every reload, which previously turned `immutable, max-age=1y` assets into a
+        // per-request mesh + origin revalidation.
+        let force_revalidate = req_cc.no_cache || pragma_no_cache;
 
         let now = Instant::now();
         let (matched_entry, expired_to_prune) = {
@@ -584,10 +597,31 @@ impl EdgeCache {
                 }
             }
         }
-        let Some(ttl_secs) = resolve_ttl_secs(policy, &merged_headers) else {
-            let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
-            st.remove_entry(base_key, &old_entry.vary_signature);
-            return None;
+        // A 304 frequently omits `Cache-Control`/`Expires` (origins and intermediaries often
+        // strip entity headers on NOT_MODIFIED). Never evict a good entry in that case: keep
+        // the previous lifetime and normalise the freshness headers so this cache and
+        // downstream clients agree on it. Only an *explicit* non-cacheable directive evicts.
+        let before_refresh = parse_cache_control(&merged_headers);
+        let ttl_secs = match resolve_ttl_secs(policy, &merged_headers) {
+            Some(ttl) => ttl,
+            None => {
+                if before_refresh.no_store || before_refresh.private || before_refresh.no_cache {
+                    let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
+                    st.remove_entry(base_key, &old_entry.vary_signature);
+                    return None;
+                }
+                let prev_ttl = old_entry
+                    .expires_at
+                    .saturating_duration_since(old_entry.stored_at)
+                    .as_secs();
+                if prev_ttl == 0 {
+                    let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
+                    st.remove_entry(base_key, &old_entry.vary_signature);
+                    return None;
+                }
+                refresh_freshness_headers(&mut merged_headers, prev_ttl);
+                prev_ttl
+            }
         };
         let cc = parse_cache_control(&merged_headers);
         let stale_secs = if cc.must_revalidate || cc.proxy_revalidate {
@@ -827,6 +861,36 @@ fn parse_expires_ttl_secs(headers: &HeaderMap) -> Option<u64> {
         Some(delta as u64)
     } else {
         None
+    }
+}
+
+/// Clamp the freshness headers of a cached response to `ttl_secs` from now.
+///
+/// Used when a `304 Not Modified` confirms the body is unchanged but carries no (or
+/// contradictory) freshness information: the entry keeps its previous lifetime and both this
+/// cache and downstream clients are told the same, explicit expiry.
+fn refresh_freshness_headers(headers: &mut HeaderMap, ttl_secs: u64) {
+    let expires = chrono::Utc::now() + chrono::Duration::seconds(ttl_secs as i64);
+    if let Ok(hv) = HeaderValue::from_str(&expires.to_rfc2822()) {
+        headers.insert(header::EXPIRES, hv);
+    }
+    let cc = parse_cache_control(headers);
+    if cc.s_maxage.is_none() && cc.max_age.is_none() {
+        let existing = headers
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let token = format!("max-age={ttl_secs}");
+        let value = if existing.is_empty() {
+            token
+        } else {
+            format!("{existing}, {token}")
+        };
+        if let Ok(hv) = HeaderValue::from_str(&value) {
+            headers.insert(header::CACHE_CONTROL, hv);
+        }
     }
 }
 
@@ -1395,9 +1459,9 @@ mod tests {
             Bytes::from_static(b"payload")
         ));
 
-        // Client with Cache-Control: max-age=0 triggers Stale for revalidation
+        // Client `no-cache` (or `Pragma: no-cache`) forces validation before reuse.
         let mut reval_req = HeaderMap::new();
-        reval_req.insert(header::CACHE_CONTROL, HeaderValue::from_static("max-age=0"));
+        reval_req.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
         let stale_entry = match cache.lookup(
             &policy,
             "web",
@@ -1436,6 +1500,140 @@ mod tests {
         assert!(matches!(
             cache.lookup(&policy, "web", "https", &Method::GET, "example.com", "/data", &h),
             CacheLookup::Miss { .. }
+        ));
+    }
+
+    /// A bare request `Cache-Control: max-age=0` (what browsers send on reload) is only a
+    /// preference and must not turn a fresh, immutable object into an origin round-trip.
+    /// `no-cache` / `Pragma: no-cache` must still force validation.
+    #[tokio::test]
+    async fn client_max_age_zero_does_not_force_revalidation() {
+        let mut node = NodeCacheConfig::default();
+        node.enabled = true;
+        let policy = EffectiveCachePolicy::resolve(&node, None);
+        let cache = EdgeCache::new(policy.max_memory_bytes, policy.max_entries);
+
+        let h = HeaderMap::new();
+        let mut resp_h = HeaderMap::new();
+        resp_h.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("public, max-age=31536000, immutable"),
+        );
+        let bk = build_base_cache_key("web", "https", "example.com", "/img.jpg", false);
+        assert!(cache.store(
+            &policy,
+            &bk,
+            &h,
+            StatusCode::OK,
+            &resp_h,
+            Bytes::from_static(b"img")
+        ));
+
+        let mut max_age_zero = HeaderMap::new();
+        max_age_zero.insert(header::CACHE_CONTROL, HeaderValue::from_static("max-age=0"));
+        assert!(
+            matches!(
+                cache.lookup(
+                    &policy,
+                    "web",
+                    "https",
+                    &Method::GET,
+                    "example.com",
+                    "/img.jpg",
+                    &max_age_zero
+                ),
+                CacheLookup::Hit { .. }
+            ),
+            "max-age=0 must not bypass a fresh entry"
+        );
+
+        let mut no_cache = HeaderMap::new();
+        no_cache.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        assert!(
+            matches!(
+                cache.lookup(
+                    &policy,
+                    "web",
+                    "https",
+                    &Method::GET,
+                    "example.com",
+                    "/img.jpg",
+                    &no_cache
+                ),
+                CacheLookup::Stale { .. }
+            ),
+            "no-cache must still force validation"
+        );
+
+        let mut pragma = HeaderMap::new();
+        pragma.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+        assert!(matches!(
+            cache.lookup(
+                &policy,
+                "web",
+                "https",
+                &Method::GET,
+                "example.com",
+                "/img.jpg",
+                &pragma
+            ),
+            CacheLookup::Stale { .. }
+        ));
+    }
+
+    /// Origins/intermediaries frequently drop `Cache-Control`/`Expires` on a 304. The entry must
+    /// keep its previous lifetime instead of being evicted (which caused a permanent
+    /// revalidate → refetch → revalidate cycle for otherwise immutable assets).
+    #[tokio::test]
+    async fn revalidate_304_without_freshness_keeps_previous_lifetime() {
+        let mut node = NodeCacheConfig::default();
+        node.enabled = true;
+        node.stale_if_error_secs = 30;
+        let policy = EffectiveCachePolicy::resolve(&node, None);
+        let cache = EdgeCache::new(policy.max_memory_bytes, policy.max_entries);
+
+        let h = HeaderMap::new();
+        let now = chrono::Utc::now();
+        let mut resp_h = HeaderMap::new();
+        resp_h.insert(
+            header::DATE,
+            HeaderValue::from_str(&now.to_rfc2822()).unwrap(),
+        );
+        resp_h.insert(
+            header::EXPIRES,
+            HeaderValue::from_str(&(now + chrono::Duration::seconds(120)).to_rfc2822()).unwrap(),
+        );
+        let bk = build_base_cache_key("web", "https", "example.com", "/x", false);
+        assert!(cache.store(
+            &policy,
+            &bk,
+            &h,
+            StatusCode::OK,
+            &resp_h,
+            Bytes::from_static(b"body")
+        ));
+        let entry = match cache.lookup(&policy, "web", "https", &Method::GET, "example.com", "/x", &h)
+        {
+            CacheLookup::Hit { entry, .. } => entry,
+            other => panic!("expected Hit, got {other:?}"),
+        };
+
+        // 304 with only a *later* `Date`: the merged absolute `Expires` is already in the past,
+        // so no explicit lifetime can be derived from it.
+        let mut h304 = HeaderMap::new();
+        h304.insert(
+            header::DATE,
+            HeaderValue::from_str(&(now + chrono::Duration::seconds(600)).to_rfc2822()).unwrap(),
+        );
+        let refreshed = cache
+            .revalidate_304(&policy, &bk, &entry, &h304)
+            .expect("304 without freshness headers must keep the previous lifetime");
+        assert!(refreshed.is_fresh(Instant::now()));
+        assert_eq!(&refreshed.body[..], b"body");
+        // The refreshed entry advertises explicit freshness again, so the *next* lookup is a HIT.
+        assert!(matches!(
+            cache.lookup(&policy, "web", "https", &Method::GET, "example.com", "/x", &h),
+            CacheLookup::Hit { .. }
         ));
     }
 }

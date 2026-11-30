@@ -200,6 +200,7 @@ export function createOverviewView({ api, store, navigate, getTimeRangeParams })
     renderAreaLineChart(el("ov-latency-chart"), {
       labels,
       unit: "ms",
+      logScale: true,
       series: [
         { name: "p99", color: tc.danger, values: ts.map((b) => b.p99_ms), dashed: true },
         { name: "p95", color: tc.warn, values: ts.map((b) => b.p95_ms) },

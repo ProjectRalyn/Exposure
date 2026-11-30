@@ -152,7 +152,7 @@ function smoothPath(pts) {
  */
 export function renderAreaLineChart(
   container,
-  { labels = [], series = [], unit = "", height = 220, emptyText = "No telemetry data yet" }
+  { labels = [], series = [], unit = "", height = 220, emptyText = "No telemetry data yet", logScale = false }
 ) {
   if (!container) return;
   if (!labels.length || !series.length || series.every((s) => s.values.length === 0)) {
@@ -170,36 +170,65 @@ export function renderAreaLineChart(
   const plotH = H - padT - padB;
 
   let rawMax = 1;
+  let rawMinPos = Infinity;
   for (const s of series) {
     for (const v of s.values) {
       const fv = finiteVal(v);
       if (fv > rawMax) rawMax = fv;
+      if (fv > 0 && fv < rawMinPos) rawMinPos = fv;
     }
   }
-  const { yMax, step } = niceScale(rawMax, 4);
-  const ticks = Math.max(1, Math.round(yMax / step));
+  // Latency percentiles routinely span 2-3 orders of magnitude (p50 ≈ 3 ms, p99 ≈ 4 s).
+  // On a linear axis the interesting low percentiles collapse onto the baseline, so those
+  // charts opt into a logarithmic axis with 1/2/5 × 10^n grid lines. Sparse (1-2 bucket) bar
+  // charts keep a linear axis: with a single sample a log scale would stretch one bar oddly.
+  const useLog = logScale === true && labels.length > 2 && Number.isFinite(rawMinPos) && rawMax > 0;
+  let yMax = 1;
+  let step = 1;
+  let tickValues = [];
+  if (useLog) {
+    const lg = logScaleInfo(rawMinPos, rawMax);
+    yMax = lg.yMax;
+    tickValues = lg.ticks;
+  } else {
+    const ns = niceScale(rawMax, 4);
+    yMax = ns.yMax;
+    step = ns.step;
+    const count = Math.max(1, Math.round(yMax / step));
+    for (let t = 0; t <= count; t++) tickValues.push(step * t);
+  }
+  const logFloor = useLog ? tickValues[0] : 0;
 
   const isSparse = labels.length <= 2;
   const xAt = (i) =>
     isSparse
       ? padL + ((i + 0.5) / labels.length) * plotW
       : padL + (i / (labels.length - 1)) * plotW;
-  const yAt = (v) => padT + plotH - (finiteVal(v) / yMax) * plotH;
+  const yAt = (v) => {
+    const fv = finiteVal(v);
+    if (useLog) {
+      const lo = Math.log10(Math.max(logFloor, 1e-6));
+      const hi = Math.log10(yMax);
+      const clamped = Math.max(fv, logFloor, 1e-6);
+      return padT + plotH - ((Math.log10(clamped) - lo) / Math.max(hi - lo, 1e-6)) * plotH;
+    }
+    return padT + plotH - (fv / yMax) * plotH;
+  };
 
   const uid = `cg_${Math.random().toString(36).slice(2, 8)}`;
 
   let defs = "";
   let gridSvg = "";
-  for (let t = 0; t <= ticks; t++) {
-    const val = step * t;
+  for (const val of tickValues) {
     const y = yAt(val);
     gridSvg += `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}" class="chart-grid" />`;
-    const lbl =
-      unit === "ms"
+    const lbl = useLog
+      ? fmtAxisValue(val, unit)
+      : unit === "ms"
         ? `${val.toFixed(step < 1 ? 1 : 0)}`
         : unit === "bytes"
-        ? formatBytes(val)
-        : formatCompact(val);
+          ? formatBytes(val)
+          : formatCompact(val);
     gridSvg += `<text x="${padL - 8}" y="${(y + 3.5).toFixed(1)}" text-anchor="end" class="chart-axis-text">${esc(lbl)}</text>`;
   }
 
@@ -270,12 +299,13 @@ export function renderAreaLineChart(
     });
   }
 
-  const legendHtml = series
-    .map(
-      (s) =>
-        `<span class="chart-legend-item"><i style="background:${safeColor(s.color)}"></i>${esc(s.name)}</span>`
-    )
-    .join("");
+  const legendHtml =
+    series
+      .map(
+        (s) =>
+          `<span class="chart-legend-item"><i style="background:${safeColor(s.color)}"></i>${esc(s.name)}</span>`
+      )
+      .join("") + (useLog ? `<span class="chart-legend-item muted-sm">log scale</span>` : "");
 
   container.innerHTML = `
     <div class="chart-legend">${legendHtml}</div>
@@ -358,6 +388,51 @@ function niceScale(maxVal, targetTicks = 4) {
   const step = mult * exp;
   const yMax = Math.ceil(raw / step) * step;
   return { yMax: Math.max(yMax, step), step };
+}
+
+/**
+ * Build a logarithmic axis covering `[minPositive, maxVal]` with 1/2/5 × 10^n grid lines.
+ * Bounds snap to the nearest ladder value so a 14 s p99 does not stretch the axis to 100 s.
+ * Falls back to a power-of-ten-only ladder when the 1/2/5 ladder would be too dense.
+ */
+function logScaleInfo(minPositive, maxVal) {
+  const lo = Math.max(minPositive, 1e-3);
+  const hi = Math.max(maxVal, lo);
+  const ladder = [];
+  for (let e = Math.floor(Math.log10(lo)) - 1; e <= Math.ceil(Math.log10(hi)) + 1; e++) {
+    for (const m of [1, 2, 5]) {
+      ladder.push(Number((m * Math.pow(10, e)).toPrecision(6)));
+    }
+  }
+  ladder.sort((a, b) => a - b);
+
+  let yMin = ladder[0];
+  for (const v of ladder) if (v <= lo) yMin = v;
+  let yMax = ladder[ladder.length - 1];
+  for (const v of ladder) {
+    if (v >= hi) {
+      yMax = v;
+      break;
+    }
+  }
+  if (!(yMax > yMin)) yMax = yMin * 10;
+
+  const inRange = ladder.filter((v) => v >= yMin && v <= yMax);
+  let ticks = [...new Set(inRange)];
+  if (ticks.length > 7) ticks = ticks.filter((v) => String(v).match(/^[125]0*$/));
+  if (ticks.length > 7) ticks = ticks.filter((_, i) => i % 2 === 0);
+  if (ticks.length < 2) ticks = [yMin, yMax];
+  return { yMax, ticks };
+}
+
+/** Axis tick label formatter shared by linear/log axes. */
+function fmtAxisValue(val, unit) {
+  if (unit === "bytes") return formatBytes(val);
+  if (unit === "ms") {
+    if (val >= 1) return Number.isInteger(val) ? val.toFixed(0) : val.toFixed(1);
+    return String(Number(val.toFixed(3)));
+  }
+  return formatCompact(val);
 }
 
 /**

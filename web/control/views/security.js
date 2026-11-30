@@ -1707,7 +1707,11 @@ export function createSecurityView({ api, store }) {
             <label><span>${esc(t("Max Age (days)"))}</span><input id="sd-ab-age" type="number" min="1" max="365" value="${ab.max_age_days ?? 90}" /></label>
             <label><span>${esc(t("Cache TTL (s)"))}</span><input id="sd-ab-ttl" type="number" min="300" max="86400" value="${ab.cache_ttl_secs ?? 21600}" /></label>
             <label><span>${esc(t("Daily Quota Cap / Node"))}</span><input id="sd-ab-cap" type="number" min="10" value="${ab.max_daily_lookups ?? 900}" /></label>
+            <label><span>${esc(t("Lookup Wait (ms)"))}</span><input id="sd-ab-wait" type="number" min="0" max="2000" value="${ab.lookup_wait_ms ?? 0}" /></label>
           </div>
+          <p class="muted-sm" style="margin:6px 0 0;">
+            ${esc(t("First-seen IPs are looked up in the background. Raise \"Lookup Wait\" only if the API answers faster than this budget — otherwise every cold request pays the full wait before falling back."))}
+          </p>
           <div class="tri-stack" style="margin-top:10px;">
             ${renderBinSlider({ attrName: "data-sd-abrep-bin", attrVal: "report_enabled", label: t("Report Confirmed Attackers to AbuseIPDB"), sub: t("Off by default. Only honeypot-verified exploits that produced a new ban are submitted — at most one per IP per 24h, per AbuseIPDB's 15-minute per-IP rule"), val: ab.report_enabled })}
           </div>
@@ -1760,6 +1764,7 @@ export function createSecurityView({ api, store }) {
     el("sd-ab-age")?.addEventListener("input", (ev) => store.mutate((s) => { ensureAb(s).max_age_days = parseNum(ev.target.value, 90, 1, 365); }, false));
     el("sd-ab-ttl")?.addEventListener("input", (ev) => store.mutate((s) => { ensureAb(s).cache_ttl_secs = parseNum(ev.target.value, 21600, 300, 86400); }, false));
     el("sd-ab-cap")?.addEventListener("input", (ev) => store.mutate((s) => { ensureAb(s).max_daily_lookups = parseNum(ev.target.value, 900, 10); }, false));
+    el("sd-ab-wait")?.addEventListener("input", (ev) => store.mutate((s) => { ensureAb(s).lookup_wait_ms = parseNum(ev.target.value, 0, 0, 2000); }, false));
     wireBinSliders(container, "data-sd-abrep-bin", (f, v) => store.mutate((s) => { ensureAb(s)[f] = v; }, false));
     el("sd-abrep-q")?.addEventListener("input", (ev) => store.mutate((s) => { ensureAb(s).report_daily_quota = parseNum(ev.target.value, 100, 1, 1000); }, false));
     el("sd-abrep-lvl")?.addEventListener("input", (ev) => store.mutate((s) => { ensureAb(s).report_min_offense_level = parseNum(ev.target.value, 1, 1, 8); }, false));

@@ -836,7 +836,7 @@ export function createServicesView({ store, navigate }) {
         }
         // Prune empty per-ingress overrides
         for (const [k, ov] of Object.entries(draft.ingress.overrides)) {
-          if (!ov.guard && !ov.bucket && !ov.antibot && !ov.waf && !(ov.source_cidrs || []).length && ov.intercept_errors == null && ov.js_fp_beacon == null) {
+          if (!ov.guard && !ov.bucket && !ov.antibot && !ov.waf && !ov.qos && !ov.cache && !(ov.source_cidrs || []).length && ov.intercept_errors == null && ov.js_fp_beacon == null) {
             delete draft.ingress.overrides[k];
           }
         }

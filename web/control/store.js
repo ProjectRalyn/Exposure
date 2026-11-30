@@ -44,6 +44,7 @@ export const GEO_RULE_ACTIONS = ["allow", "off", "monitor", "challenge", "block"
 
 export function defaultGeoIpConfig() {
   return {
+    inherit: true,
     enabled: true,
     auto_update: true,
     update_interval_hours: 168,
@@ -62,6 +63,7 @@ export function normalizeGeoIpConfig(raw) {
     return t ? t : null;
   };
   return {
+    inherit: Boolean(s.inherit ?? b.inherit),
     enabled: Boolean(s.enabled ?? b.enabled),
     auto_update: Boolean(s.auto_update ?? b.auto_update),
     update_interval_hours: Number.isFinite(hours)
@@ -131,8 +133,10 @@ export function defaultWafConfig() {
 
 export function defaultAbuseIpDbConfig() {
   return {
+    inherit: true,
     enabled: false,
     api_key: "",
+    lookup_wait_ms: 0,
     max_age_days: 90,
     challenge_threshold: 25,
     block_threshold: 75,
@@ -153,8 +157,10 @@ export function normalizeAbuseIpDbConfig(raw) {
     ? s.high_risk_action
     : b.high_risk_action;
   return {
+    inherit: Boolean(s.inherit ?? b.inherit),
     enabled: Boolean(s.enabled ?? b.enabled),
     api_key: String(s.api_key ?? b.api_key).trim(),
+    lookup_wait_ms: Math.min(2000, Math.max(0, Number(s.lookup_wait_ms ?? b.lookup_wait_ms) || 0)),
     max_age_days: Math.min(365, Math.max(1, Number(s.max_age_days ?? b.max_age_days) || b.max_age_days)),
     challenge_threshold: Math.min(100, Math.max(0, Number(s.challenge_threshold ?? b.challenge_threshold) || 0)),
     block_threshold: Math.min(100, Math.max(0, Number(s.block_threshold ?? b.block_threshold) || 0)),
@@ -172,6 +178,7 @@ export function normalizeAbuseIpDbConfig(raw) {
 
 export function defaultCrsUpdateConfig() {
   return {
+    inherit: true,
     auto_update: true,
     update_interval_hours: 24,
     paranoia_level: 1,
@@ -183,6 +190,7 @@ export function normalizeCrsUpdateConfig(raw) {
   const b = defaultCrsUpdateConfig();
   const s = raw && typeof raw === "object" ? raw : {};
   return {
+    inherit: Boolean(s.inherit ?? b.inherit),
     auto_update: Boolean(s.auto_update ?? b.auto_update),
     update_interval_hours: Math.min(720, Math.max(1, Number(s.update_interval_hours ?? b.update_interval_hours) || b.update_interval_hours)),
     paranoia_level: Math.min(4, Math.max(1, Number(s.paranoia_level ?? b.paranoia_level) || b.paranoia_level)),
@@ -194,6 +202,7 @@ export function normalizeCrsUpdateConfig(raw) {
 
 export function defaultAutoBanConfig() {
   return {
+    inherit: true,
     enabled: true,
     ban_ttl_secs: 1800,
     max_ban_ttl_secs: 86400,
@@ -209,6 +218,7 @@ export function normalizeAutoBanConfig(raw) {
   const ttl = Math.min(86400, Math.max(60, Number(s.ban_ttl_secs ?? b.ban_ttl_secs) || b.ban_ttl_secs));
   const maxTtl = Math.min(7 * 86400, Math.max(ttl, Number(s.max_ban_ttl_secs ?? b.max_ban_ttl_secs) || b.max_ban_ttl_secs));
   return {
+    inherit: Boolean(s.inherit ?? b.inherit),
     enabled: Boolean(s.enabled ?? b.enabled),
     ban_ttl_secs: ttl,
     max_ban_ttl_secs: maxTtl,
@@ -220,6 +230,7 @@ export function normalizeAutoBanConfig(raw) {
 
 export function defaultEvilpotConfig() {
   return {
+    inherit: true,
     rotation_interval_secs: 300,
     persona_slots: 16,
     max_tarpit_connections: 256,
@@ -236,6 +247,7 @@ export function normalizeEvilpotConfig(raw) {
   const b = defaultEvilpotConfig();
   const s = raw && typeof raw === "object" ? raw : {};
   return {
+    inherit: Boolean(s.inherit ?? b.inherit),
     rotation_interval_secs: Math.max(60, Number(s.rotation_interval_secs ?? b.rotation_interval_secs) || b.rotation_interval_secs),
     persona_slots: Math.min(32, Math.max(1, Number(s.persona_slots ?? b.persona_slots) || b.persona_slots)),
     max_tarpit_connections: Math.min(256, Math.max(1, Number(s.max_tarpit_connections ?? b.max_tarpit_connections) || b.max_tarpit_connections)),
@@ -291,6 +303,7 @@ export function normalizeWafConfig(raw) {
 
 export function defaultNodeCacheConfig() {
   return {
+    inherit: true,
     enabled: false,
     max_memory_bytes: 64 * 1024 * 1024,
     max_object_bytes: 4 * 1024 * 1024,
@@ -308,6 +321,7 @@ export function normalizeNodeCacheConfig(raw) {
   const b = defaultNodeCacheConfig();
   const s = raw && typeof raw === "object" ? raw : {};
   return {
+    inherit: Boolean(s.inherit ?? b.inherit),
     enabled: Boolean(s.enabled ?? b.enabled),
     max_memory_bytes: Number(s.max_memory_bytes ?? b.max_memory_bytes) || b.max_memory_bytes,
     max_object_bytes: Number(s.max_object_bytes ?? b.max_object_bytes) || b.max_object_bytes,
@@ -566,9 +580,11 @@ export function normalizeServiceSpec(raw) {
       bucket: ov?.bucket || null,
       antibot: ov?.antibot || null,
       waf: ov?.waf || null,
+      qos: ["low", "normal", "high", "critical"].includes(ov?.qos) ? ov.qos : null,
       source_cidrs: Array.isArray(ov?.source_cidrs) ? ov.source_cidrs.map(String).filter(Boolean) : [],
       intercept_errors: normalizeTri(ov?.intercept_errors),
       js_fp_beacon: normalizeTri(ov?.js_fp_beacon),
+      cache: normalizeRuleCacheConfig(ov?.cache),
     };
   }
   const rawPinned = sanitizeRecord(src.routing?.pinned_paths);
@@ -715,12 +731,14 @@ export function normalizeNode(n) {
         match: r.match || {},
         service_tag: r.service_tag || "",
         next_peer: r.next_peer || "",
+        qos: ["low", "normal", "high", "critical"].includes(r.qos) ? r.qos : "normal",
         guard: r.guard || null,
         bucket: r.bucket || null,
         antibot: r.antibot || null,
         waf: r.waf || null,
         intercept_errors: normalizeTri(r.intercept_errors),
         js_fp_beacon: normalizeTri(r.js_fp_beacon),
+        cache: normalizeRuleCacheConfig(r.cache),
       }))
     : [];
   const rawGuards = sanitizeRecord(out.ingress.guards);
