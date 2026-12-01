@@ -64,7 +64,6 @@ export function createOverviewView({ api, store, navigate, getTimeRangeParams })
         <div class="panel">
           <div class="panel-header">
             <h3>${esc(t("Latency Percentiles (ms)"))}</h3>
-            <span class="muted-sm">${esc(t("Merged histogram quantiles"))}</span>
           </div>
           <div id="ov-latency-chart" class="chart-box"></div>
         </div>

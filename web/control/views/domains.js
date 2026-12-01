@@ -422,10 +422,6 @@ export function createDomainsView({ api, store }) {
                 <h3 style="margin-bottom:4px;">${esc(dom)}</h3>
                 <div class="tag-list">
                   <span class="pill">${esc(cfg.provider || "(no provider)")} · ${esc(provType || "?")}</span>
-                  ${caps.supports_lines ? `<span class="pill ok">${esc(t("Split Lines Supported"))}</span>` : ""}
-                  ${caps.supports_proxied ? `<span class="pill info">${esc(t("Cloudflare Proxy"))}</span>` : ""}
-                  ${caps.supports_status_toggle ? `<span class="pill">${esc(t("Record Enable/Pause"))}</span>` : ""}
-                  ${!caps.supports_remote_edit ? `<span class="pill">${esc(t("Declarative Sync Only"))}</span>` : ""}
                 </div>
               </div>
               <div class="btn-row">
@@ -479,7 +475,6 @@ export function createDomainsView({ api, store }) {
             <div class="panel-header">
               <div>
                 <h3>${esc(t("Live Remote Exposure Records (A / AAAA / CNAME)"))}</h3>
-                <div class="muted-sm">${esc(t("Fetched directly from DNS provider via Primary Maintainer. Strictly scoped to A, AAAA, and CNAME records for this domain."))}</div>
               </div>
               <div class="btn-row">
                 ${
@@ -871,7 +866,6 @@ export function createDomainsView({ api, store }) {
 
     container.innerHTML = `
       <div class="panel">
-        <div class="panel-header"><h3>${esc(t("Live Certificate Status (Maintainer Telemetry)"))}</h3></div>
         <div class="certs-grid">${liveCardsHtml}</div>
       </div>
 
@@ -901,7 +895,7 @@ export function createDomainsView({ api, store }) {
                 </label>
               </div>
               <div style="display:flex;flex-direction:column;gap:10px;">
-                ${ordersHtml || '<div class="muted-sm">No ACME orders yet (note: Services with Auto-TLS enabled auto-generate orders at compile time).</div>'}
+                ${ordersHtml || '<div class="muted-sm">No ACME orders yet</div>'}
               </div>`
         }
       </div>

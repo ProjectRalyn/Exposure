@@ -1087,12 +1087,10 @@ export function createSecurityView({ api, store }) {
         <div class="kpi">
           <div class="kpi-label">${esc(t("Active Rules"))}</div>
           <div class="kpi-val">${Math.max(0, allRules.length - disabledSet.size)} / ${allRules.length}</div>
-          <div class="kpi-sub">${esc(t("Pure OWASP CRS Linear-Time Engine"))}</div>
         </div>
         <div class="kpi">
           <div class="kpi-label">${esc(t("PCRE-only Skipped"))}</div>
           <div class="kpi-val">${meta.skipped_pcre ?? 0}</div>
-          <div class="kpi-sub">Linear-time ReDoS-safe Rust regex</div>
         </div>
         <div class="kpi">
           <div class="kpi-label">${esc(t("Last Synced"))}</div>
@@ -1115,7 +1113,6 @@ export function createSecurityView({ api, store }) {
             </select>
           </label>
         </div>
-        <div class="muted-sm" style="margin-top:8px;">${esc(t("Toggling rules updates cluster CRS defaults in draft — deploy to push changes to Ingress nodes."))}</div>
       </div>
 
       <div class="panel">
@@ -1413,14 +1410,14 @@ export function createSecurityView({ api, store }) {
 
     container.innerHTML = `
       <div class="kpi-grid" style="margin-bottom:14px;">
-        <div class="kpi"><div class="kpi-label">${esc(t("Nodes Loaded"))}</div><div class="kpi-val">${esc(sum.loaded_nodes)} / ${esc(sum.total_ingress_nodes)}</div><div class="kpi-sub">CC0 IP-to-Country DB</div></div>
-        <div class="kpi"><div class="kpi-label">IPv4 Ranges</div><div class="kpi-val">${esc((sum.max_ipv4_ranges || 0).toLocaleString())}</div><div class="kpi-sub">O(log N) binary search</div></div>
-        <div class="kpi"><div class="kpi-label">IPv6 Ranges</div><div class="kpi-val">${esc((sum.max_ipv6_ranges || 0).toLocaleString())}</div><div class="kpi-sub">Dual-stack lookup</div></div>
-        <div class="kpi"><div class="kpi-label">${esc(t("Telemetry Updated"))}</div><div class="kpi-val" style="font-size:15px;">${geoipData?.last_pulled_at ? esc(formatDateTime(geoipData.last_pulled_at)) : (geoipLoading ? "…" : "—")}</div><div class="kpi-sub">${esc(t("Persisted geoip.bin disk cache"))}</div></div>
+        <div class="kpi"><div class="kpi-label">${esc(t("Nodes Loaded"))}</div><div class="kpi-val">${esc(sum.loaded_nodes)} / ${esc(sum.total_ingress_nodes)}</div></div>
+        <div class="kpi"><div class="kpi-label">IPv4 Ranges</div><div class="kpi-val">${esc((sum.max_ipv4_ranges || 0).toLocaleString())}</div></div>
+        <div class="kpi"><div class="kpi-label">IPv6 Ranges</div><div class="kpi-val">${esc((sum.max_ipv6_ranges || 0).toLocaleString())}</div></div>
+        <div class="kpi"><div class="kpi-label">${esc(t("Telemetry Updated"))}</div><div class="kpi-val" style="font-size:15px;">${geoipData?.last_pulled_at ? esc(formatDateTime(geoipData.last_pulled_at)) : (geoipLoading ? "…" : "—")}</div></div>
       </div>
 
       <div class="panel" style="margin-bottom:14px;">
-        <div class="panel-header"><h3>${esc(t("Cluster GeoIP Auto-Pull Settings (CC0 Free DB)"))}</h3><span class="muted-sm">${esc(t("Toggling rules updates cluster CRS defaults in draft — deploy to push changes to Ingress nodes."))}</span></div>
+        <div class="panel-header"><h3>${esc(t("Cluster GeoIP Auto-Pull Settings (CC0 Free DB)"))}</h3></div>
         <div class="tri-stack" style="margin-bottom:10px;">
           ${renderBinSlider({ attrName: "data-geoip-bin", attrVal: "enabled", label: t("Enable Local GeoIP Engine on Ingress Nodes"), val: gcfg.enabled !== false })}
           ${renderBinSlider({ attrName: "data-geoip-bin", attrVal: "auto_update", label: t("Background Auto-Update"), val: gcfg.auto_update !== false })}
@@ -1598,7 +1595,6 @@ export function createSecurityView({ api, store }) {
     container.innerHTML = `
       <div class="page-editor-grid">
         <div class="panel" style="display:flex;flex-direction:column;gap:12px;margin-bottom:0;">
-          <p style="margin:0;font-size:12px;color:var(--muted);">${esc(t("Each node reads these single-file HTML pages from its own filesystem when the config is applied. Leave empty for the built-in page; a missing or unreadable file falls back to it with a warning."))}</p>
           <label><span>${esc(t("Custom Intercept Error Page (single-file HTML path)"))}</span>
             <input id="pg-err-path" type="text" spellcheck="false" placeholder="/etc/exposure/pages/error.html" value="${esc(pages.error || "")}" />
           </label>
@@ -1709,9 +1705,6 @@ export function createSecurityView({ api, store }) {
             <label><span>${esc(t("Daily Quota Cap / Node"))}</span><input id="sd-ab-cap" type="number" min="10" value="${ab.max_daily_lookups ?? 900}" /></label>
             <label><span>${esc(t("Lookup Wait (ms)"))}</span><input id="sd-ab-wait" type="number" min="0" max="2000" value="${ab.lookup_wait_ms ?? 0}" /></label>
           </div>
-          <p class="muted-sm" style="margin:6px 0 0;">
-            ${esc(t("First-seen IPs are looked up in the background. Raise \"Lookup Wait\" only if the API answers faster than this budget — otherwise every cold request pays the full wait before falling back."))}
-          </p>
           <div class="tri-stack" style="margin-top:10px;">
             ${renderBinSlider({ attrName: "data-sd-abrep-bin", attrVal: "report_enabled", label: t("Report Confirmed Attackers to AbuseIPDB"), sub: t("Off by default. Only honeypot-verified exploits that produced a new ban are submitted — at most one per IP per 24h, per AbuseIPDB's 15-minute per-IP rule"), val: ab.report_enabled })}
           </div>
@@ -1741,12 +1734,6 @@ export function createSecurityView({ api, store }) {
             <label><span>${esc(t("Identical-Payload Decoy Hits"))}</span><input id="sd-ep-decoys" type="number" min="0" max="100" value="${ep.identical_payload_decoy_hits ?? 1}" /></label>
             <label><span>${esc(t("Distinct Attacks Before Escalation"))}</span><input id="sd-ep-distinct" type="number" min="2" max="64" value="${ep.multi_step_min_distinct_requests ?? 2}" /></label>
           </div>
-          <p class="muted-sm" style="margin:6px 0 0;">
-            ${esc(t("How many times the exact same blocked payload (same IP + same signature) still gets the fake decoy. After that, every repeated submission returns a real 403 with the Ray ID, so a user who tripped a false positive can quote it to an administrator. Different payloads are unaffected and still reach the honeypot and auto-ban."))}
-          </p>
-          <p class="muted-sm" style="margin:6px 0 0;">
-            ${esc(t("How many different attack requests (different payload, path or method) one client must submit before Evilpot escalates its session to multi-step exploitation and Exposure bans it. Identical retries never count; minimum 2."))}
-          </p>
         </div>
       </div>
     `;
@@ -1823,13 +1810,7 @@ export function createSecurityView({ api, store }) {
       <div class="defaults-grid">
         <div class="panel" style="margin-bottom:0;grid-column:1 / -1;">
           <div class="panel-header"><h3>${esc(t("IP Exemption List"))}</h3></div>
-          <p class="muted-sm" style="margin:0 0 8px;">
-            ${esc(t("Exact IPs or CIDRs, one per line. This is not a honeypot-only setting: it applies to the whole ingress pipeline, so exempt clients skip WAF / OWASP CRS inspection, Evilpot honeypot diversion, antibot & GeoIP challenges, bucket rate limiting, auto-ban and AbuseIPDB lookup/reporting — only ordinary traffic logs are kept."))}
-          </p>
           <textarea id="sd-exempt-ips" rows="8" spellcheck="false" placeholder="203.0.113.7&#10;10.0.0.0/8&#10;2001:db8::/32">${esc((ig.exempt_ips || []).join("\n"))}</textarea>
-          <p class="muted-sm" style="margin:8px 0 0;">
-            ${esc(t("Built-in /cdn-cgi/ endpoints (PoW page, fp.js beacon, fp-report) are still served to exempt clients — they are edge-only assets and are never proxied to an origin."))}
-          </p>
           <p class="muted-sm" style="margin:8px 0 0;">
             ${esc(t("Warning: an address here is never intercepted, even if it is actively attacking. Only add ranges you control."))}
           </p>
@@ -1990,9 +1971,6 @@ export function createSecurityView({ api, store }) {
     container.innerHTML = `
       <div class="panel" style="margin-bottom:14px;">
         <div class="panel-header"><h3>${esc(t("Automatic Ban Policy"))}</h3></div>
-        <p class="muted-sm" style="margin:0 0 10px;">
-          ${esc(t("Applies to every Ingress node. Offending clients are banned after confirm_hits blocked requests; the ban TTL grows with the offense level up to the maximum. Changes are written to the topology draft and take effect after Push."))}
-        </p>
         <div class="fp-search-bar" style="align-items:end;">
           <label><span>${esc(t("Initial Ban TTL (minutes)"))}</span>
             <input id="ab-policy-ttl-min" type="number" min="1" max="1440" step="1" value="${esc(autoBanTtlMinutes(ab))}" />
@@ -2007,7 +1985,7 @@ export function createSecurityView({ api, store }) {
         <div style="margin-top:10px;">
           ${renderBinSlider({ attrName: "data-ban-policy-bin", attrVal: "enabled", label: t("Enable Automatic Banning"), val: ab.enabled !== false })}
           ${renderBinSlider({ attrName: "data-ban-policy-bin", attrVal: "ban_fingerprints", label: t("Ban Attacker Fingerprints (JS / TLS+UA)"), val: ab.ban_fingerprints !== false })}
-          ${renderBinSlider({ attrName: "data-ban-policy-bin", attrVal: "drop_at_tcp", label: t("Drop Banned IPs at TCP Accept"), val: ab.drop_at_tcp !== false })}
+          ${renderBinSlider({ attrName: "data-ban-policy-bin", attrVal: "drop_at_tcp", label: "TCP Drop", val: ab.drop_at_tcp !== false })}
         </div>
       </div>
 
@@ -2039,13 +2017,10 @@ export function createSecurityView({ api, store }) {
           </label>
           <button type="button" id="btn-ban-submit" class="btn sm primary" ${bansBusy ? "disabled" : ""}>${esc(t("Ban"))}</button>
         </div>
-        <p class="muted-sm" style="margin:8px 0 0;">
-          ${esc(t("Manual bans are signed by Control and applied immediately on the selected Ingress node(s). IP bans are enforced at TCP accept; fingerprint bans require auto_ban.ban_fingerprints to be enabled."))}
-        </p>
       </div>
 
       <div class="kpi-grid" style="margin-bottom:14px;">
-        <div class="kpi"><div class="kpi-label">${esc(t("Active IP Bans"))}</div><div class="kpi-val">${esc(sum.active_ip_bans ?? 0)}</div><div class="kpi-sub">${esc(t("Dropped at TCP accept"))}</div></div>
+        <div class="kpi"><div class="kpi-label">${esc(t("Active IP Bans"))}</div><div class="kpi-val">${esc(sum.active_ip_bans ?? 0)}</div></div>
         <div class="kpi"><div class="kpi-label">${esc(t("Active FP Bans"))}</div><div class="kpi-val">${esc(sum.active_fp_bans ?? 0)}</div><div class="kpi-sub">${esc(t("JS / composite fingerprints"))}</div></div>
         <div class="kpi"><div class="kpi-label">${esc(t("Total Bans"))}</div><div class="kpi-val">${esc(sum.total_bans ?? bansData?.total_matched ?? 0)}</div><div class="kpi-sub">${esc(t("Expired {e} · Unbanned {u}", { e: sum.expired_bans ?? 0, u: sum.unbanned_bans ?? 0 }))}</div></div>
         <div class="kpi"><div class="kpi-label">${esc(t("Blocked Hits"))}</div><div class="kpi-val">${esc((sum.total_hits_blocked ?? 0).toLocaleString())}</div><div class="kpi-sub">${esc(bansData?.last_pulled_at ? t("Updated {t}", { t: formatDateTime(bansData.last_pulled_at) }) : t("No telemetry yet"))}</div></div>

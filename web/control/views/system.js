@@ -174,8 +174,8 @@ export function createSystemView({ api, store }) {
             ${renderBinSlider({ attrName: "data-sd-ll-bin", attrVal: "allow_tunnel", label: "Allow Reverse Tunnels", val: ll.allow_tunnel })}
             ${renderBinSlider({ attrName: "data-sd-ll-bin", attrVal: "allow_bootstrap", label: "Allow Bootstrap Onboarding", val: ll.allow_bootstrap })}
             ${renderBinSlider({ attrName: "data-sd-log-bin", attrVal: "store_raw_ip", label: "Store Raw Client IP in Fingerprints & Logs", val: Boolean(gl.store_raw_ip) })}
-            ${renderBinSlider({ attrName: "data-sd-logp-bin", attrVal: "enabled", label: t("Enable Log DoS Protection"), sub: t("Token-bucket rate limit, byte ceiling & duplicate flood folding (metrics stay 100% exact)"), val: prot.enabled })}
-            ${renderBinSlider({ attrName: "data-sd-logp-bin", attrVal: "log_query_string", label: t("Log Redacted URL Query Strings"), sub: t("Records sanitized URL ?query parameters while auto-redacting secret keys (token, password, key, auth)"), val: prot.log_query_string })}
+            ${renderBinSlider({ attrName: "data-sd-logp-bin", attrVal: "enabled", label: t("Enable Log DoS Protection"), val: prot.enabled })}
+            ${renderBinSlider({ attrName: "data-sd-logp-bin", attrVal: "log_query_string", label: t("Log Redacted URL Query Strings"), val: prot.log_query_string })}
             ${renderBinSlider({ attrName: "data-sd-logp-bin", attrVal: "access_log_stdout", label: t("Emit Stdout Access Logs"), val: prot.access_log_stdout })}
           </div>
           <div class="inspector-row" style="margin-top:8px;">
@@ -355,7 +355,6 @@ export function createSystemView({ api, store }) {
       <div class="panel">
         <div class="panel-header">
           <h3>Maintainer Storage &amp; Retention</h3>
-          <span class="muted-sm">Hot-reloaded to every Maintainer via a signed topology release</span>
         </div>
         <div class="table-scroll" style="margin-bottom:12px;">
           <table class="table">
@@ -574,7 +573,7 @@ export function createSystemView({ api, store }) {
         const rev = btn.dataset.relRb;
         openModal({
           title: `Rollback to ${rev}`,
-          bodyHtml: `<p>Create a new forward release that reverts the cluster to <span class="rev-badge">${esc(rev)}</span>?</p><p class="muted-sm">This pushes a brand-new globally-signed release to every node.</p>`,
+          bodyHtml: `<p>Create a new forward release that reverts the cluster to <span class="rev-badge">${esc(rev)}</span>?</p>`,
           actions: [
             { label: t("Cancel"), cls: "ghost" },
             {
@@ -606,7 +605,6 @@ export function createSystemView({ api, store }) {
         <div class="panel-header">
           <div>
             <h3>${esc(t("YAML Source"))}</h3>
-            <div class="muted-sm">${esc(t("Advanced raw TopologySpec YAML editor. Changes here sync with all visual tabs when applied."))}</div>
           </div>
           <div class="btn-row">
             <button type="button" id="btn-yaml-sync-from-draft" class="btn sm">Refresh from Draft</button>

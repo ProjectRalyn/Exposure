@@ -213,7 +213,6 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
             ${svcs.map((s) => `<option value="${esc(s)}" ${obsSvc === s ? "selected" : ""}>${esc(s)}</option>`).join("")}
           </select>
         </label>
-        <span class="muted-sm">Time range: global window (top bar)</span>
       </div>
 
       <div class="panel cf-hero-panel">
@@ -1403,7 +1402,7 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
       </div>
 
       <div class="panel">
-        <div class="panel-header"><h3>Ban History (${totalMatched})</h3><span class="muted-sm">Active bans can be lifted instantly; history rows are retained per retention policy</span></div>
+        <div class="panel-header"><h3>Ban History (${totalMatched})</h3></div>
         <div class="table-scroll">
           <table class="table">
             <thead><tr><th>Status</th><th>Kind</th><th>Target</th><th>Reason</th><th>Host</th><th>Offense</th><th>Banned</th><th>Expires</th><th>Hits</th><th>Action</th></tr></thead>
@@ -1449,7 +1448,7 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
       </div>
 
       <div class="panel">
-        <div class="panel-header"><h3>Evilpot Sessions (${formatCompact(ep.sessions_total || 0)})</h3><span class="muted-sm">Persisted attacker deception sessions</span></div>
+        <div class="panel-header"><h3>Evilpot Sessions (${formatCompact(ep.sessions_total || 0)})</h3></div>
         <div class="table-scroll">
           <table class="table">
             <thead><tr><th>Status</th><th>Client</th><th>Host</th><th>Persona</th><th>Trapped</th><th>Canary</th><th>SQLi</th><th>RCE</th><th>Last Seen</th></tr></thead>

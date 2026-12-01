@@ -333,7 +333,6 @@ export function createServicesView({ store, navigate }) {
                 </table>
               </div>`
             : `<div class="empty-state-box">
-                <p>${esc(t("No declarative services yet. Create a service once to automatically expose it across all Ingress hosts."))}</p>
                 <button type="button" id="btn-svc-empty-new" class="btn primary">${esc(t("+ New Service"))}</button>
               </div>`
         }
@@ -368,7 +367,6 @@ export function createServicesView({ store, navigate }) {
       <div class="panel">
         <div class="panel-header">
           <h3>${esc(t("Compiled Routes"))} (${paths.length})</h3>
-          <span class="muted-sm">Verified by Control topology compiler</span>
         </div>
         <div class="table-scroll">
           <table class="table">
@@ -386,7 +384,7 @@ export function createServicesView({ store, navigate }) {
                     <td>${p.valid ? `<span class="pill ok">VALID</span>` : `<span class="pill err">${esc(p.error || "INVALID")}</span>`}</td>
                   </tr>`
                   )
-                  .join("") || `<tr><td colspan="5" class="muted">Click Validate in the top bar to inspect compiled routes.</td></tr>`
+                  .join("") || `<tr><td colspan="5" class="muted">—</td></tr>`
               }
             </tbody>
           </table>
@@ -424,7 +422,7 @@ export function createServicesView({ store, navigate }) {
                     <td>${esc(r.guard || "(default)")}</td>
                   </tr>`
                   )
-                  .join("") || `<tr><td colspan="5" class="muted">No legacy per-node ingress rules. All services are cleanly managed in Service Catalog.</td></tr>`
+                  .join("") || `<tr><td colspan="5" class="muted">—</td></tr>`
               }
             </tbody>
           </table>

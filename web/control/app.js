@@ -410,7 +410,7 @@ async function handleDeploy(push, syncDns = false) {
         showToast(`DNS synced (${res.dns_sync_results.length} domain(s))`);
       }
     } else {
-      showToast(t("Draft saved to Control SQLite"));
+      showToast(t("Save Draft"));
     }
     renderActiveTabOnly();
   } catch (e) {
