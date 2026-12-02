@@ -1030,6 +1030,45 @@ input::placeholder, textarea::placeholder { color: var(--muted); opacity: 0.8; }
   color: var(--text-2);
 }
 
+/* Role colour code — the same hues the topology graph uses for edges and ports:
+   ingress = accent (blue), relay = purple, egress = ok (green), maintainer = warn (amber). */
+.role-chip.ingress,
+.acl-chip[data-hd-role="ingress"].active {
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 40%, transparent);
+  color: var(--accent-hi);
+}
+
+.role-chip.relay,
+.acl-chip[data-hd-role="relay"].active {
+  background: color-mix(in srgb, var(--purple) 18%, transparent);
+  border-color: color-mix(in srgb, var(--purple) 42%, transparent);
+  color: var(--purple);
+}
+
+.role-chip.egress,
+.acl-chip[data-hd-role="egress"].active {
+  background: color-mix(in srgb, var(--ok) 16%, transparent);
+  border-color: color-mix(in srgb, var(--ok) 40%, transparent);
+  color: var(--ok);
+}
+
+.role-chip.maintainer,
+.acl-chip[data-hd-role="maintainer"].active {
+  background: color-mix(in srgb, var(--warn) 16%, transparent);
+  border-color: color-mix(in srgb, var(--warn) 42%, transparent);
+  color: var(--warn);
+}
+
+.role-chip.ingress, .role-chip.relay, .role-chip.egress, .role-chip.maintainer { font-weight: 600; }
+
+/* Generic selected chip (domain nodes, service ingresses, release picks). */
+.acl-chip.active {
+  background: color-mix(in srgb, var(--ok) 16%, transparent);
+  border-color: color-mix(in srgb, var(--ok) 45%, transparent);
+  color: var(--ok);
+}
+
 .tag-list, .acl-chips-row, .maint-strip {
   display: flex;
   flex-wrap: wrap;
@@ -1132,10 +1171,36 @@ input::placeholder, textarea::placeholder { color: var(--muted); opacity: 0.8; }
   transition: background 0.14s, color 0.14s;
 }
 
+.tri-opt:hover, .bin-opt:hover { color: var(--text); }
+
 .tri-opt.active, .bin-opt.active {
   background: var(--surface-3);
   color: var(--text);
   font-weight: 600;
+}
+
+/* Semantic colours for the active segment: inherit = accent, on = ok, off = danger.
+   `data-tri-val` / `data-bin-val` are still emitted by `ui.js`, so the state is readable
+   from the DOM instead of relying on position. */
+.tri-opt.active[data-tri-val="default"],
+.bin-opt.active[data-bin-val="default"] {
+  background: color-mix(in srgb, var(--accent) 20%, transparent);
+  color: var(--accent-hi);
+  box-shadow: inset 0 0 0 1px var(--accent-border);
+}
+
+.tri-opt.active[data-tri-val="on"],
+.bin-opt.active[data-bin-val="on"] {
+  background: color-mix(in srgb, var(--ok) 20%, transparent);
+  color: var(--ok);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ok) 38%, transparent);
+}
+
+.tri-opt.active[data-tri-val="off"],
+.bin-opt.active[data-bin-val="off"] {
+  background: color-mix(in srgb, var(--danger) 20%, transparent);
+  color: var(--danger);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--danger) 38%, transparent);
 }
 
 /* ==================== DRAWER & MODAL ==================== */

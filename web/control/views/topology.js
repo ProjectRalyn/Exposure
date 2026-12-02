@@ -1269,7 +1269,11 @@ export function createTopologyView({ api, store, navigate }) {
 
             <div id="topo-canvas" class="topo-canvas">
               <div id="topo-viewport" class="topo-viewport">
-                <svg id="topo-svg" class="topo-svg" viewBox="-4000 -4000 8000 8000">
+                <!-- No viewBox on purpose: this SVG is stretched over the viewport (inset:0) and its
+                     edge coordinates are the same CSS-pixel space as the absolutely positioned node
+                     cards. A viewBox here would rescale that space and squash every edge into a few
+                     pixels at the canvas centre. -->
+                <svg id="topo-svg" class="topo-svg">
                   <defs>
                     <marker id="arrow-ondemand" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
                       <path d="M 0 1 L 10 5 L 0 9 z" style="fill:var(--accent)"></path>
