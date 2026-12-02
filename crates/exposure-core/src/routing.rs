@@ -255,6 +255,9 @@ pub fn normalize_host(host: &str) -> String {
 pub fn host_matches(pattern: &str, host: &str) -> bool {
     let pat = normalize_host(pattern);
     let h = normalize_host(host);
+    if pat.is_empty() || h.is_empty() {
+        return false;
+    }
     if pat == "*" || pat == h {
         return true;
     }
@@ -652,5 +655,15 @@ mod tests {
         assert!(m.is_empty());
         assert_eq!(m.len(), 0);
         assert!(!m.contains("8.8.8.8".parse().unwrap()));
+    }
+
+    #[test]
+    fn host_matches_rejects_empty_or_malformed_hosts() {
+        assert!(!host_matches("*", ""));
+        assert!(!host_matches("*", "bad/host"));
+        assert!(!host_matches("bad/pat", "bad/host"));
+        assert!(!host_matches("", ""));
+        assert!(host_matches("*", "example.com"));
+        assert!(host_matches("*.example.com", "a.example.com"));
     }
 }

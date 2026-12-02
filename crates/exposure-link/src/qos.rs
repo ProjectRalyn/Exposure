@@ -187,6 +187,8 @@ pub struct LinkBandwidthController {
     queued_writers: AtomicUsize,
     queued_bytes: AtomicU64,
     congestion_events: AtomicU64,
+    pending_tx_bytes: AtomicU64,
+    pending_rx_bytes: AtomicU64,
     state: std::sync::Mutex<ShaperState>,
 }
 
@@ -204,6 +206,8 @@ impl LinkBandwidthController {
             queued_writers: AtomicUsize::new(0),
             queued_bytes: AtomicU64::new(0),
             congestion_events: AtomicU64::new(0),
+            pending_tx_bytes: AtomicU64::new(0),
+            pending_rx_bytes: AtomicU64::new(0),
             state: std::sync::Mutex::new(ShaperState::new(cap)),
         })
     }
@@ -262,18 +266,16 @@ impl LinkBandwidthController {
         if bytes == 0 {
             return;
         }
-        let now = Instant::now();
-        let mut st = self.state.lock().unwrap();
-        st.tx.record(now, bytes);
+        self.pending_tx_bytes
+            .fetch_add(bytes as u64, Ordering::Relaxed);
     }
 
     pub fn record_rx(&self, bytes: usize) {
         if bytes == 0 {
             return;
         }
-        let now = Instant::now();
-        let mut st = self.state.lock().unwrap();
-        st.rx.record(now, bytes);
+        self.pending_rx_bytes
+            .fetch_add(bytes as u64, Ordering::Relaxed);
     }
 
     pub fn refund_tokens(&self, bytes: usize) {
@@ -293,7 +295,15 @@ impl LinkBandwidthController {
     pub fn load_snapshot(&self) -> LinkLoadSnapshot {
         let cap = self.max_bandwidth_bps.load(Ordering::Relaxed);
         let now = Instant::now();
+        let tx_delta = self.pending_tx_bytes.swap(0, Ordering::Relaxed);
+        let rx_delta = self.pending_rx_bytes.swap(0, Ordering::Relaxed);
         let mut st = self.state.lock().unwrap();
+        if tx_delta > 0 {
+            st.tx.record(now, tx_delta as usize);
+        }
+        if rx_delta > 0 {
+            st.rx.record(now, rx_delta as usize);
+        }
         let tx_bps = st.tx.total(now);
         let rx_bps = st.rx.total(now);
         let active_streams = self.active_streams.load(Ordering::Relaxed);

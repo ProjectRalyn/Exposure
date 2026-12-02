@@ -499,16 +499,23 @@ impl EdgeCache {
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
 
+        let ttl_secs = ttl_secs.min(MAX_CACHE_TTL_SECS);
         let cc = parse_cache_control(resp_headers);
         let stale_secs = if cc.must_revalidate || cc.proxy_revalidate {
             0
         } else {
-            cc.stale_if_error.unwrap_or(policy.stale_if_error_secs)
+            cc.stale_if_error
+                .unwrap_or(policy.stale_if_error_secs)
+                .min(MAX_CACHE_TTL_SECS)
         };
 
         let now = Instant::now();
-        let expires_at = now + Duration::from_secs(ttl_secs);
-        let stale_until = expires_at + Duration::from_secs(stale_secs);
+        let expires_at = now
+            .checked_add(Duration::from_secs(ttl_secs))
+            .unwrap_or(now);
+        let stale_until = expires_at
+            .checked_add(Duration::from_secs(stale_secs))
+            .unwrap_or(expires_at);
 
         let entry = Arc::new(CachedEntry {
             status,
@@ -623,13 +630,22 @@ impl EdgeCache {
                 prev_ttl
             }
         };
+        let ttl_secs = ttl_secs.min(MAX_CACHE_TTL_SECS);
         let cc = parse_cache_control(&merged_headers);
         let stale_secs = if cc.must_revalidate || cc.proxy_revalidate {
             0
         } else {
-            cc.stale_if_error.unwrap_or(policy.stale_if_error_secs)
+            cc.stale_if_error
+                .unwrap_or(policy.stale_if_error_secs)
+                .min(MAX_CACHE_TTL_SECS)
         };
         let now = Instant::now();
+        let expires_at = now
+            .checked_add(Duration::from_secs(ttl_secs))
+            .unwrap_or(now);
+        let stale_until = expires_at
+            .checked_add(Duration::from_secs(stale_secs))
+            .unwrap_or(expires_at);
         let refreshed = Arc::new(CachedEntry {
             status: old_entry.status,
             headers: merged_headers.clone(),
@@ -645,8 +661,8 @@ impl EdgeCache {
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_string),
             stored_at: now,
-            expires_at: now + Duration::from_secs(ttl_secs),
-            stale_until: now + Duration::from_secs(ttl_secs.saturating_add(stale_secs)),
+            expires_at,
+            stale_until,
             size_bytes: old_entry.size_bytes,
         });
 
@@ -869,10 +885,82 @@ fn parse_expires_ttl_secs(headers: &HeaderMap) -> Option<u64> {
 /// Used when a `304 Not Modified` confirms the body is unchanged but carries no (or
 /// contradictory) freshness information: the entry keeps its previous lifetime and both this
 /// cache and downstream clients are told the same, explicit expiry.
+const MAX_CACHE_TTL_SECS: u64 = 10 * 365 * 86_400;
+
+/// Normalize an ETag for weak comparison (strip optional `W/` prefix and whitespace).
+fn normalize_weak_etag(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    trimmed
+        .strip_prefix("W/")
+        .or_else(|| trimmed.strip_prefix("w/"))
+        .unwrap_or(trimmed)
+        .trim()
+}
+
+/// Return `true` only when a `304 Not Modified` response safely validates `stale_entry`.
+///
+/// Prevents cache poisoning when a client sends its own `If-None-Match` / `If-Modified-Since`
+/// for a newer version than the cached stale body and the origin returns `304`.
+pub fn can_revalidate_304(
+    stale_entry: &CachedEntry,
+    req_headers: &HeaderMap,
+    not_modified_headers: &HeaderMap,
+    ingress_injected_conditional: bool,
+) -> bool {
+    // If the 304 carries an ETag and our stale entry also has one, they must match.
+    if let (Some(resp_etag), Some(old_etag)) = (
+        not_modified_headers
+            .get(header::ETAG)
+            .and_then(|v| v.to_str().ok()),
+        stale_entry.etag.as_deref(),
+    ) {
+        if normalize_weak_etag(resp_etag) != normalize_weak_etag(old_etag) {
+            return false;
+        }
+    }
+    if ingress_injected_conditional {
+        return true;
+    }
+    // Client supplied its own conditional headers: only revalidate if the client's validator
+    // matches our cached stale entry (never for wildcard `*` or a mismatched validator).
+    if req_headers.contains_key(header::IF_NONE_MATCH) {
+        let Some(old_etag) = stale_entry.etag.as_deref() else {
+            return false;
+        };
+        let target = normalize_weak_etag(old_etag);
+        for hv in req_headers.get_all(header::IF_NONE_MATCH) {
+            let Ok(raw) = hv.to_str() else { continue };
+            for part in raw.split(',') {
+                let p = part.trim();
+                if p == "*" {
+                    continue;
+                }
+                if normalize_weak_etag(p) == target {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    if let Some(client_ims) = req_headers
+        .get(header::IF_MODIFIED_SINCE)
+        .and_then(|v| v.to_str().ok())
+    {
+        if let Some(old_lm) = stale_entry.last_modified.as_deref() {
+            return client_ims.trim() == old_lm.trim();
+        }
+    }
+    false
+}
+
 fn refresh_freshness_headers(headers: &mut HeaderMap, ttl_secs: u64) {
-    let expires = chrono::Utc::now() + chrono::Duration::seconds(ttl_secs as i64);
-    if let Ok(hv) = HeaderValue::from_str(&expires.to_rfc2822()) {
-        headers.insert(header::EXPIRES, hv);
+    let clamped = ttl_secs.min(MAX_CACHE_TTL_SECS);
+    if let Some(expires) =
+        chrono::Utc::now().checked_add_signed(chrono::Duration::seconds(clamped as i64))
+    {
+        if let Ok(hv) = HeaderValue::from_str(&expires.to_rfc2822()) {
+            headers.insert(header::EXPIRES, hv);
+        }
     }
     let cc = parse_cache_control(headers);
     if cc.s_maxage.is_none() && cc.max_age.is_none() {
@@ -882,7 +970,7 @@ fn refresh_freshness_headers(headers: &mut HeaderMap, ttl_secs: u64) {
             .unwrap_or("")
             .trim()
             .to_string();
-        let token = format!("max-age={ttl_secs}");
+        let token = format!("max-age={clamped}");
         let value = if existing.is_empty() {
             token
         } else {
@@ -897,7 +985,7 @@ fn refresh_freshness_headers(headers: &mut HeaderMap, ttl_secs: u64) {
 fn resolve_ttl_secs(policy: &EffectiveCachePolicy, resp_headers: &HeaderMap) -> Option<u64> {
     if !policy.respect_cache_control {
         return if policy.override_ttl_secs > 0 {
-            Some(policy.override_ttl_secs)
+            Some(policy.override_ttl_secs.min(MAX_CACHE_TTL_SECS))
         } else {
             None
         };
@@ -911,15 +999,15 @@ fn resolve_ttl_secs(policy: &EffectiveCachePolicy, resp_headers: &HeaderMap) -> 
     }
     let age = parse_age_secs(resp_headers);
     if let Some(s) = cc.s_maxage {
-        let rem = s.saturating_sub(age);
+        let rem = s.saturating_sub(age).min(MAX_CACHE_TTL_SECS);
         return if rem > 0 { Some(rem) } else { None };
     }
     if let Some(m) = cc.max_age {
-        let rem = m.saturating_sub(age);
+        let rem = m.saturating_sub(age).min(MAX_CACHE_TTL_SECS);
         return if rem > 0 { Some(rem) } else { None };
     }
     if let Some(exp_ttl) = parse_expires_ttl_secs(resp_headers) {
-        let rem = exp_ttl.saturating_sub(age);
+        let rem = exp_ttl.saturating_sub(age).min(MAX_CACHE_TTL_SECS);
         return if rem > 0 { Some(rem) } else { None };
     }
     // When respect_cache_control is true, never cache responses that lack explicit freshness headers.
@@ -1635,5 +1723,71 @@ mod tests {
             cache.lookup(&policy, "web", "https", &Method::GET, "example.com", "/x", &h),
             CacheLookup::Hit { .. }
         ));
+    }
+
+    #[test]
+    fn huge_cache_control_ttl_is_clamped_without_panic() {
+        let cache = EdgeCache::new(1024 * 1024, 64);
+        let policy = EffectiveCachePolicy {
+            enabled: true,
+            respect_cache_control: true,
+            override_ttl_secs: 60,
+            stale_if_error_secs: 60,
+            max_object_bytes: 1024 * 1024,
+            max_memory_bytes: 1024 * 1024,
+            max_entries: 64,
+            cacheable_statuses: vec![200],
+            ignore_query_string: false,
+            bypass_cookie_prefixes: vec![],
+        };
+        let req_h = HeaderMap::new();
+        let mut resp_h = HeaderMap::new();
+        resp_h.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("public, max-age=18446744073709551615, stale-if-error=18446744073709551615"),
+        );
+        let bk = build_base_cache_key("web", "https", "example.com", "/huge", false);
+        assert!(cache.store(&policy, &bk, &req_h, StatusCode::OK, &resp_h, Bytes::from_static(b"ok")));
+        let entry = match cache.lookup(&policy, "web", "https", &Method::GET, "example.com", "/huge", &req_h) {
+            CacheLookup::Hit { entry, .. } => entry,
+            other => panic!("expected Hit, got {other:?}"),
+        };
+        let mut h304 = HeaderMap::new();
+        h304.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("max-age=18446744073709551615"),
+        );
+        assert!(cache.revalidate_304(&policy, &bk, &entry, &h304).is_some());
+        refresh_freshness_headers(&mut h304, u64::MAX);
+    }
+
+    #[test]
+    fn can_revalidate_304_rejects_mismatched_client_etag() {
+        let now = Instant::now();
+        let entry = CachedEntry {
+            status: StatusCode::OK,
+            headers: HeaderMap::new(),
+            body: Bytes::from_static(b"v1"),
+            vary_headers: vec![],
+            vary_signature: String::new(),
+            etag: Some("\"v1\"".into()),
+            last_modified: None,
+            stored_at: now,
+            expires_at: now,
+            stale_until: now,
+            size_bytes: 2,
+        };
+        let mut client_v2 = HeaderMap::new();
+        client_v2.insert(header::IF_NONE_MATCH, HeaderValue::from_static("\"v2\""));
+        let mut resp_v2 = HeaderMap::new();
+        resp_v2.insert(header::ETAG, HeaderValue::from_static("\"v2\""));
+        assert!(!can_revalidate_304(&entry, &client_v2, &resp_v2, false));
+        assert!(!can_revalidate_304(&entry, &client_v2, &HeaderMap::new(), false));
+        assert!(!can_revalidate_304(&entry, &HeaderMap::new(), &resp_v2, true));
+
+        let mut client_v1 = HeaderMap::new();
+        client_v1.insert(header::IF_NONE_MATCH, HeaderValue::from_static("W/\"v1\""));
+        assert!(can_revalidate_304(&entry, &client_v1, &HeaderMap::new(), false));
+        assert!(can_revalidate_304(&entry, &HeaderMap::new(), &HeaderMap::new(), true));
     }
 }

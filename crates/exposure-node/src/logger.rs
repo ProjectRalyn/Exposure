@@ -39,6 +39,7 @@ const MAX_ALERT_DEDUP_KEYS: usize = 1024;
 const PER_IP_IDLE_TTL: Duration = Duration::from_secs(300);
 const WARN_KEY_COOLDOWN: Duration = Duration::from_secs(5);
 const ALERT_DEDUP_COOLDOWN: Duration = Duration::from_secs(30);
+const CHECKPOINT_MIN_INTERVAL: Duration = Duration::from_secs(20);
 
 fn evict_half<K, V>(map: &DashMap<K, V>)
 where
@@ -699,6 +700,7 @@ pub struct NodeLogger {
     dos_guard: Arc<LogDoSGuard>,
     flush_notify: Arc<Notify>,
     dirty: AtomicBool,
+    last_checkpoint_at: StdMutex<Option<Instant>>,
 }
 
 impl NodeLogger {
@@ -761,6 +763,7 @@ impl NodeLogger {
             dos_guard,
             flush_notify: Arc::new(Notify::new()),
             dirty: AtomicBool::new(false),
+            last_checkpoint_at: StdMutex::new(None),
         }))
     }
 
@@ -1266,7 +1269,25 @@ impl NodeLogger {
             *pb = 0;
             std::mem::take(&mut *p)
         };
-        let cp = if self.dirty.swap(false, Ordering::AcqRel) {
+        // Throttle full JSON checkpoint writes to CHECKPOINT_MIN_INTERVAL (20s) during
+        // high-RPS 300ms segment flushes; always persist immediately on `flush_all` / shutdown.
+        let should_checkpoint = if !self.dirty.load(Ordering::Relaxed) {
+            false
+        } else if flush_folded {
+            true
+        } else {
+            let last = self
+                .last_checkpoint_at
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            last.map(|t| t.elapsed() >= CHECKPOINT_MIN_INTERVAL)
+                .unwrap_or(true)
+        };
+        let cp = if should_checkpoint && self.dirty.swap(false, Ordering::AcqRel) {
+            *self
+                .last_checkpoint_at
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
             Some(NodeLoggerCheckpoint {
                 summaries: self.minute_buckets.lock().await.values().cloned().collect(),
                 fingerprints: self

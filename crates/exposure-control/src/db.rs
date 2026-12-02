@@ -301,6 +301,28 @@ impl ControlDb {
         .await
     }
 
+    /// Serialize `val` to JSON and write to `kv_store` entirely inside `spawn_blocking`
+    /// so large telemetry snapshots never stall Tokio async worker threads.
+    pub async fn set_kv_json_owned<T: Serialize + Send + 'static>(
+        &self,
+        key: &str,
+        val: T,
+    ) -> Result<()> {
+        let key = key.to_string();
+        self.run(move |conn| {
+            let raw = serde_json::to_string(&val)
+                .map_err(|e| ExposureError::Storage(format!("encode kv_store json: {e}")))?;
+            conn.execute(
+                "INSERT INTO kv_store (k, v) VALUES (?1, ?2)
+                 ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+                params![key, raw],
+            )
+            .map_err(|e| ExposureError::Storage(e.to_string()))?;
+            Ok(())
+        })
+        .await
+    }
+
     /// Read cluster-wide logger IP HMAC key if already provisioned (read-only).
     pub async fn get_cluster_hmac_key(&self) -> Result<Option<String>> {
         self.run(|conn| {

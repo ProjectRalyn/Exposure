@@ -82,6 +82,7 @@ export function getAvailableLangs() {
 
 export function setLang(lang) {
   if (!LOCALES.has(lang) || lang === currentLang) return;
+  const prevLang = currentLang;
   currentLang = lang;
   try {
     localStorage.setItem(LANG_STORAGE_KEY, lang);
@@ -89,7 +90,7 @@ export function setLang(lang) {
   const meta = LOCALES.get(lang);
   document.documentElement.lang = lang;
   document.documentElement.dir = meta?.dir || "ltr";
-  applyI18n(document);
+  applyI18n(document, { restore: prevLang !== SOURCE_LANG && lang === SOURCE_LANG });
   for (const fn of listeners) fn(lang);
 }
 
@@ -162,6 +163,14 @@ function walkTree(root, handler) {
     for (let child = node.firstChild; child; child = child.nextSibling) visit(child);
   };
   if (!root) return;
+  if (root.nodeType === Node.ELEMENT_NODE) {
+    visit(root);
+    return;
+  }
+  if (root.nodeType === Node.TEXT_NODE) {
+    handler.text(root);
+    return;
+  }
   for (let child = root.firstChild; child; child = child.nextSibling) visit(child);
 }
 
@@ -194,12 +203,13 @@ function restoreTree(root) {
 }
 
 /**
- * Translate (or restore, when the active language is English) static UI text under `root`.
- * Call after every view render; safe to call repeatedly.
+ * Translate (or restore, when switching back to English) static UI text under `root`.
+ * Short-circuits in English unless `restore: true` is passed so steady-state English
+ * renders never walk the DOM.
  */
-export function applyI18n(root = document) {
+export function applyI18n(root = document, { restore = false } = {}) {
   if (currentLang === SOURCE_LANG) {
-    restoreTree(root);
+    if (restore) restoreTree(root);
     return;
   }
   const dict = LOCALES.get(currentLang)?.dict;

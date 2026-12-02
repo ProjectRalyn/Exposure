@@ -101,8 +101,13 @@ impl MuxSession {
         probe_cfg: ProbeConfig,
     ) -> Self {
         let mut cfg = yamux::Config::default();
+        // Keep 1 GiB connection receive window and bound authenticated sessions to 1024 streams
+        // (H2 already multiplexes 2048 streams per Yamux stream). With yamux's 256 KiB default
+        // stream credit, 1024 * 256 KiB = 256 MiB, leaving 768 MiB headroom for RTT-based BDP
+        // auto-tuning (4096 * 256 KiB == 1 GiB left 0 headroom and pinned streams to 256 KiB).
+        cfg.set_max_connection_receive_window(Some(1024 * 1024 * 1024));
         // Severely bound stream count on unauthenticated bootstrap sessions
-        cfg.set_max_num_streams(if authenticated { 4096 } else { 8 });
+        cfg.set_max_num_streams(if authenticated { 1024 } else { 8 });
         let mut conn = yamux::Connection::new(noise_stream.compat(), cfg, mode);
 
         let (cmd_tx, mut cmd_rx) = mpsc::channel::<MuxCommand>(128);

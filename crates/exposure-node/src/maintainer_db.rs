@@ -201,12 +201,24 @@ fn summary_to_dto_json(s: &MinuteSummary) -> serde_json::Value {
     })
 }
 
+#[derive(Clone)]
+struct AccessLogFacets {
+    nodes: Vec<String>,
+    svcs: Vec<String>,
+    hosts: Vec<String>,
+    actions: Vec<String>,
+    countries: Vec<String>,
+}
+
+const ACCESS_LOG_FACETS_TTL: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Embedded SQLite WAL persistence store for Maintainer observability, telemetry, Evilpot, Bans & Alerts.
 pub struct MaintainerDb {
     node_tag: String,
     db_path: PathBuf,
     write_conn: Arc<StdMutex<Connection>>,
     read_conn: Arc<StdMutex<Connection>>,
+    access_log_facets_cache: Arc<StdMutex<Option<(std::time::Instant, AccessLogFacets)>>>,
 }
 
 impl MaintainerDb {
@@ -492,13 +504,14 @@ impl MaintainerDb {
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
         .map_err(|e| ExposureError::Storage(format!("open maintainer sqlite read conn: {e}")))?;
-        let _ = read_conn.execute_batch("PRAGMA busy_timeout = 5000;");
+        let _ = read_conn.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA temp_store = MEMORY;");
 
         Ok(Arc::new(Self {
             node_tag: tag,
             db_path,
             write_conn: Arc::new(StdMutex::new(write_conn)),
             read_conn: Arc::new(StdMutex::new(read_conn)),
+            access_log_facets_cache: Arc::new(StdMutex::new(None)),
         }))
     }
 
@@ -546,7 +559,8 @@ impl MaintainerDb {
     ) -> Result<usize> {
         let from_owned = from_node.to_string();
         let ret = retention.clone();
-        self.run_write(move |conn| {
+        let has_records = !records.is_empty();
+        let res = self.run_write(move |conn| {
             Self::ingest_sync(
                 conn,
                 &from_owned,
@@ -561,7 +575,14 @@ impl MaintainerDb {
                 alerts,
             )
         })
-        .await
+        .await;
+        if has_records && res.is_ok() {
+            *self
+                .access_log_facets_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+        }
+        res
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -746,7 +767,7 @@ impl MaintainerDb {
                     )
                     .map_err(|e| ExposureError::Storage(e.to_string()))?;
 
-                for s in summaries.into_iter().take(1024) {
+                for s in summaries.into_iter().take(4096) {
                     if s.minute_epoch < stats_min_ts
                         || s.minute_epoch > max_allowed
                         || !s.uv_hll.is_valid()
@@ -908,7 +929,7 @@ impl MaintainerDb {
                     )
                     .map_err(|e| ExposureError::Storage(e.to_string()))?;
 
-                for mut fp in fingerprints.into_iter().take(2048) {
+                for mut fp in fingerprints.into_iter().take(4096) {
                     if fp.last_seen_ts < fp_min_ts || fp.last_seen_ts > max_allowed {
                         continue;
                     }
@@ -1977,9 +1998,9 @@ impl MaintainerDb {
         );
         let mut args: Vec<Value> = Vec::new();
         if let Some(f) = from_sec {
-            // Overlap semantics: a 60s bucket [minute_epoch, minute_epoch + 60) overlaps if minute_epoch + 60 > from_sec
-            sql.push_str(" AND (minute_epoch + 60) > ?");
-            args.push(Value::Integer(f));
+            // Overlap semantics: a 60s bucket [minute_epoch, minute_epoch + 60) overlaps if minute_epoch > from_sec - 60
+            sql.push_str(" AND minute_epoch > ?");
+            args.push(Value::Integer(f.saturating_sub(60)));
         }
         if let Some(t) = to_sec {
             sql.push_str(" AND minute_epoch <= ?");
@@ -2136,6 +2157,7 @@ impl MaintainerDb {
         offset: usize,
         limit: usize,
     ) -> Result<serde_json::Value> {
+        let facets_cache = Arc::clone(&self.access_log_facets_cache);
         self.run_read(move |conn| {
             let mut where_sql = String::from(" WHERE 1=1");
             let mut args: Vec<Value> = Vec::new();
@@ -2274,19 +2296,44 @@ impl MaintainerDb {
                 where_sql.push(')');
             }
 
-            let avail_nodes = Self::distinct_strings(conn, "SELECT DISTINCT node_tag FROM access_logs ORDER BY 1")?;
-            let avail_svcs = Self::distinct_strings(conn, "SELECT DISTINCT service_tag FROM access_logs ORDER BY 1")?;
-            let avail_hosts = Self::distinct_strings(conn, "SELECT DISTINCT host FROM access_logs WHERE host IS NOT NULL AND host != '' ORDER BY 1 LIMIT 200")?;
-            let avail_actions = Self::distinct_strings(conn, "SELECT DISTINCT action FROM access_logs WHERE action IS NOT NULL AND action != '' ORDER BY 1")?;
-            let avail_countries = Self::distinct_strings(conn, "SELECT DISTINCT UPPER(client_country) FROM access_logs WHERE client_country IS NOT NULL AND client_country != '' ORDER BY 1")?;
+            let facets = {
+                let cached = facets_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .filter(|(ts, _)| ts.elapsed() < ACCESS_LOG_FACETS_TTL)
+                    .map(|(_, f)| f.clone());
+                if let Some(f) = cached {
+                    f
+                } else {
+                    let f = AccessLogFacets {
+                        nodes: Self::distinct_strings(conn, "SELECT DISTINCT node_tag FROM access_logs ORDER BY 1")?,
+                        svcs: Self::distinct_strings(conn, "SELECT DISTINCT service_tag FROM access_logs ORDER BY 1")?,
+                        hosts: Self::distinct_strings(conn, "SELECT DISTINCT host FROM access_logs WHERE host IS NOT NULL AND host != '' ORDER BY 1 LIMIT 200")?,
+                        actions: Self::distinct_strings(conn, "SELECT DISTINCT action FROM access_logs WHERE action IS NOT NULL AND action != '' ORDER BY 1")?,
+                        countries: Self::distinct_strings(conn, "SELECT DISTINCT UPPER(client_country) FROM access_logs WHERE client_country IS NOT NULL AND client_country != '' ORDER BY 1")?,
+                    };
+                    *facets_cache.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some((std::time::Instant::now(), f.clone()));
+                    f
+                }
+            };
+            let avail_nodes = facets.nodes;
+            let avail_svcs = facets.svcs;
+            let avail_hosts = facets.hosts;
+            let avail_actions = facets.actions;
+            let avail_countries = facets.countries;
 
             // One client request produces one row per hop (ingress + egress) sharing the same
             // Ray ID. Collapse each Ray ID into a single logical request whose primary row is
             // the ingress hop (falling back to the earliest hop if ingress never logged), and
-            // order the list by the ingress arrival time so a request that failed before
-            // reaching egress still sorts correctly.
-            let cte = format!(
-                "WITH filtered AS (SELECT * FROM access_logs{where_sql}),
+            // materialize `primary_rows` ONCE into an in-memory TEMP TABLE so summary counts,
+            // facets, top paths, and pagination do not re-run 8 window functions 6 times.
+            conn.execute("DROP TABLE IF EXISTS temp._qal_primary", [])
+                .map_err(|e| ExposureError::Storage(e.to_string()))?;
+            let materialize_sql = format!(
+                "CREATE TEMP TABLE temp._qal_primary AS
+                 WITH filtered AS (SELECT * FROM access_logs{where_sql}),
                       grp AS (
                           SELECT *, COALESCE(NULLIF(ray_id, ''), 'row:' || id) AS ray_key
                           FROM filtered
@@ -2312,12 +2359,14 @@ impl MaintainerDb {
                                          OVER (PARTITION BY ray_key) AS egress_protocol
                               FROM grp g
                           ) WHERE rn = 1
-                      )"
+                      )
+                 SELECT * FROM primary_rows"
             );
+            conn.execute(&materialize_sql, rusqlite::params_from_iter(args))
+                .map_err(|e| ExposureError::Storage(e.to_string()))?;
 
-            // Aggregate metrics over one primary row per logical request (no ingress+egress double count).
-            let count_sql = format!(
-                "{cte} SELECT COUNT(*),
+            // Aggregate metrics + blocked_requests in a single scan over the materialized temp table.
+            let count_sql = "SELECT COUNT(*),
                         COALESCE(SUM(MAX(repeat_count, 1)), 0),
                         COALESCE(SUM(MAX(repeat_count - 1, 0)), 0),
                         COALESCE(SUM(CASE WHEN status >= 500
@@ -2325,13 +2374,22 @@ impl MaintainerDb {
                             THEN MAX(repeat_count, 1) ELSE 0 END), 0),
                         COALESCE(SUM(CASE WHEN cache_status IN ('HIT','STALE','REVALIDATED') THEN MAX(repeat_count, 1) ELSE 0 END), 0),
                         COUNT(DISTINCT ip_hmac),
-                        COUNT(DISTINCT CASE WHEN path IS NOT NULL AND path != '' THEN COALESCE(host,'') || '|' || path END)
-                 FROM primary_rows"
-            );
-            let (total_matched, total_requests, folded_requests, error_5xx_requests, cache_hits, unique_ips, unique_paths): (
-                i64, i64, i64, i64, i64, i64, i64,
-            ) = conn
-                .query_row(&count_sql, rusqlite::params_from_iter(args.clone()), |r| {
+                        COUNT(DISTINCT CASE WHEN path IS NOT NULL AND path != '' THEN COALESCE(host,'') || '|' || path END),
+                        COALESCE(SUM(CASE WHEN (rate_limited = 1 OR challenged = 1
+                            OR LOWER(COALESCE(action,'')) IN ('autoban','waf_block','evilpot','evilpot_canary','guard_reject','abuse_block','abuse_challenge','abuse_evilpot','geo_block','geo_evilpot','rate_limit','challenge','geo_challenge'))
+                            THEN MAX(repeat_count, 1) ELSE 0 END), 0)
+                 FROM temp._qal_primary";
+            let (
+                total_matched,
+                total_requests,
+                folded_requests,
+                error_5xx_requests,
+                cache_hits,
+                unique_ips,
+                unique_paths,
+                blocked_requests,
+            ): (i64, i64, i64, i64, i64, i64, i64, i64) = conn
+                .query_row(count_sql, [], |r| {
                     Ok((
                         r.get(0)?,
                         r.get(1)?,
@@ -2340,30 +2398,19 @@ impl MaintainerDb {
                         r.get(4)?,
                         r.get(5)?,
                         r.get(6)?,
+                        r.get(7)?,
                     ))
                 })
                 .map_err(|e| ExposureError::Storage(e.to_string()))?;
 
-            let blocked_sql = format!(
-                "{cte} SELECT COALESCE(SUM(MAX(repeat_count, 1)), 0)
-                 FROM primary_rows
-                 WHERE (rate_limited = 1 OR challenged = 1
-                      OR LOWER(COALESCE(action,'')) IN ('autoban','waf_block','evilpot','evilpot_canary','guard_reject','abuse_block','abuse_challenge','abuse_evilpot','geo_block','geo_evilpot','rate_limit','challenge','geo_challenge'))"
-            );
-            let blocked_requests: i64 = conn
-                .query_row(&blocked_sql, rusqlite::params_from_iter(args.clone()), |r| r.get(0))
-                .unwrap_or(0);
-
-            let act_sql = format!(
-                "{cte} SELECT COALESCE(NULLIF(action,''), 'allow'), COALESCE(SUM(MAX(repeat_count, 1)), 0)
-                 FROM primary_rows
-                 GROUP BY 1"
-            );
+            let act_sql = "SELECT COALESCE(NULLIF(action,''), 'allow'), COALESCE(SUM(MAX(repeat_count, 1)), 0)
+                 FROM temp._qal_primary
+                 GROUP BY 1";
             let mut action_counts: BTreeMap<String, u64> = BTreeMap::new();
             {
-                let mut st = conn.prepare(&act_sql).map_err(|e| ExposureError::Storage(e.to_string()))?;
+                let mut st = conn.prepare(act_sql).map_err(|e| ExposureError::Storage(e.to_string()))?;
                 let rows = st
-                    .query_map(rusqlite::params_from_iter(args.clone()), |r| {
+                    .query_map([], |r| {
                         Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?.max(0) as u64))
                     })
                     .map_err(|e| ExposureError::Storage(e.to_string()))?;
@@ -2373,16 +2420,14 @@ impl MaintainerDb {
                 }
             }
 
-            let sc_sql = format!(
-                "{cte} SELECT (status / 100) || 'xx', COALESCE(SUM(MAX(repeat_count, 1)), 0)
-                 FROM primary_rows
-                 GROUP BY 1"
-            );
+            let sc_sql = "SELECT (status / 100) || 'xx', COALESCE(SUM(MAX(repeat_count, 1)), 0)
+                 FROM temp._qal_primary
+                 GROUP BY 1";
             let mut status_class_counts: BTreeMap<String, u64> = BTreeMap::new();
             {
-                let mut st = conn.prepare(&sc_sql).map_err(|e| ExposureError::Storage(e.to_string()))?;
+                let mut st = conn.prepare(sc_sql).map_err(|e| ExposureError::Storage(e.to_string()))?;
                 let rows = st
-                    .query_map(rusqlite::params_from_iter(args.clone()), |r| {
+                    .query_map([], |r| {
                         Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?.max(0) as u64))
                     })
                     .map_err(|e| ExposureError::Storage(e.to_string()))?;
@@ -2392,25 +2437,23 @@ impl MaintainerDb {
                 }
             }
 
-            let tp_sql = format!(
-                "{cte} SELECT COALESCE(host,''), path,
+            let tp_sql = "SELECT COALESCE(host,''), path,
                         COALESCE(SUM(MAX(repeat_count, 1)), 0) AS hits,
                         COALESCE(SUM(CASE WHEN (rate_limited = 1 OR challenged = 1
                             OR LOWER(COALESCE(action,'')) IN ('autoban','waf_block','evilpot','evilpot_canary','guard_reject','abuse_block','abuse_challenge','abuse_evilpot','geo_block','geo_evilpot','rate_limit','challenge','geo_challenge')) THEN MAX(repeat_count, 1) ELSE 0 END), 0) AS blk,
                         COALESCE(SUM(CASE WHEN status >= 500
                             AND LOWER(COALESCE(action, '')) NOT IN ('evilpot','evilpot_canary','geo_evilpot','abuse_evilpot')
                             THEN MAX(repeat_count, 1) ELSE 0 END), 0) AS e5
-                 FROM primary_rows
+                 FROM temp._qal_primary
                  WHERE path IS NOT NULL AND path != ''
                  GROUP BY 1, 2
                  ORDER BY hits DESC
-                 LIMIT 12"
-            );
+                 LIMIT 12";
             let mut top_paths = Vec::new();
             {
-                let mut st = conn.prepare(&tp_sql).map_err(|e| ExposureError::Storage(e.to_string()))?;
+                let mut st = conn.prepare(tp_sql).map_err(|e| ExposureError::Storage(e.to_string()))?;
                 let rows = st
-                    .query_map(rusqlite::params_from_iter(args.clone()), |r| {
+                    .query_map([], |r| {
                         Ok(serde_json::json!({
                             "host": r.get::<_, String>(0)?,
                             "path": r.get::<_, String>(1)?,
@@ -2426,11 +2469,7 @@ impl MaintainerDb {
             }
 
             let lim = limit.clamp(1, 2000);
-            let mut page_args = args;
-            page_args.push(Value::Integer(lim as i64));
-            page_args.push(Value::Integer(offset as i64));
-            let page_sql = format!(
-                "{cte} SELECT timestamp_ms, node_tag, role, service_tag, status, latency_ms,
+            let page_sql = "SELECT timestamp_ms, node_tag, role, service_tag, status, latency_ms,
                         bytes_in, bytes_out, ip_hmac, raw_ip, client_country, rate_limited,
                         challenged, challenge_passed, error, device_type, browser_family,
                         os_family, client_fp_verified, ray_id, method, host, path, query,
@@ -2438,15 +2477,14 @@ impl MaintainerDb {
                         waf_rule_id, waf_category, suspicion_score, abuse_score, block_reason, repeat_count,
                         hop_count, ingress_ts_ms, first_ts_ms,
                         egress_node_tag, egress_status, egress_latency_ms, egress_protocol
-                 FROM primary_rows
+                 FROM temp._qal_primary
                  ORDER BY COALESCE(ingress_ts_ms, first_ts_ms) DESC, id DESC
-                 LIMIT ? OFFSET ?"
-            );
+                 LIMIT ?1 OFFSET ?2";
             let mut items: Vec<serde_json::Value> = Vec::new();
             {
-                let mut st = conn.prepare(&page_sql).map_err(|e| ExposureError::Storage(e.to_string()))?;
+                let mut st = conn.prepare(page_sql).map_err(|e| ExposureError::Storage(e.to_string()))?;
                 let rows = st
-                    .query_map(rusqlite::params_from_iter(page_args), |r| {
+                    .query_map(params![lim as i64, offset as i64], |r| {
                         let summary = SessionSummary {
                             timestamp_ms: r.get(0)?,
                             node_tag: r.get(1)?,
@@ -2529,6 +2567,7 @@ impl MaintainerDb {
                     items.push(r.map_err(|e| ExposureError::Storage(e.to_string()))?);
                 }
             }
+            let _ = conn.execute("DROP TABLE IF EXISTS temp._qal_primary", []);
 
             let tot = total_matched.max(0) as usize;
             let has_more = offset.saturating_add(items.len()) < tot;
@@ -2635,7 +2674,153 @@ impl MaintainerDb {
                 "pow" => where_sql.push_str(" AND fp_source = 'pow'"),
                 _ => {}
             }
+            match risk_f.as_str() {
+                "bot" => where_sql.push_str(" AND is_bot != 0"),
+                "headless" => where_sql.push_str(" AND is_headless != 0"),
+                "high_abuse" => where_sql.push_str(" AND COALESCE(abuse_score, 0) >= 75"),
+                "tor" => where_sql.push_str(" AND abuse_is_tor != 0"),
+                "webrtc_leak" => where_sql.push_str(
+                    " AND (COALESCE(js_fp_json, '') LIKE '%\"webrtc_ip_mismatch\":true%' OR COALESCE(js_fp_json, '') LIKE '%\"webrtc_local_ips\":[\"%')",
+                ),
+                "suspicious" => where_sql
+                    .push_str(" AND (suspicion_score >= 40 OR is_bot != 0 OR is_headless != 0)"),
+                "clean" => where_sql
+                    .push_str(" AND is_bot = 0 AND is_headless = 0 AND suspicion_score < 40"),
+                _ => {}
+            }
+            if let Some(ref ipq) = ip_f {
+                let pat = escape_like_needle(ipq);
+                if let Some(ref hm) = ip_hmac {
+                    where_sql.push_str(
+                        " AND (LOWER(COALESCE(client_ip, '')) LIKE ? ESCAPE '\\' OR LOWER(ip_prefix) LIKE ? ESCAPE '\\' OR LOWER(ip_hmac) LIKE ? ESCAPE '\\' OR LOWER(ip_hmac) = LOWER(?) OR LOWER(COALESCE(js_fp_json, '')) LIKE ? ESCAPE '\\')",
+                    );
+                    args.push(Value::Text(pat.clone()));
+                    args.push(Value::Text(pat.clone()));
+                    args.push(Value::Text(pat.clone()));
+                    args.push(Value::Text(hm.clone()));
+                    args.push(Value::Text(pat));
+                } else {
+                    where_sql.push_str(
+                        " AND (LOWER(COALESCE(client_ip, '')) LIKE ? ESCAPE '\\' OR LOWER(ip_prefix) LIKE ? ESCAPE '\\' OR LOWER(ip_hmac) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(js_fp_json, '')) LIKE ? ESCAPE '\\')",
+                    );
+                    args.push(Value::Text(pat.clone()));
+                    args.push(Value::Text(pat.clone()));
+                    args.push(Value::Text(pat.clone()));
+                    args.push(Value::Text(pat));
+                }
+            }
+            if let Some(ref fpq) = fp_f {
+                let pat = escape_like_needle(fpq);
+                where_sql.push_str(
+                    " AND (LOWER(fp_hash) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(tls_ja3, '')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(quic_fp, '')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(js_fp_json, '')) LIKE ? ESCAPE '\\')",
+                );
+                args.push(Value::Text(pat.clone()));
+                args.push(Value::Text(pat.clone()));
+                args.push(Value::Text(pat.clone()));
+                args.push(Value::Text(pat));
+            }
+            if let Some(ref qs) = q_f {
+                let pat = escape_like_needle(qs);
+                if let Some(ref hm) = q_ip_hmac {
+                    where_sql.push_str(
+                        " AND (LOWER(ip_hmac) = LOWER(?) OR LOWER(COALESCE(client_ip, '')) LIKE ? ESCAPE '\\' OR LOWER(ip_prefix) LIKE ? ESCAPE '\\' OR LOWER(ip_hmac) LIKE ? ESCAPE '\\' OR LOWER(fp_hash) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(tls_ja3, '')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(quic_fp, '')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(abuse_country, '')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(geo_country, '')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(geo_continent, '')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(abuse_isp, '')) LIKE ? ESCAPE '\\' OR LOWER(user_agent) LIKE ? ESCAPE '\\' OR LOWER(host) LIKE ? ESCAPE '\\' OR LOWER(service_tag) LIKE ? ESCAPE '\\' OR LOWER(node_tag) LIKE ? ESCAPE '\\' OR LOWER(browser_family) LIKE ? ESCAPE '\\' OR LOWER(os_family) LIKE ? ESCAPE '\\' OR LOWER(device_type) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(js_fp_json, '')) LIKE ? ESCAPE '\\')",
+                    );
+                    args.push(Value::Text(hm.clone()));
+                    for _ in 0..18 {
+                        args.push(Value::Text(pat.clone()));
+                    }
+                } else {
+                    where_sql.push_str(
+                        " AND (LOWER(COALESCE(client_ip, '')) LIKE ? ESCAPE '\\' OR LOWER(ip_prefix) LIKE ? ESCAPE '\\' OR LOWER(ip_hmac) LIKE ? ESCAPE '\\' OR LOWER(fp_hash) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(tls_ja3, '')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(quic_fp, '')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(abuse_country, '')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(geo_country, '')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(geo_continent, '')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(abuse_isp, '')) LIKE ? ESCAPE '\\' OR LOWER(user_agent) LIKE ? ESCAPE '\\' OR LOWER(host) LIKE ? ESCAPE '\\' OR LOWER(service_tag) LIKE ? ESCAPE '\\' OR LOWER(node_tag) LIKE ? ESCAPE '\\' OR LOWER(browser_family) LIKE ? ESCAPE '\\' OR LOWER(os_family) LIKE ? ESCAPE '\\' OR LOWER(device_type) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(js_fp_json, '')) LIKE ? ESCAPE '\\')",
+                    );
+                    for _ in 0..18 {
+                        args.push(Value::Text(pat.clone()));
+                    }
+                }
+            }
 
+            // Compute summary KPI counters directly in SQL without loading or deserializing all rows.
+            let agg_sql = format!(
+                "SELECT COUNT(*),
+                        COUNT(DISTINCT ip_hmac),
+                        COUNT(DISTINCT fp_hash),
+                        COALESCE(SUM(CASE WHEN js_verified != 0 THEN 1 ELSE 0 END), 0),
+                        COALESCE(SUM(CASE WHEN fp_source = 'beacon' THEN 1 ELSE 0 END), 0),
+                        COALESCE(SUM(CASE WHEN fp_source = 'pow' THEN 1 ELSE 0 END), 0),
+                        COALESCE(SUM(CASE WHEN is_bot != 0 THEN 1 ELSE 0 END), 0),
+                        COALESCE(SUM(CASE WHEN is_headless != 0 THEN 1 ELSE 0 END), 0),
+                        COALESCE(SUM(CASE WHEN COALESCE(abuse_score, 0) >= 75 THEN 1 ELSE 0 END), 0),
+                        COALESCE(SUM(CASE WHEN abuse_is_tor != 0 THEN 1 ELSE 0 END), 0),
+                        COALESCE(SUM(CASE WHEN COALESCE(js_fp_json, '') LIKE '%\"webrtc_ip_mismatch\":true%' THEN 1 ELSE 0 END), 0),
+                        COALESCE(SUM(CASE WHEN COALESCE(js_fp_json, '') LIKE '%\"webrtc_local_ips\":[\"%' THEN 1 ELSE 0 END), 0)
+                 FROM fingerprints{where_sql}"
+            );
+            let (
+                total_matched,
+                unique_ips_count,
+                unique_fps_count,
+                js_verified_count,
+                beacon_count,
+                pow_count,
+                bot_count,
+                headless_count,
+                high_abuse_count,
+                tor_count,
+                webrtc_leak_count,
+                webrtc_lan_leak_count,
+            ): (i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) = conn
+                .query_row(&agg_sql, rusqlite::params_from_iter(args.clone()), |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                        r.get(8)?,
+                        r.get(9)?,
+                        r.get(10)?,
+                        r.get(11)?,
+                    ))
+                })
+                .map_err(|e| ExposureError::Storage(e.to_string()))?;
+
+            let mut device_counts: BTreeMap<String, u64> = BTreeMap::new();
+            let mut browser_counts: BTreeMap<String, u64> = BTreeMap::new();
+            let mut os_counts: BTreeMap<String, u64> = BTreeMap::new();
+            for (col, map) in [
+                ("device_type", &mut device_counts),
+                ("browser_family", &mut browser_counts),
+                ("os_family", &mut os_counts),
+            ] {
+                let gsql = format!(
+                    "SELECT {col}, COUNT(*) FROM fingerprints{where_sql} AND {col} != '' GROUP BY {col}"
+                );
+                let mut st = conn.prepare(&gsql).map_err(|e| ExposureError::Storage(e.to_string()))?;
+                let rows = st
+                    .query_map(rusqlite::params_from_iter(args.clone()), |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?.max(0) as u64))
+                    })
+                    .map_err(|e| ExposureError::Storage(e.to_string()))?;
+                for r in rows {
+                    let (k, v) = r.map_err(|e| ExposureError::Storage(e.to_string()))?;
+                    map.insert(k, v);
+                }
+            }
+
+            let order_sql = match sort_f.as_str() {
+                "suspicion" => "suspicion_score DESC, last_seen_ts DESC",
+                "abuse" => "COALESCE(abuse_score, 0) DESC, last_seen_ts DESC",
+                "requests" => "request_count DESC, last_seen_ts DESC",
+                "anomalies" => "(rate_limited_count + challenge_count) DESC, last_seen_ts DESC",
+                _ => "last_seen_ts DESC",
+            };
+            let lim = limit.clamp(1, 2000);
+            let mut page_args = args;
+            page_args.push(Value::Integer(lim as i64));
+            page_args.push(Value::Integer(offset as i64));
             let sql = format!(
                 "SELECT id, ip_hmac, client_ip, ip_prefix, fp_hash, js_verified, fp_source,
                         node_tag, service_tag, host, user_agent, accept_language,
@@ -2646,11 +2831,12 @@ impl MaintainerDb {
                         last_seen_ts, request_count, challenge_count, rate_limited_count,
                         quic_fp, tls_alpn_h3
                  FROM fingerprints{where_sql}
-                 ORDER BY last_seen_ts DESC"
+                 ORDER BY {order_sql}
+                 LIMIT ? OFFSET ?"
             );
             let mut stmt = conn.prepare(&sql).map_err(|e| ExposureError::Storage(e.to_string()))?;
             let rows = stmt
-                .query_map(rusqlite::params_from_iter(args), |row| {
+                .query_map(rusqlite::params_from_iter(page_args), |row| {
                     let js_str: Option<String> = row.get(28)?;
                     let js_fp = js_str.and_then(|s| serde_json::from_str::<ClientJsFingerprint>(&s).ok());
                     Ok(FingerprintObservation {
@@ -2694,197 +2880,31 @@ impl MaintainerDb {
                 })
                 .map_err(|e| ExposureError::Storage(e.to_string()))?;
 
-            let mut matched = Vec::new();
-            let mut unique_ips = std::collections::HashSet::new();
-            let mut unique_fps = std::collections::HashSet::new();
-            let mut js_verified_count = 0usize;
-            let mut beacon_count = 0usize;
-            let mut pow_count = 0usize;
-            let mut bot_count = 0usize;
-            let mut headless_count = 0usize;
-            let mut high_abuse_count = 0usize;
-            let mut tor_count = 0usize;
-            let mut webrtc_leak_count = 0usize;
-            let mut webrtc_lan_leak_count = 0usize;
-            let mut device_counts: BTreeMap<String, u64> = BTreeMap::new();
-            let mut browser_counts: BTreeMap<String, u64> = BTreeMap::new();
-            let mut os_counts: BTreeMap<String, u64> = BTreeMap::new();
-
+            let mut page: Vec<FingerprintObservation> = Vec::with_capacity(lim.min(256));
             for r in rows {
-                let obs = r.map_err(|e| ExposureError::Storage(e.to_string()))?;
-                match risk_f.as_str() {
-                    "bot" if !obs.is_bot => continue,
-                    "headless" if !obs.is_headless => continue,
-                    "high_abuse" if obs.abuse_score.unwrap_or(0) < 75 => continue,
-                    "tor" if !obs.abuse_is_tor => continue,
-                    "webrtc_leak"
-                        if !obs
-                            .js_fp
-                            .as_ref()
-                            .map(|j| j.webrtc_ip_mismatch || !j.webrtc_local_ips.is_empty())
-                            .unwrap_or(false) =>
-                    {
-                        continue
-                    }
-                    "suspicious" if obs.suspicion_score < 40 && !obs.is_bot && !obs.is_headless => continue,
-                    "clean" if obs.is_bot || obs.is_headless || obs.suspicion_score >= 40 => continue,
-                    _ => {}
-                }
-                if let Some(ref ipq) = ip_f {
-                    let raw_m = obs.client_ip.as_deref().map(|v| v.to_ascii_lowercase().contains(ipq)).unwrap_or(false);
-                    let pref_m = obs.ip_prefix.to_ascii_lowercase().contains(ipq);
-                    let hm_m = obs.ip_hmac.to_ascii_lowercase().contains(ipq);
-                    let hm_ex = ip_hmac.as_deref().map(|h| obs.ip_hmac.eq_ignore_ascii_case(h)).unwrap_or(false);
-                    let rtc_m = obs.js_fp.as_ref().map(|j| j.webrtc_public_ips.iter().chain(j.webrtc_local_ips.iter()).any(|w| w.to_ascii_lowercase().contains(ipq))).unwrap_or(false);
-                    if !(raw_m || pref_m || hm_m || hm_ex || rtc_m) {
-                        continue;
-                    }
-                }
-                if let Some(ref fpq) = fp_f {
-                    let hash_m = obs.fp_hash.to_ascii_lowercase().contains(fpq)
-                        || obs.tls_ja3.as_deref().map(|j| j.to_ascii_lowercase().contains(fpq)).unwrap_or(false)
-                        || obs.quic_fp.as_deref().map(|q| q.to_ascii_lowercase().contains(fpq)).unwrap_or(false);
-                    let cv_m = obs.js_fp.as_ref().map(|j| {
-                        j.canvas_hash.to_ascii_lowercase().contains(fpq)
-                            || j.webgl.to_ascii_lowercase().contains(fpq)
-                            || j.webgl_vendor.to_ascii_lowercase().contains(fpq)
-                            || j.audio_hash.to_ascii_lowercase().contains(fpq)
-                            || j.fonts_hash.to_ascii_lowercase().contains(fpq)
-                            || j.platform.to_ascii_lowercase().contains(fpq)
-                            || j.screen.to_ascii_lowercase().contains(fpq)
-                    }).unwrap_or(false);
-                    if !(hash_m || cv_m) {
-                        continue;
-                    }
-                }
-                if let Some(ref qs) = q_f {
-                    let hm_ex = q_ip_hmac.as_deref().map(|h| obs.ip_hmac.eq_ignore_ascii_case(h)).unwrap_or(false);
-                    let hit = hm_ex
-                        || obs.client_ip.as_deref().map(|v| v.to_ascii_lowercase().contains(qs)).unwrap_or(false)
-                        || obs.ip_prefix.to_ascii_lowercase().contains(qs)
-                        || obs.ip_hmac.to_ascii_lowercase().contains(qs)
-                        || obs.fp_hash.to_ascii_lowercase().contains(qs)
-                        || obs.tls_ja3.as_deref().map(|v| v.to_ascii_lowercase().contains(qs)).unwrap_or(false)
-                        || obs.quic_fp.as_deref().map(|v| v.to_ascii_lowercase().contains(qs)).unwrap_or(false)
-                        || obs.abuse_country.as_deref().map(|v| v.to_ascii_lowercase().contains(qs)).unwrap_or(false)
-                        || obs.geo_country.as_deref().map(|v| v.to_ascii_lowercase().contains(qs)).unwrap_or(false)
-                        || obs.geo_continent.as_deref().map(|v| v.to_ascii_lowercase().contains(qs)).unwrap_or(false)
-                        || obs.abuse_isp.as_deref().map(|v| v.to_ascii_lowercase().contains(qs)).unwrap_or(false)
-                        || obs.user_agent.to_ascii_lowercase().contains(qs)
-                        || obs.host.to_ascii_lowercase().contains(qs)
-                        || obs.service_tag.to_ascii_lowercase().contains(qs)
-                        || obs.node_tag.to_ascii_lowercase().contains(qs)
-                        || obs.browser_family.to_ascii_lowercase().contains(qs)
-                        || obs.os_family.to_ascii_lowercase().contains(qs)
-                        || obs.device_type.to_ascii_lowercase().contains(qs)
-                        || obs.js_fp.as_ref().map(|j| {
-                            j.webgl.to_ascii_lowercase().contains(qs)
-                                || j.webgl_vendor.to_ascii_lowercase().contains(qs)
-                                || j.canvas_hash.to_ascii_lowercase().contains(qs)
-                                || j.audio_hash.to_ascii_lowercase().contains(qs)
-                                || j.fonts_hash.to_ascii_lowercase().contains(qs)
-                                || j.ua_brands.to_ascii_lowercase().contains(qs)
-                                || j.platform.to_ascii_lowercase().contains(qs)
-                                || j.tz.to_ascii_lowercase().contains(qs)
-                                || j.screen.to_ascii_lowercase().contains(qs)
-                                || j.webrtc_status.to_ascii_lowercase().contains(qs)
-                                || j.webrtc_public_ips.iter().chain(j.webrtc_local_ips.iter()).any(|w| w.to_ascii_lowercase().contains(qs))
-                        }).unwrap_or(false);
-                    if !hit {
-                        continue;
-                    }
-                }
-
-                unique_ips.insert(obs.ip_hmac.clone());
-                unique_fps.insert(obs.fp_hash.clone());
-                if obs.js_verified {
-                    js_verified_count += 1;
-                }
-                if obs.fp_source == "beacon" {
-                    beacon_count += 1;
-                } else if obs.fp_source == "pow" {
-                    pow_count += 1;
-                }
-                if obs.is_bot {
-                    bot_count += 1;
-                }
-                if obs.is_headless {
-                    headless_count += 1;
-                }
-                if obs.abuse_score.unwrap_or(0) >= 75 {
-                    high_abuse_count += 1;
-                }
-                if obs.abuse_is_tor {
-                    tor_count += 1;
-                }
-                if let Some(ref js) = obs.js_fp {
-                    if js.webrtc_ip_mismatch {
-                        webrtc_leak_count += 1;
-                    }
-                    if !js.webrtc_local_ips.is_empty() {
-                        webrtc_lan_leak_count += 1;
-                    }
-                }
-                if !obs.device_type.is_empty() {
-                    *device_counts.entry(obs.device_type.clone()).or_insert(0) += 1;
-                }
-                if !obs.browser_family.is_empty() {
-                    *browser_counts.entry(obs.browser_family.clone()).or_insert(0) += 1;
-                }
-                if !obs.os_family.is_empty() {
-                    *os_counts.entry(obs.os_family.clone()).or_insert(0) += 1;
-                }
-                matched.push(obs);
+                page.push(r.map_err(|e| ExposureError::Storage(e.to_string()))?);
             }
-
-            match sort_f.as_str() {
-                "suspicion" => matched.sort_by(|a, b| {
-                    b.suspicion_score
-                        .cmp(&a.suspicion_score)
-                        .then_with(|| b.last_seen_ts.cmp(&a.last_seen_ts))
-                }),
-                "abuse" => matched.sort_by(|a, b| {
-                    b.abuse_score
-                        .unwrap_or(0)
-                        .cmp(&a.abuse_score.unwrap_or(0))
-                        .then_with(|| b.last_seen_ts.cmp(&a.last_seen_ts))
-                }),
-                "requests" => matched.sort_by(|a, b| {
-                    b.request_count
-                        .cmp(&a.request_count)
-                        .then_with(|| b.last_seen_ts.cmp(&a.last_seen_ts))
-                }),
-                "anomalies" => matched.sort_by(|a, b| {
-                    (b.rate_limited_count + b.challenge_count)
-                        .cmp(&(a.rate_limited_count + a.challenge_count))
-                        .then_with(|| b.last_seen_ts.cmp(&a.last_seen_ts))
-                }),
-                _ => {}
-            }
-
-            let total_matched = matched.len();
-            let lim = limit.clamp(1, 2000);
-            let page: Vec<FingerprintObservation> = matched.into_iter().skip(offset).take(lim).collect();
-            let has_more = offset.saturating_add(page.len()) < total_matched;
+            let total_matched_usize = total_matched.max(0) as usize;
+            let has_more = offset.saturating_add(page.len()) < total_matched_usize;
 
             Ok(serde_json::json!({
-                "total_matched": total_matched,
+                "total_matched": total_matched_usize,
                 "offset": offset,
                 "limit": lim,
                 "has_more": has_more,
                 "summary": {
-                    "total_visitors": total_matched,
-                    "unique_ips": unique_ips.len(),
-                    "unique_fps": unique_fps.len(),
-                    "js_verified": js_verified_count,
-                    "beacon_count": beacon_count,
-                    "pow_count": pow_count,
-                    "bots": bot_count,
-                    "headless": headless_count,
-                    "high_abuse": high_abuse_count,
-                    "tor_count": tor_count,
-                    "webrtc_leaks": webrtc_leak_count,
-                    "webrtc_lan_leaks": webrtc_lan_leak_count,
+                    "total_visitors": total_matched_usize,
+                    "unique_ips": unique_ips_count.max(0) as usize,
+                    "unique_fps": unique_fps_count.max(0) as usize,
+                    "js_verified": js_verified_count.max(0) as usize,
+                    "beacon_count": beacon_count.max(0) as usize,
+                    "pow_count": pow_count.max(0) as usize,
+                    "bots": bot_count.max(0) as usize,
+                    "headless": headless_count.max(0) as usize,
+                    "high_abuse": high_abuse_count.max(0) as usize,
+                    "tor_count": tor_count.max(0) as usize,
+                    "webrtc_leaks": webrtc_leak_count.max(0) as usize,
+                    "webrtc_lan_leaks": webrtc_lan_leak_count.max(0) as usize,
                 },
                 "device_counts": device_counts,
                 "browser_counts": browser_counts,
@@ -3261,7 +3281,6 @@ impl MaintainerDb {
                     items.push(r.map_err(|e| ExposureError::Storage(e.to_string()))?);
                 }
             }
-
             let tot = total_matched.max(0) as usize;
             let has_more = offset.saturating_add(items.len()) < tot;
 
@@ -3383,7 +3402,6 @@ impl MaintainerDb {
                     items.push(r.map_err(|e| ExposureError::Storage(e.to_string()))?);
                 }
             }
-
             let tot = total_matched.max(0) as usize;
             let has_more = offset.saturating_add(items.len()) < tot;
 

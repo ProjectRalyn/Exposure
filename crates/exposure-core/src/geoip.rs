@@ -299,42 +299,175 @@ fn coalesce_v4(ranges: &mut Vec<(u32, u32, [u8; 2])>) {
     if ranges.len() <= 1 {
         return;
     }
-    ranges.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    // Sort by start ASC, end DESC so broader/outer ranges come before nested inner ranges.
+    ranges.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+
+    let mut out: Vec<(u32, u32, [u8; 2])> = Vec::with_capacity(ranges.len());
+    // Pending split suffixes of outer ranges, strictly disjoint and ordered:
+    // top.0 <= top.1 < below.0 <= below.1, all strictly greater than out.last().1.
+    let mut pending: Vec<(u32, u32, [u8; 2])> = Vec::new();
+
+    let push_disjoint = |out: &mut Vec<(u32, u32, [u8; 2])>,
+                         pending: &mut Vec<(u32, u32, [u8; 2])>,
+                         cur: (u32, u32, [u8; 2])| {
+        if let Some(prev) = out.last_mut() {
+            if cur.0 <= prev.1 {
+                if cur.2 == prev.2 {
+                    if cur.1 > prev.1 {
+                        prev.1 = cur.1;
+                    }
+                } else {
+                    let prev_end = prev.1;
+                    let prev_cc = prev.2;
+                    if cur.0 > prev.0 {
+                        prev.1 = cur.0 - 1;
+                    } else {
+                        out.pop();
+                    }
+                    if prev_end > cur.1 {
+                        pending.push((cur.1 + 1, prev_end, prev_cc));
+                    }
+                    out.push(cur);
+                }
+            } else {
+                out.push(cur);
+            }
+        } else {
+            out.push(cur);
+        }
+        // Trim/drop any pending suffixes covered by the newly extended end of `out`.
+        if let Some(last_end) = out.last().map(|r| r.1) {
+            while let Some(s) = pending.last_mut() {
+                if last_end >= s.1 {
+                    pending.pop();
+                } else if last_end >= s.0 {
+                    s.0 = last_end + 1;
+                    break;
+                } else {
+                    break;
+                }
+            }
+        }
+    };
+
+    for cur in ranges.iter().copied() {
+        while let Some(s) = pending.last().copied() {
+            if s.0 <= cur.0 {
+                pending.pop();
+                push_disjoint(&mut out, &mut pending, s);
+            } else {
+                break;
+            }
+        }
+        push_disjoint(&mut out, &mut pending, cur);
+    }
+    while let Some(s) = pending.pop() {
+        push_disjoint(&mut out, &mut pending, s);
+    }
+
+    // Merge adjacent same-country intervals.
     let mut write = 0usize;
-    for read in 1..ranges.len() {
-        let cur = ranges[read];
-        let prev = &mut ranges[write];
+    for read in 1..out.len() {
+        let cur = out[read];
+        let prev = &mut out[write];
         if cur.2 == prev.2 && cur.0 <= prev.1.saturating_add(1) {
             if cur.1 > prev.1 {
                 prev.1 = cur.1;
             }
         } else {
             write += 1;
-            ranges[write] = cur;
+            out[write] = cur;
         }
     }
-    ranges.truncate(write + 1);
+    if !out.is_empty() {
+        out.truncate(write + 1);
+    }
+    *ranges = out;
 }
 
 fn coalesce_v6(ranges: &mut Vec<(u128, u128, [u8; 2])>) {
     if ranges.len() <= 1 {
         return;
     }
-    ranges.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    ranges.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+
+    let mut out: Vec<(u128, u128, [u8; 2])> = Vec::with_capacity(ranges.len());
+    let mut pending: Vec<(u128, u128, [u8; 2])> = Vec::new();
+
+    let push_disjoint = |out: &mut Vec<(u128, u128, [u8; 2])>,
+                         pending: &mut Vec<(u128, u128, [u8; 2])>,
+                         cur: (u128, u128, [u8; 2])| {
+        if let Some(prev) = out.last_mut() {
+            if cur.0 <= prev.1 {
+                if cur.2 == prev.2 {
+                    if cur.1 > prev.1 {
+                        prev.1 = cur.1;
+                    }
+                } else {
+                    let prev_end = prev.1;
+                    let prev_cc = prev.2;
+                    if cur.0 > prev.0 {
+                        prev.1 = cur.0 - 1;
+                    } else {
+                        out.pop();
+                    }
+                    if prev_end > cur.1 {
+                        pending.push((cur.1 + 1, prev_end, prev_cc));
+                    }
+                    out.push(cur);
+                }
+            } else {
+                out.push(cur);
+            }
+        } else {
+            out.push(cur);
+        }
+        if let Some(last_end) = out.last().map(|r| r.1) {
+            while let Some(s) = pending.last_mut() {
+                if last_end >= s.1 {
+                    pending.pop();
+                } else if last_end >= s.0 {
+                    s.0 = last_end + 1;
+                    break;
+                } else {
+                    break;
+                }
+            }
+        }
+    };
+
+    for cur in ranges.iter().copied() {
+        while let Some(s) = pending.last().copied() {
+            if s.0 <= cur.0 {
+                pending.pop();
+                push_disjoint(&mut out, &mut pending, s);
+            } else {
+                break;
+            }
+        }
+        push_disjoint(&mut out, &mut pending, cur);
+    }
+    while let Some(s) = pending.pop() {
+        push_disjoint(&mut out, &mut pending, s);
+    }
+
     let mut write = 0usize;
-    for read in 1..ranges.len() {
-        let cur = ranges[read];
-        let prev = &mut ranges[write];
+    for read in 1..out.len() {
+        let cur = out[read];
+        let prev = &mut out[write];
         if cur.2 == prev.2 && cur.0 <= prev.1.saturating_add(1) {
             if cur.1 > prev.1 {
                 prev.1 = cur.1;
             }
         } else {
             write += 1;
-            ranges[write] = cur;
+            out[write] = cur;
         }
     }
-    ranges.truncate(write + 1);
+    if !out.is_empty() {
+        out.truncate(write + 1);
+    }
+    *ranges = out;
 }
 
 /// Normalize a user-supplied Geo region token (`"cn"` -> `"CN"`, `"continent:as"` -> `"CONTINENT:AS"`, `"*"` -> `"*"`).
@@ -613,6 +746,49 @@ mod tests {
         assert_eq!(
             evaluate_geo_policy(&policy, None, true),
             GeoDecision::Allow { suspicion_boost: 0 }
+        );
+    }
+
+    #[test]
+    fn nested_cross_country_ranges_preserve_outer_suffix() {
+        let v4_csv = "\
+1.0.0.0,1.0.255.255,US
+1.0.1.0,1.0.1.255,CN
+";
+        let v6_csv = "\
+2001:4860::,2001:4860:ffff:ffff:ffff:ffff:ffff:ffff,US
+2001:4860:1::,2001:4860:1:ffff:ffff:ffff:ffff:ffff,JP
+";
+        let db = GeoIpDatabase::parse_csv_ranges(Some(v4_csv), Some(v6_csv), "nested-test", 1);
+        assert_eq!(
+            db.lookup("1.0.0.1".parse().unwrap()).unwrap().country_str(),
+            "US"
+        );
+        assert_eq!(
+            db.lookup("1.0.1.10".parse().unwrap()).unwrap().country_str(),
+            "CN"
+        );
+        assert_eq!(
+            db.lookup("1.0.2.1".parse().unwrap()).unwrap().country_str(),
+            "US"
+        );
+        assert_eq!(
+            db.lookup("2001:4860::1".parse().unwrap())
+                .unwrap()
+                .country_str(),
+            "US"
+        );
+        assert_eq!(
+            db.lookup("2001:4860:1::1".parse().unwrap())
+                .unwrap()
+                .country_str(),
+            "JP"
+        );
+        assert_eq!(
+            db.lookup("2001:4860:2::1".parse().unwrap())
+                .unwrap()
+                .country_str(),
+            "US"
         );
     }
 }

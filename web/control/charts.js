@@ -144,6 +144,17 @@ function smoothPath(pts) {
   return d;
 }
 
+function currentThemeKey() {
+  return typeof document !== "undefined" ? (document.documentElement.dataset.theme || "dark") : "dark";
+}
+
+function shouldSkipChartRender(container, sig) {
+  if (!container) return true;
+  if (container._chartSig === sig && container.childElementCount > 0) return true;
+  container._chartSig = sig;
+  return false;
+}
+
 /**
  * Interactive multi-series smooth SVG area/line/column chart with hover crosshair & tooltip.
  * Automatically renders clean rounded bars when there are <= 2 time buckets so sparse data
@@ -155,6 +166,8 @@ export function renderAreaLineChart(
   { labels = [], series = [], unit = "", height = 220, emptyText = "No telemetry data yet", logScale = false }
 ) {
   if (!container) return;
+  const sig = JSON.stringify([currentThemeKey(), labels, series, unit, height, emptyText, logScale]);
+  if (shouldSkipChartRender(container, sig)) return;
   if (!labels.length || !series.length || series.every((s) => s.values.length === 0)) {
     container.innerHTML = `<div class="chart-empty">${esc(emptyText)}</div>`;
     return;
@@ -233,9 +246,11 @@ export function renderAreaLineChart(
   }
 
   const labelStep = Math.max(1, Math.ceil(labels.length / 8));
+  const lastX = xAt(labels.length - 1);
   let xLabelsSvg = "";
   labels.forEach((lbl, i) => {
-    if (i % labelStep === 0 || i === labels.length - 1) {
+    const isLast = i === labels.length - 1;
+    if (isLast || (i % labelStep === 0 && lastX - xAt(i) >= 48)) {
       xLabelsSvg += `<text x="${xAt(i).toFixed(1)}" y="${H - 8}" text-anchor="middle" class="chart-axis-text">${esc(lbl)}</text>`;
     }
   });
@@ -328,42 +343,73 @@ export function renderAreaLineChart(
   const crosshair = container.querySelector(".chart-crosshair");
   const tooltip = container.querySelector(".chart-tooltip");
 
-  hit.addEventListener("mousemove", (ev) => {
-    const rect = svg.getBoundingClientRect();
-    if (!rect.width) return;
-    const relX = ((ev.clientX - rect.left) / rect.width) * W;
+  let hoverRaf = null;
+  let lastEv = null;
+  let lastIdx = -1;
+  let cachedSvgRect = null;
+  let cachedWrapRect = null;
+  let cachedTipWidth = 170;
+
+  const paintHover = () => {
+    hoverRaf = null;
+    const ev = lastEv;
+    if (!ev || !svg.isConnected) return;
+    if (!cachedSvgRect) cachedSvgRect = svg.getBoundingClientRect();
+    if (!cachedWrapRect) cachedWrapRect = wrap.getBoundingClientRect();
+    if (!cachedSvgRect.width) return;
+
+    const relX = ((ev.clientX - cachedSvgRect.left) / cachedSvgRect.width) * W;
     const ratio = Math.max(0, Math.min(1, (relX - padL) / plotW));
     const idx = isSparse
       ? Math.min(labels.length - 1, Math.floor(ratio * labels.length))
       : Math.round(ratio * (labels.length - 1));
-    const cx = xAt(idx);
-    crosshair.setAttribute("x1", cx.toFixed(1));
-    crosshair.setAttribute("x2", cx.toFixed(1));
-    crosshair.classList.remove("hidden");
 
-    const rows = series
-      .map((s) => {
-        const v = finiteVal(s.values[idx]);
-        const fv =
-          unit === "ms"
-            ? `${v.toFixed(1)} ms`
-            : unit === "bytes"
-            ? formatBytes(v)
-            : formatCompact(v);
-        return `<div class="tt-row"><span><i style="background:${safeColor(s.color)}"></i>${esc(s.name)}</span><strong>${esc(fv)}</strong></div>`;
-      })
-      .join("");
-    tooltip.innerHTML = `<div class="tt-title">${esc(labels[idx])}</div>${rows}`;
-    tooltip.classList.remove("hidden");
+    if (idx !== lastIdx) {
+      lastIdx = idx;
+      const cx = xAt(idx);
+      crosshair.setAttribute("x1", cx.toFixed(1));
+      crosshair.setAttribute("x2", cx.toFixed(1));
+      crosshair.classList.remove("hidden");
 
-    const wrapRect = wrap.getBoundingClientRect();
-    const px = ev.clientX - wrapRect.left;
-    const left = px > wrapRect.width * 0.62 ? Math.max(6, px - tooltip.offsetWidth - 12) : px + 12;
+      const rows = series
+        .map((s) => {
+          const v = finiteVal(s.values[idx]);
+          const fv =
+            unit === "ms"
+              ? `${v.toFixed(1)} ms`
+              : unit === "bytes"
+              ? formatBytes(v)
+              : formatCompact(v);
+          return `<div class="tt-row"><span><i style="background:${safeColor(s.color)}"></i>${esc(s.name)}</span><strong>${esc(fv)}</strong></div>`;
+        })
+        .join("");
+      tooltip.innerHTML = `<div class="tt-title">${esc(labels[idx])}</div>${rows}`;
+      tooltip.classList.remove("hidden");
+      cachedTipWidth = tooltip.offsetWidth || cachedTipWidth;
+    }
+
+    const px = ev.clientX - cachedWrapRect.left;
+    const left = px > cachedWrapRect.width * 0.62 ? Math.max(6, px - cachedTipWidth - 12) : px + 12;
     tooltip.style.left = `${left}px`;
     tooltip.style.top = `12px`;
+  };
+
+  hit.addEventListener("mouseenter", () => {
+    cachedSvgRect = svg.getBoundingClientRect();
+    cachedWrapRect = wrap.getBoundingClientRect();
+  });
+
+  hit.addEventListener("mousemove", (ev) => {
+    lastEv = ev;
+    if (!hoverRaf) hoverRaf = requestAnimationFrame(paintHover);
   });
 
   hit.addEventListener("mouseleave", () => {
+    if (hoverRaf) { cancelAnimationFrame(hoverRaf); hoverRaf = null; }
+    lastEv = null;
+    lastIdx = -1;
+    cachedSvgRect = null;
+    cachedWrapRect = null;
     crosshair.classList.add("hidden");
     tooltip.classList.add("hidden");
   });
@@ -440,6 +486,8 @@ function fmtAxisValue(val, unit) {
  */
 export function renderDonutChart(container, { slices = [], centerValue = "0", centerLabel = "Total" }) {
   if (!container) return;
+  const sig = JSON.stringify([currentThemeKey(), slices, centerValue, centerLabel]);
+  if (shouldSkipChartRender(container, sig)) return;
   const total = slices.reduce((a, s) => a + (Number(s.value) || 0), 0);
   const r = 46;
   const c = 2 * Math.PI * r;
@@ -490,6 +538,8 @@ export function renderDonutChart(container, { slices = [], centerValue = "0", ce
  */
 export function renderBarList(container, items = [], emptyText = "No traffic recorded") {
   if (!container) return;
+  const sig = JSON.stringify([currentThemeKey(), items, emptyText]);
+  if (shouldSkipChartRender(container, sig)) return;
   if (!items.length) {
     container.innerHTML = `<div class="chart-empty">${esc(emptyText)}</div>`;
     return;
@@ -534,6 +584,8 @@ export function renderBarList(container, items = [], emptyText = "No traffic rec
  */
 export function renderGuardFunnel(container, traffic) {
   if (!container) return;
+  const sig = JSON.stringify([currentThemeKey(), traffic]);
+  if (shouldSkipChartRender(container, sig)) return;
   const total = finiteVal(traffic?.total_requests);
   const rl = finiteVal(traffic?.total_rate_limited);
   const chIssued = finiteVal(traffic?.total_challenges_issued);
@@ -574,6 +626,14 @@ export function renderGuardFunnel(container, traffic) {
  */
 export function renderMiniTopo(container, { spec, liveNodes = [], liveLinks = [], onNodeClick }) {
   if (!container) return;
+  const sig = JSON.stringify([
+    currentThemeKey(),
+    Object.keys(spec?.nodes || {}),
+    (spec?.links || []).map((l) => [l.from, l.to, l.mode]),
+    (liveNodes || []).map((n) => [n.node_tag, n.online, n.roles]),
+    (liveLinks || []).map((l) => [l.node_tag, l.peer_tag, l.state, l.rtt_ms]),
+  ]);
+  if (shouldSkipChartRender(container, sig)) return;
   const nodeMap = spec?.nodes && Object.keys(spec.nodes).length ? spec.nodes : {};
   const tags = Object.keys(nodeMap).length
     ? Object.keys(nodeMap)

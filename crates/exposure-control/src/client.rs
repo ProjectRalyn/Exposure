@@ -170,7 +170,7 @@ impl ControlClient {
     }
 
     /// Return parsed `TopologySpec` using string-equality cached YAML to avoid repeated deep parses.
-    async fn cached_topology_spec(&self) -> Result<Arc<TopologySpec>> {
+    pub async fn cached_topology_spec(&self) -> Result<Arc<TopologySpec>> {
         let yaml = self.db.get_topology_yaml().await?;
         if let Some((ref cached_yaml, ref spec)) = *self.cached_topology.read().await {
             if cached_yaml == &yaml {
@@ -1791,30 +1791,54 @@ impl ControlClient {
         cache.certificates = dedup_certs.into_values().collect();
         cache.last_pulled_at = Some(Utc::now().to_rfc3339());
 
-        let arc_cache = Arc::new(cache.clone());
-        *self.telemetry_cache.write().await = arc_cache;
+        let needs_trunc = cache.summaries.len() > MAX_PERSISTED_SUMMARIES
+            || cache.fingerprints.len() > MAX_PERSISTED_FINGERPRINTS
+            || cache.recent_logs.len() > MAX_PERSISTED_LOGS
+            || cache.alerts.len() > MAX_PERSISTED_ALERTS;
+        let arc_cache = Arc::new(cache);
+        *self.telemetry_cache.write().await = Arc::clone(&arc_cache);
 
-        // Persist bounded telemetry snapshot to SQLite so Control restarts keep recent telemetry.
-        let mut persisted = cache;
-        if persisted.summaries.len() > MAX_PERSISTED_SUMMARIES {
-            persisted
-                .summaries
-                .sort_by(|a, b| b.minute_epoch.cmp(&a.minute_epoch));
-            persisted.summaries.truncate(MAX_PERSISTED_SUMMARIES);
-        }
-        if persisted.fingerprints.len() > MAX_PERSISTED_FINGERPRINTS {
-            persisted.fingerprints.truncate(MAX_PERSISTED_FINGERPRINTS);
-        }
-        if persisted.recent_logs.len() > MAX_PERSISTED_LOGS {
-            persisted.recent_logs.truncate(MAX_PERSISTED_LOGS);
-        }
-        if persisted.alerts.len() > MAX_PERSISTED_ALERTS {
-            persisted
-                .alerts
-                .sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
-            persisted.alerts.truncate(MAX_PERSISTED_ALERTS);
-        }
-        if let Err(e) = self.db.set_kv_json(KV_TELEMETRY_CACHE, &persisted).await {
+        // Persist bounded telemetry snapshot to SQLite inside `spawn_blocking` so multi-MB
+        // JSON serialization never stalls Tokio async workers, and avoid a full deep clone
+        // when the live snapshot already fits within persisted limits.
+        let persist_res = if !needs_trunc {
+            struct ArcSer<T>(Arc<T>);
+            impl<T: serde::Serialize> serde::Serialize for ArcSer<T> {
+                fn serialize<S: serde::Serializer>(
+                    &self,
+                    serializer: S,
+                ) -> std::result::Result<S::Ok, S::Error> {
+                    self.0.as_ref().serialize(serializer)
+                }
+            }
+            self.db
+                .set_kv_json_owned(KV_TELEMETRY_CACHE, ArcSer(arc_cache))
+                .await
+        } else {
+            let mut persisted = (*arc_cache).clone();
+            if persisted.summaries.len() > MAX_PERSISTED_SUMMARIES {
+                persisted
+                    .summaries
+                    .sort_by(|a, b| b.minute_epoch.cmp(&a.minute_epoch));
+                persisted.summaries.truncate(MAX_PERSISTED_SUMMARIES);
+            }
+            if persisted.fingerprints.len() > MAX_PERSISTED_FINGERPRINTS {
+                persisted.fingerprints.truncate(MAX_PERSISTED_FINGERPRINTS);
+            }
+            if persisted.recent_logs.len() > MAX_PERSISTED_LOGS {
+                persisted.recent_logs.truncate(MAX_PERSISTED_LOGS);
+            }
+            if persisted.alerts.len() > MAX_PERSISTED_ALERTS {
+                persisted
+                    .alerts
+                    .sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
+                persisted.alerts.truncate(MAX_PERSISTED_ALERTS);
+            }
+            self.db
+                .set_kv_json_owned(KV_TELEMETRY_CACHE, persisted)
+                .await
+        };
+        if let Err(e) = persist_res {
             warn!(error = %e, "failed to persist telemetry cache to SQLite");
         }
         Ok(pulled)

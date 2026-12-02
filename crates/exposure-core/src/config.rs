@@ -639,9 +639,10 @@ pub struct AbuseIpDbConfig {
     #[serde(default)]
     pub api_key: String,
     /// Maximum time (ms) an Ingress request may block on a *cold* AbuseIPDB lookup before the
-    /// answer is deferred to background enrichment (default 0 = never block a client request).
-    /// Only worth raising if the API consistently answers within the budget — otherwise the
-    /// wait is pure added latency on the hot path.
+    /// answer is deferred to background enrichment. Default `0` uses smart auto-wait: clean
+    /// browser requests pay 0 ms, while already-suspicious requests (`pre_abuse_score >= 25`)
+    /// wait up to 500 ms when `high_risk_action` is enforcing (`block` / `challenge` / `evilpot`).
+    /// Setting a non-zero value applies that explicit budget to all cold-cache requests.
     #[serde(default)]
     pub lookup_wait_ms: u16,
     /// Lookback window in days (1..=365, default 90).
@@ -1335,7 +1336,7 @@ pub struct IngressConfig {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exempt_ips: Vec<String>,
     /// Free CC0 GeoIP auto-sync and local country/continent database config.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub geoip: GeoIpConfig,
     /// OWASP CRS global settings (auto-update, paranoia level, globally disabled rule IDs).
     #[serde(default)]
@@ -1343,6 +1344,14 @@ pub struct IngressConfig {
     /// Compiled/synced OWASP CRS rule descriptors distributed from Control (falls back to built-in baseline when empty).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub crs_rules: Vec<WafRuleDescriptor>,
+}
+
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 impl IngressConfig {
@@ -2277,8 +2286,6 @@ pub struct IngressDefaults {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cert_store_dir: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default_guard: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_bucket: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_antibot: Option<String>,
@@ -2313,7 +2320,6 @@ impl Default for IngressDefaults {
             server_header: default_server_header(),
             clearance_secret: String::new(),
             cert_store_dir: None,
-            default_guard: None,
             default_bucket: None,
             default_antibot: None,
             default_waf: None,
@@ -2468,8 +2474,6 @@ pub enum ServiceIngressMode {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ServiceIngressOverride {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub guard: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bucket: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub antibot: Option<String>,
@@ -2550,8 +2554,6 @@ pub struct ServiceSpec {
     #[serde(default)]
     pub ingress: ServiceIngressScope,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub guard: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bucket: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub antibot: Option<String>,
@@ -2586,7 +2588,6 @@ impl Default for ServiceSpec {
             sni: None,
             source_cidrs: Vec::new(),
             ingress: ServiceIngressScope::default(),
-            guard: None,
             bucket: None,
             antibot: None,
             waf: None,
@@ -2607,10 +2608,7 @@ impl Default for ServiceSpec {
 pub struct TopologySpec {
     #[serde(default)]
     pub defaults: TopologyDefaults,
-    /// Globally reusable Guard profile templates selectable on any Ingress node/rule or Service (legacy unified).
-    #[serde(default)]
-    pub guard_templates: BTreeMap<String, GuardProfile>,
-    /// Globally reusable Rate-Limit bucket templates selectable per Ingress, Service, or Guard.
+    /// Globally reusable Rate-Limit bucket templates selectable per Ingress or Service.
     #[serde(default)]
     pub bucket_templates: BTreeMap<String, RateLimitBucket>,
     /// Globally reusable Antibot / Access / GeoIP templates selectable per Ingress or Service.
@@ -2791,5 +2789,11 @@ target_nodes: ["ingress-hk"]
         let order: CertOrderConfig = serde_yaml::from_str(order_yaml).unwrap();
         assert!(order.provider.is_none());
         assert_eq!(order.renew_before_days, 30);
+    }
+
+    #[test]
+    fn ingress_config_accepts_null_geoip() {
+        let parsed: super::IngressConfig = serde_json::from_str(r#"{"geoip": null}"#).unwrap();
+        assert_eq!(parsed.geoip, super::GeoIpConfig::default());
     }
 }

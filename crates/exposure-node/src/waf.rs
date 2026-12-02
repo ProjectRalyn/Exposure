@@ -7,10 +7,12 @@ use exposure_core::crs::{
 };
 use exposure_core::routing::normalize_path_for_match;
 use http::{HeaderMap, Method, header};
-use regex::{Regex, RegexBuilder};
+use regex::{Regex, RegexBuilder, RegexSet, RegexSetBuilder};
 
 /// Hard ceiling on request body bytes buffered for WAF inspection (prevents OOM DoS).
 pub const WAF_HARD_MAX_BODY_BYTES: usize = 256 * 1024;
+/// Hard ceiling on total bytes scanned per header/URI/query field with sliding windows.
+const MAX_HEAD_SCAN_BYTES: usize = 64 * 1024;
 /// Maximum UTF-8 bytes evaluated per regex window by the linear-time OWASP CRS engine.
 const MAX_CRS_SCAN_BYTES: usize = 8192;
 /// Overlap between adjacent scan windows so multi-KiB bodies cannot split a signature across chunks.
@@ -560,9 +562,68 @@ struct CompiledCrsRule {
     matcher: CompiledCrsMatcher,
 }
 
+struct TargetRegexIndex {
+    set: Option<RegexSet>,
+    set_rule_indices: Vec<usize>,
+    fallback_rule_indices: Vec<usize>,
+}
+
+impl TargetRegexIndex {
+    fn build(rules: &[CompiledCrsRule], patterns: &[Option<String>], pred: impl Fn(&CrsTargetFlags) -> bool) -> Self {
+        let mut set_patterns = Vec::new();
+        let mut set_rule_indices = Vec::new();
+        let mut fallback_rule_indices = Vec::new();
+        for (i, r) in rules.iter().enumerate() {
+            if !pred(&r.targets) {
+                continue;
+            }
+            if let Some(ref pat) = patterns[i] {
+                set_patterns.push(pat.as_str());
+                set_rule_indices.push(i);
+            } else {
+                fallback_rule_indices.push(i);
+            }
+        }
+        if set_patterns.is_empty() {
+            return Self {
+                set: None,
+                set_rule_indices,
+                fallback_rule_indices,
+            };
+        }
+        match RegexSetBuilder::new(&set_patterns)
+            .size_limit(8 * 1024 * 1024)
+            .dfa_size_limit(8 * 1024 * 1024)
+            .build()
+        {
+            Ok(set) => Self {
+                set: Some(set),
+                set_rule_indices,
+                fallback_rule_indices,
+            },
+            Err(_) => {
+                fallback_rule_indices.extend(set_rule_indices);
+                fallback_rule_indices.sort_unstable();
+                Self {
+                    set: None,
+                    set_rule_indices: Vec::new(),
+                    fallback_rule_indices,
+                }
+            }
+        }
+    }
+}
+
 /// Linear-time, ReDoS-safe compiled OWASP CRS rule engine shared across Ingress workers.
 pub struct CompiledCrsEngine {
     rules: Vec<CompiledCrsRule>,
+    uri_idx: TargetRegexIndex,
+    args_idx: TargetRegexIndex,
+    cookies_idx: TargetRegexIndex,
+    ua_idx: TargetRegexIndex,
+    referer_idx: TargetRegexIndex,
+    all_headers_idx: TargetRegexIndex,
+    specific_header_rules: Vec<usize>,
 }
 
 impl CompiledCrsEngine {
@@ -597,17 +658,18 @@ impl CompiledCrsEngine {
         }
 
         let mut compiled = Vec::new();
+        let mut regex_patterns: Vec<Option<String>> = Vec::new();
         for d in ordered.into_iter().take(MAX_CRS_RULES) {
             if !d.enabled || disabled.contains(&d.id) {
                 continue;
             }
-            let matcher = match d.operator.as_str() {
+            let (matcher, re_pat) = match d.operator.as_str() {
                 "rx" => match RegexBuilder::new(&d.pattern)
                     .size_limit(CRS_REGEX_SIZE_LIMIT)
                     .dfa_size_limit(CRS_REGEX_SIZE_LIMIT)
                     .build()
                 {
-                    Ok(re) => CompiledCrsMatcher::Regex(re),
+                    Ok(re) => (CompiledCrsMatcher::Regex(re), Some(d.pattern.clone())),
                     Err(e) => {
                         // Never fail silently: a dropped rule means lost attack coverage.
                         tracing::warn!(
@@ -629,28 +691,45 @@ impl CompiledCrsEngine {
                     if phrases.is_empty() {
                         continue;
                     }
-                    CompiledCrsMatcher::PhraseMatch(phrases)
+                    // Compile phrase alternation as an ASCII case-insensitive regex so `regex`
+                    // uses SIMD Aho-Corasick / Teddy instead of O(P*H*N) byte-window loops.
+                    let alt = format!(
+                        "(?i-u)(?:{})",
+                        phrases
+                            .iter()
+                            .map(|p| regex::escape(p))
+                            .collect::<Vec<_>>()
+                            .join("|")
+                    );
+                    match RegexBuilder::new(&alt)
+                        .size_limit(CRS_REGEX_SIZE_LIMIT)
+                        .dfa_size_limit(CRS_REGEX_SIZE_LIMIT)
+                        .build()
+                    {
+                        Ok(re) => (CompiledCrsMatcher::Regex(re), Some(alt)),
+                        Err(_) => (CompiledCrsMatcher::PhraseMatch(phrases), None),
+                    }
                 }
                 "contains" => {
                     let n = d.pattern.to_ascii_lowercase();
                     if n.is_empty() {
                         continue;
                     }
-                    CompiledCrsMatcher::Contains(n)
+                    (CompiledCrsMatcher::Contains(n), None)
                 }
                 "beginsWith" => {
                     let n = d.pattern.to_ascii_lowercase();
                     if n.is_empty() {
                         continue;
                     }
-                    CompiledCrsMatcher::BeginsWith(n)
+                    (CompiledCrsMatcher::BeginsWith(n), None)
                 }
                 "endsWith" => {
                     let n = d.pattern.to_ascii_lowercase();
                     if n.is_empty() {
                         continue;
                     }
-                    CompiledCrsMatcher::EndsWith(n)
+                    (CompiledCrsMatcher::EndsWith(n), None)
                 }
                 _ => continue,
             };
@@ -662,8 +741,32 @@ impl CompiledCrsEngine {
                 targets: CrsTargetFlags::from_targets(&d.targets),
                 matcher,
             });
+            regex_patterns.push(re_pat);
         }
-        Self { rules: compiled }
+        let uri_idx = TargetRegexIndex::build(&compiled, &regex_patterns, |t| t.uri);
+        let args_idx = TargetRegexIndex::build(&compiled, &regex_patterns, |t| t.args);
+        let cookies_idx = TargetRegexIndex::build(&compiled, &regex_patterns, |t| t.cookies);
+        let ua_idx =
+            TargetRegexIndex::build(&compiled, &regex_patterns, |t| t.user_agent || t.all_headers);
+        let referer_idx =
+            TargetRegexIndex::build(&compiled, &regex_patterns, |t| t.referer || t.all_headers);
+        let all_headers_idx =
+            TargetRegexIndex::build(&compiled, &regex_patterns, |t| t.all_headers);
+        let specific_header_rules: Vec<usize> = compiled
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| (!r.targets.specific_headers.is_empty()).then_some(i))
+            .collect();
+        Self {
+            rules: compiled,
+            uri_idx,
+            args_idx,
+            cookies_idx,
+            ua_idx,
+            referer_idx,
+            all_headers_idx,
+            specific_header_rules,
+        }
     }
 
     pub fn rule_count(&self) -> usize {
@@ -748,6 +851,63 @@ impl CompiledCrsEngine {
         None
     }
 
+    fn match_target_slice(
+        &self,
+        idx: &TargetRegexIndex,
+        cfg: &WafConfig,
+        max_pl: u8,
+        slice: &str,
+    ) -> Option<&CompiledCrsRule> {
+        if let Some(ref set) = idx.set {
+            for m in set.matches(slice) {
+                let rule = &self.rules[idx.set_rule_indices[m]];
+                if self.rule_active(cfg, rule, max_pl) {
+                    return Some(rule);
+                }
+            }
+        }
+        for &rule_i in &idx.fallback_rule_indices {
+            let rule = &self.rules[rule_i];
+            if self.rule_active(cfg, rule, max_pl) && rule.matcher.is_match(slice) {
+                return Some(rule);
+            }
+        }
+        None
+    }
+
+    fn match_target_windowed(
+        &self,
+        idx: &TargetRegexIndex,
+        cfg: &WafConfig,
+        max_pl: u8,
+        text: &str,
+    ) -> Option<&CompiledCrsRule> {
+        if text.is_empty() {
+            return None;
+        }
+        let capped = clamp_utf8_bytes(text, MAX_HEAD_SCAN_BYTES);
+        if capped.len() <= MAX_CRS_SCAN_BYTES {
+            return self.match_target_slice(idx, cfg, max_pl, capped);
+        }
+        let mut offset = 0usize;
+        while offset < capped.len() {
+            let start = snap_char_boundary_down(capped, offset);
+            let slice = clamp_utf8_bytes(&capped[start..], MAX_CRS_SCAN_BYTES);
+            if slice.is_empty() {
+                break;
+            }
+            if let Some(rule) = self.match_target_slice(idx, cfg, max_pl, slice) {
+                return Some(rule);
+            }
+            if start + slice.len() >= capped.len() {
+                break;
+            }
+            let advance = slice.len().saturating_sub(CRS_SCAN_OVERLAP_BYTES).max(1);
+            offset = start + advance;
+        }
+        None
+    }
+
     pub fn inspect_head(
         &self,
         cfg: &WafConfig,
@@ -762,134 +922,213 @@ impl CompiledCrsEngine {
             return WafVerdict::Allow;
         }
         let max_pl = cfg.crs_paranoia_level.clamp(1, 4);
-        let decoded_path = percent_decode_lossy(path);
-        let decoded_query = query.filter(|q| !q.is_empty()).map(percent_decode_lossy);
-        let query_tokens: Vec<Cow<'_, str>> = query
-            .filter(|q| !q.is_empty())
-            .map(|q| {
-                let mut out = Vec::new();
-                for p in q.split('&').take(MAX_WAF_QUERY_PARAMS) {
-                    if let Some((k, v)) = p.split_once('=') {
-                        if !k.is_empty() {
-                            out.push(percent_decode_lossy(k));
+
+        // 1. URI / Path (skip duplicate decoded scan when decoded == raw; use sliding windows for >8 KiB)
+        if !path.is_empty() && path != "/" {
+            if let Some(rule) = self.match_target_windowed(&self.uri_idx, cfg, max_pl, path) {
+                return Self::make_verdict(cfg.mode, rule, "path", path);
+            }
+            let decoded_path = percent_decode_lossy(path);
+            if decoded_path.as_ref() != path {
+                if let Some(rule) =
+                    self.match_target_windowed(&self.uri_idx, cfg, max_pl, decoded_path.as_ref())
+                {
+                    return Self::make_verdict(cfg.mode, rule, "path", decoded_path.as_ref());
+                }
+            }
+        }
+
+        // 2. Query parameters + full decoded query (sliding windows + tail scan past MAX_WAF_QUERY_PARAMS)
+        if let Some(q) = query.filter(|q| !q.is_empty()) {
+            let mut query_tail: Option<String> = None;
+            for (idx_p, p) in q.split('&').enumerate() {
+                if idx_p >= MAX_WAF_QUERY_PARAMS {
+                    let tail = query_tail.get_or_insert_with(String::new);
+                    if tail.len() < MAX_HEAD_SCAN_BYTES {
+                        if !tail.is_empty() {
+                            tail.push('&');
                         }
-                        if !v.is_empty() {
-                            out.push(percent_decode_lossy(v));
+                        tail.push_str(p);
+                    }
+                    continue;
+                }
+                if let Some((k, v)) = p.split_once('=') {
+                    if !k.is_empty() {
+                        let dk = percent_decode_lossy(k);
+                        if let Some(rule) =
+                            self.match_target_windowed(&self.args_idx, cfg, max_pl, dk.as_ref())
+                        {
+                            return Self::make_verdict(cfg.mode, rule, "query", dk.as_ref());
                         }
-                    } else if !p.is_empty() {
-                        out.push(percent_decode_lossy(p));
+                    }
+                    if !v.is_empty() {
+                        let dv = percent_decode_lossy(v);
+                        if let Some(rule) =
+                            self.match_target_windowed(&self.args_idx, cfg, max_pl, dv.as_ref())
+                        {
+                            return Self::make_verdict(cfg.mode, rule, "query", dv.as_ref());
+                        }
+                    }
+                } else if !p.is_empty() {
+                    let dp = percent_decode_lossy(p);
+                    if let Some(rule) =
+                        self.match_target_windowed(&self.args_idx, cfg, max_pl, dp.as_ref())
+                    {
+                        return Self::make_verdict(cfg.mode, rule, "query", dp.as_ref());
                     }
                 }
-                out
-            })
-            .unwrap_or_default();
+            }
+            if let Some(ref raw_tail) = query_tail {
+                let decoded_tail = percent_decode_lossy(raw_tail);
+                if let Some(rule) =
+                    self.match_target_windowed(&self.args_idx, cfg, max_pl, decoded_tail.as_ref())
+                {
+                    return Self::make_verdict(cfg.mode, rule, "query", decoded_tail.as_ref());
+                }
+            }
+            let decoded_query = percent_decode_lossy(q);
+            if let Some(rule) =
+                self.match_target_windowed(&self.args_idx, cfg, max_pl, decoded_query.as_ref())
+            {
+                return Self::make_verdict(cfg.mode, rule, "query", decoded_query.as_ref());
+            }
+        }
 
-        let cookie_items: Vec<Cow<'_, str>> = headers
-            .get_all(header::COOKIE)
-            .iter()
-            .filter_map(|hv| hv.to_str().ok())
-            .flat_map(|raw| raw.split(';'))
-            .take(MAX_WAF_COOKIE_ITEMS)
-            .flat_map(|item| {
-                let t = item.trim();
-                let mut items = Vec::new();
-                if !t.is_empty() {
+        // 3. Headers & Cookies (single lookup per header, RegexSet pre-filter, cookie tail scan)
+        if cfg.inspect_headers {
+            for hv in headers.get_all(header::USER_AGENT) {
+                if let Ok(ua) = hv.to_str() {
+                    if !ua.is_empty() {
+                        if let Some(rule) = self.match_target_windowed(&self.ua_idx, cfg, max_pl, ua)
+                        {
+                            return Self::make_verdict(cfg.mode, rule, "header:user-agent", ua);
+                        }
+                    }
+                }
+            }
+            for hv in headers.get_all(header::REFERER) {
+                if let Ok(referer) = hv.to_str() {
+                    if !referer.is_empty() {
+                        if let Some(rule) =
+                            self.match_target_windowed(&self.referer_idx, cfg, max_pl, referer)
+                        {
+                            return Self::make_verdict(cfg.mode, rule, "header:referer", referer);
+                        }
+                    }
+                }
+            }
+
+            let mut cookie_count = 0usize;
+            let mut cookie_tail: Option<String> = None;
+            for hv in headers.get_all(header::COOKIE) {
+                let Ok(raw) = hv.to_str() else { continue };
+                for item in raw.split(';') {
+                    let t = item.trim();
+                    if t.is_empty() {
+                        continue;
+                    }
+                    if cookie_count >= MAX_WAF_COOKIE_ITEMS {
+                        let tail = cookie_tail.get_or_insert_with(String::new);
+                        if tail.len() < MAX_HEAD_SCAN_BYTES {
+                            if !tail.is_empty() {
+                                tail.push(';');
+                            }
+                            tail.push_str(t);
+                        }
+                        continue;
+                    }
+                    cookie_count += 1;
                     if let Some((ck, cv)) = t.split_once('=') {
                         let ck = ck.trim();
                         let cv = cv.trim();
                         if !ck.is_empty() {
-                            items.push(percent_decode_lossy(ck));
-                        }
-                        if !cv.is_empty() {
-                            items.push(percent_decode_lossy(cv));
-                        }
-                    } else {
-                        items.push(percent_decode_lossy(t));
-                    }
-                }
-                items
-            })
-            .collect();
-
-        for rule in &self.rules {
-            if !self.rule_active(cfg, rule, max_pl) {
-                continue;
-            }
-            if rule.targets.uri
-                && !path.is_empty()
-                && path != "/"
-                && (rule.matcher.is_match(path) || rule.matcher.is_match(decoded_path.as_ref()))
-            {
-                return Self::make_verdict(cfg.mode, rule, "path", decoded_path.as_ref());
-            }
-            if rule.targets.args {
-                for val in &query_tokens {
-                    if rule.matcher.is_match(val.as_ref()) {
-                        return Self::make_verdict(cfg.mode, rule, "query", val.as_ref());
-                    }
-                }
-                if let Some(ref dq) = decoded_query {
-                    if rule.matcher.is_match(dq.as_ref()) {
-                        return Self::make_verdict(cfg.mode, rule, "query", dq.as_ref());
-                    }
-                }
-            }
-            if cfg.inspect_headers {
-                if rule.targets.user_agent || rule.targets.all_headers {
-                    for hv in headers.get_all(header::USER_AGENT) {
-                        if let Ok(ua) = hv.to_str() {
-                            if !ua.is_empty() && rule.matcher.is_match(ua) {
-                                return Self::make_verdict(cfg.mode, rule, "header:user-agent", ua);
-                            }
-                        }
-                    }
-                }
-                if rule.targets.referer || rule.targets.all_headers {
-                    for hv in headers.get_all(header::REFERER) {
-                        if let Ok(referer) = hv.to_str() {
-                            if !referer.is_empty() && rule.matcher.is_match(referer) {
+                            let dck = percent_decode_lossy(ck);
+                            if let Some(rule) = self.match_target_windowed(
+                                &self.cookies_idx,
+                                cfg,
+                                max_pl,
+                                dck.as_ref(),
+                            ) {
                                 return Self::make_verdict(
                                     cfg.mode,
                                     rule,
-                                    "header:referer",
-                                    referer,
+                                    "header:cookie",
+                                    dck.as_ref(),
                                 );
                             }
                         }
-                    }
-                }
-                if rule.targets.cookies {
-                    for cv in &cookie_items {
-                        if rule.matcher.is_match(cv.as_ref()) {
-                            return Self::make_verdict(
-                                cfg.mode,
-                                rule,
-                                "header:cookie",
-                                cv.as_ref(),
-                            );
-                        }
-                    }
-                }
-                if rule.targets.all_headers {
-                    for (h_name, loc) in [
-                        ("x-original-url", "header:x-original-url"),
-                        ("x-rewrite-url", "header:x-rewrite-url"),
-                        ("x-forwarded-for", "header:x-forwarded-for"),
-                        ("x-forwarded-host", "header:x-forwarded-host"),
-                        ("forwarded", "header:forwarded"),
-                        ("origin", "header:origin"),
-                        ("content-type", "header:content-type"),
-                        ("x-requested-with", "header:x-requested-with"),
-                        ("host", "header:host"),
-                    ] {
-                        for hv in headers.get_all(h_name) {
-                            if let Ok(s) = hv.to_str() {
-                                if rule.matcher.is_match(s) {
-                                    return Self::make_verdict(cfg.mode, rule, loc, s);
-                                }
+                        if !cv.is_empty() {
+                            let dcv = percent_decode_lossy(cv);
+                            if let Some(rule) = self.match_target_windowed(
+                                &self.cookies_idx,
+                                cfg,
+                                max_pl,
+                                dcv.as_ref(),
+                            ) {
+                                return Self::make_verdict(
+                                    cfg.mode,
+                                    rule,
+                                    "header:cookie",
+                                    dcv.as_ref(),
+                                );
                             }
                         }
+                    } else {
+                        let dt = percent_decode_lossy(t);
+                        if let Some(rule) = self.match_target_windowed(
+                            &self.cookies_idx,
+                            cfg,
+                            max_pl,
+                            dt.as_ref(),
+                        ) {
+                            return Self::make_verdict(cfg.mode, rule, "header:cookie", dt.as_ref());
+                        }
                     }
+                }
+            }
+            if let Some(ref raw_tail) = cookie_tail {
+                let decoded_tail = percent_decode_lossy(raw_tail);
+                if let Some(rule) = self.match_target_windowed(
+                    &self.cookies_idx,
+                    cfg,
+                    max_pl,
+                    decoded_tail.as_ref(),
+                ) {
+                    return Self::make_verdict(
+                        cfg.mode,
+                        rule,
+                        "header:cookie",
+                        decoded_tail.as_ref(),
+                    );
+                }
+            }
+
+            for (h_name, loc) in [
+                ("x-original-url", "header:x-original-url"),
+                ("x-rewrite-url", "header:x-rewrite-url"),
+                ("x-forwarded-for", "header:x-forwarded-for"),
+                ("x-forwarded-host", "header:x-forwarded-host"),
+                ("forwarded", "header:forwarded"),
+                ("origin", "header:origin"),
+                ("content-type", "header:content-type"),
+                ("x-requested-with", "header:x-requested-with"),
+                ("host", "header:host"),
+            ] {
+                for hv in headers.get_all(h_name) {
+                    if let Ok(s) = hv.to_str() {
+                        if let Some(rule) =
+                            self.match_target_windowed(&self.all_headers_idx, cfg, max_pl, s)
+                        {
+                            return Self::make_verdict(cfg.mode, rule, loc, s);
+                        }
+                    }
+                }
+            }
+
+            for &rule_i in &self.specific_header_rules {
+                let rule = &self.rules[rule_i];
+                if !self.rule_active(cfg, rule, max_pl) {
+                    continue;
                 }
                 for h_name in &rule.targets.specific_headers {
                     for hv in headers.get_all(h_name.as_str()) {
@@ -1941,6 +2180,42 @@ mod tests {
         assert!(
             crs.inspect_head(&cfg, "/login", None, &h2_cookies)
                 .is_block()
+        );
+
+        // 6. Bug #7: >64 dummy cookies, >128 query params, and >8 KiB padded URI/query must not bypass CRS
+        let mut many_cookies = String::new();
+        for i in 0..70 {
+            many_cookies.push_str(&format!("d{i}=1; "));
+        }
+        many_cookies.push_str("evil=' or 1==1 --");
+        let mut cookie_hdr = HeaderMap::new();
+        cookie_hdr.insert(
+            header::COOKIE,
+            HeaderValue::from_str(&many_cookies).unwrap(),
+        );
+        assert!(
+            crs.inspect_head(&cfg, "/login", None, &cookie_hdr)
+                .is_block(),
+            "payload after 64 dummy cookies must still be blocked"
+        );
+
+        let mut many_q = String::new();
+        for i in 0..140 {
+            many_q.push_str(&format!("p{i}=v{i}&"));
+        }
+        many_q.push_str(&"a".repeat(9000));
+        many_q.push_str("&x=%27+or+1%3D%3D1+--");
+        assert!(
+            crs.inspect_head(&cfg, "/search", Some(&many_q), &HeaderMap::new())
+                .is_block(),
+            "payload after 128 params and >8 KiB query must still be blocked"
+        );
+
+        let long_path = format!("/{}/../../etc/passwd", "x".repeat(9000));
+        assert!(
+            crs.inspect_head(&cfg, &long_path, None, &HeaderMap::new())
+                .is_block(),
+            "payload after >8 KiB path padding must still be blocked"
         );
     }
 }

@@ -46,18 +46,22 @@ where
 }
 
 fn evict_oldest_benign_half(map: &DashMap<String, BenignFpEntry>) {
-    let cur = map.len();
-    if cur < 2 {
+    if map.len() < 2 {
         return;
     }
     let mut entries: Vec<(bool, Instant)> = map
         .iter()
         .map(|e| (e.value().distinct_ips.len() >= 2, e.value().last_seen))
         .collect();
+    // Re-check after collecting: a concurrent `retain` may have drained `map` between
+    // `map.len()` and `map.iter()`, which would otherwise panic in `select_nth_unstable`.
+    if entries.len() < 2 {
+        return;
+    }
     let mid = entries.len() / 2;
     let (_, mid_val, _) = entries.select_nth_unstable(mid);
     let (cutoff_multi, cutoff_ts) = *mid_val;
-    let mut budget = cur / 2;
+    let mut budget = entries.len() / 2;
     map.retain(|_, v| {
         if budget == 0 {
             return true;

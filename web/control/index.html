@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -11,85 +11,106 @@
   <section id="login-view" class="login-shell">
     <form id="login-form" class="login-card">
       <div class="login-head-row">
-        <div class="brand-tag">EXPOSURE CONTROL</div>
+        <div class="brand-lockup">
+          <span class="brand-mark" aria-hidden="true">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 22 8.5 22 15.5 12 22 2 15.5 2 8.5 12 2"/><line x1="12" y1="22" x2="12" y2="15.5"/><polyline points="22 8.5 12 15.5 2 8.5"/></svg>
+          </span>
+          <span class="brand-tag">EXPOSURE CONTROL</span>
+        </div>
         <select id="sel-lang-login" class="select-sm lang-select" title="Language"></select>
       </div>
-      <h1>Sign in to Control Plane</h1>
-      <p class="muted-sm">Authenticate to manage hosts, services, smart DNS, security guards, and mesh topology.</p>
-      <label>
-        <span>Username</span>
-        <input id="login-user" type="text" autocomplete="username" required value="admin" />
-      </label>
-      <label>
-        <span>Password</span>
-        <input id="login-pass" type="password" autocomplete="current-password" required />
-      </label>
-      <button type="submit" class="btn primary">Sign In</button>
+      <div class="login-intro">
+        <h1>Sign in to Control Plane</h1>
+        <p class="muted-sm">Authenticate to manage hosts, services, smart DNS, security guards, and mesh topology.</p>
+      </div>
+      <div class="login-fields">
+        <label class="field">
+          <span>Username</span>
+          <input id="login-user" type="text" autocomplete="username" required value="admin" />
+        </label>
+        <label class="field">
+          <span>Password</span>
+          <input id="login-pass" type="password" autocomplete="current-password" required />
+        </label>
+      </div>
+      <button type="submit" class="btn primary lg full">Sign In</button>
       <p id="login-error" class="error hidden"></p>
     </form>
   </section>
 
   <!-- App Shell -->
   <div id="app-view" class="app-shell hidden">
-    <aside class="sidebar">
+    <div id="sidebar-backdrop" class="sidebar-backdrop hidden"></div>
+    <aside id="sidebar" class="sidebar">
       <div class="sidebar-head">
-        <div class="brand">EXPOSURE</div>
-        <span id="control-role-badge" class="pill ok">ACTIVE</span>
+        <div class="brand-lockup">
+          <span class="brand-mark" aria-hidden="true">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 22 8.5 22 15.5 12 22 2 15.5 2 8.5 12 2"/><line x1="12" y1="22" x2="12" y2="15.5"/><polyline points="22 8.5 12 15.5 2 8.5"/></svg>
+          </span>
+          <div class="brand">EXPOSURE</div>
+        </div>
+        <span id="control-role-badge" class="pill ok" data-i18n-skip>ACTIVE</span>
       </div>
 
       <div id="sidebar-bootstrap-status" class="bootstrap-card">
-        <span class="live-dot draft"></span>
+        <span id="bootstrap-dot" class="live-dot draft"></span>
         <div class="bootstrap-card-text">
           <div class="bootstrap-card-lbl">Bootstrap Link</div>
-          <div class="bootstrap-card-val">Checking…</div>
+          <div id="bootstrap-val" class="bootstrap-card-val" data-i18n-skip>Checking…</div>
         </div>
       </div>
 
       <nav class="nav">
-        <div class="nav-group-label">Monitor</div>
-        <button class="nav-item active" data-tab="overview">
-          <span class="nav-ic">◈</span>
-          <span class="nav-txt">Overview</span>
-        </button>
-        <button class="nav-item" data-tab="analytics">
-          <span class="nav-ic">▤</span>
-          <span class="nav-txt">Analytics</span>
-        </button>
-        <button class="nav-item" data-tab="logging">
-          <span class="nav-ic">◎</span>
-          <span class="nav-txt">Logging</span>
-        </button>
+        <div class="nav-group">
+          <div class="nav-group-label">Monitor</div>
+          <button type="button" class="nav-item active" data-tab="overview">
+            <span class="nav-ic" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/></svg></span>
+            <span class="nav-txt">Overview</span>
+          </button>
+          <button type="button" class="nav-item" data-tab="analytics">
+            <span class="nav-ic" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3v18h18"/><path d="m19 9-5 5-4-4-3 3"/></svg></span>
+            <span class="nav-txt">Analytics</span>
+          </button>
+          <button type="button" class="nav-item" data-tab="logging">
+            <span class="nav-ic" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="13" y2="17"/></svg></span>
+            <span class="nav-txt">Logging</span>
+          </button>
+        </div>
 
-        <div class="nav-group-label">Configure</div>
-        <button class="nav-item" data-tab="hosts">
-          <span class="nav-ic">◫</span>
-          <span class="nav-txt">Hosts</span>
-          <span id="nav-badge-hosts" class="nav-badge">0</span>
-        </button>
-        <button class="nav-item" data-tab="services">
-          <span class="nav-ic">⚡</span>
-          <span class="nav-txt">Services</span>
-          <span id="nav-badge-services" class="nav-badge">0</span>
-        </button>
-        <button class="nav-item" data-tab="domains">
-          <span class="nav-ic">◉</span>
-          <span class="nav-txt">Domains &amp; DNS</span>
-          <span id="nav-badge-domains" class="nav-badge">0</span>
-        </button>
-        <button class="nav-item" data-tab="security">
-          <span class="nav-ic">⛨</span>
-          <span class="nav-txt">Security</span>
-        </button>
-        <button class="nav-item" data-tab="topology">
-          <span class="nav-ic">❖</span>
-          <span class="nav-txt">Topology</span>
-        </button>
+        <div class="nav-group">
+          <div class="nav-group-label">Configure</div>
+          <button type="button" class="nav-item" data-tab="hosts">
+            <span class="nav-ic" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="7" rx="1.5"/><rect x="2" y="14" width="20" height="7" rx="1.5"/><line x1="6" y1="6.5" x2="6.01" y2="6.5"/><line x1="6" y1="17.5" x2="6.01" y2="17.5"/></svg></span>
+            <span class="nav-txt">Hosts</span>
+            <span id="nav-badge-hosts" class="nav-badge" data-i18n-skip>0</span>
+          </button>
+          <button type="button" class="nav-item" data-tab="services">
+            <span class="nav-ic" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/></svg></span>
+            <span class="nav-txt">Services</span>
+            <span id="nav-badge-services" class="nav-badge" data-i18n-skip>0</span>
+          </button>
+          <button type="button" class="nav-item" data-tab="domains">
+            <span class="nav-ic" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg></span>
+            <span class="nav-txt">Domains &amp; DNS</span>
+            <span id="nav-badge-domains" class="nav-badge" data-i18n-skip>0</span>
+          </button>
+          <button type="button" class="nav-item" data-tab="security">
+            <span class="nav-ic" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg></span>
+            <span class="nav-txt">Security</span>
+          </button>
+          <button type="button" class="nav-item" data-tab="topology">
+            <span class="nav-ic" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/></svg></span>
+            <span class="nav-txt">Topology</span>
+          </button>
+        </div>
 
-        <div class="nav-group-label">System</div>
-        <button class="nav-item" data-tab="system">
-          <span class="nav-ic">⚙</span>
-          <span class="nav-txt">System</span>
-        </button>
+        <div class="nav-group">
+          <div class="nav-group-label">System</div>
+          <button type="button" class="nav-item" data-tab="system">
+            <span class="nav-ic" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></span>
+            <span class="nav-txt">System</span>
+          </button>
+        </div>
       </nav>
 
       <div class="sidebar-foot">
@@ -100,102 +121,114 @@
           </div>
           <select id="sel-lang" class="select-sm lang-select" title="Language"></select>
         </div>
-        <button id="btn-logout" class="btn ghost full">Sign Out</button>
+        <button id="btn-logout" type="button" class="btn ghost full">Sign Out</button>
       </div>
     </aside>
 
-    <main class="main">
+    <div class="workspace-col">
       <!-- Top Header -->
       <header class="topbar">
         <div class="topbar-left">
-          <h2 id="page-title">Overview</h2>
-          <span id="topbar-updated" class="topbar-meta"></span>
+          <button id="btn-sidebar-toggle" type="button" class="btn sm ghost icon-only mobile-only">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="4" y1="7" x2="20" y2="7"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="17" x2="20" y2="17"/></svg>
+          </button>
+          <div class="topbar-title-group">
+            <h2 id="page-title">Overview</h2>
+            <span id="topbar-updated" class="topbar-meta" data-i18n-skip></span>
+          </div>
         </div>
         <div class="topbar-actions">
-          <select id="sel-time-window" class="select-sm" title="Stats time window">
-            <option value="300">Window: 5m</option>
-            <option value="900">Window: 15m</option>
-            <option value="1800">Window: 30m</option>
-            <option value="3600" selected>Window: 1h</option>
-            <option value="21600">Window: 6h</option>
-            <option value="43200">Window: 12h</option>
-            <option value="86400">Window: 24h</option>
-            <option value="604800">Window: 7d</option>
-            <option value="2592000">Window: 30d</option>
-            <option value="0">Window: All</option>
-            <option value="custom">Window: Custom…</option>
-          </select>
-          <div id="time-custom-wrap" class="time-custom-wrap hidden">
-            <input id="inp-time-from" type="datetime-local" class="input-sm" title="Start time" />
-            <span class="muted-sm">→</span>
-            <input id="inp-time-to" type="datetime-local" class="input-sm" title="End time" />
-            <button id="btn-time-apply" type="button" class="btn sm primary">Apply</button>
+          <div class="topbar-controls">
+            <select id="sel-time-window" class="select-sm" title="Stats time window">
+              <option value="300">Window: 5m</option>
+              <option value="900">Window: 15m</option>
+              <option value="1800">Window: 30m</option>
+              <option value="3600" selected>Window: 1h</option>
+              <option value="21600">Window: 6h</option>
+              <option value="43200">Window: 12h</option>
+              <option value="86400">Window: 24h</option>
+              <option value="604800">Window: 7d</option>
+              <option value="2592000">Window: 30d</option>
+              <option value="0">Window: All</option>
+              <option value="custom">Window: Custom…</option>
+            </select>
+            <div id="time-custom-wrap" class="time-custom-wrap hidden">
+              <input id="inp-time-from" type="datetime-local" class="input-sm" title="Start time" />
+              <span class="muted-sm">→</span>
+              <input id="inp-time-to" type="datetime-local" class="input-sm" title="End time" />
+              <button id="btn-time-apply" type="button" class="btn sm primary">Apply</button>
+            </div>
+            <select id="sel-auto-refresh" class="select-sm" title="Auto refresh interval">
+              <option value="0">Auto: Off</option>
+              <option value="10000">Auto: 10s</option>
+              <option value="30000" selected>Auto: 30s</option>
+            </select>
           </div>
-          <select id="sel-auto-refresh" class="select-sm" title="Auto refresh interval">
-            <option value="0">Auto: Off</option>
-            <option value="10000">Auto: 10s</option>
-            <option value="30000" selected>Auto: 30s</option>
-          </select>
-          <button id="btn-pull-all" class="btn sm">Pull Telemetry</button>
-          <button id="btn-discover" class="btn sm">Discover</button>
-          <button id="btn-refresh" class="btn sm primary">Refresh</button>
+          <span class="topbar-divider" aria-hidden="true"></span>
+          <div class="topbar-btns">
+            <button id="btn-pull-all" type="button" class="btn sm ghost">Pull Telemetry</button>
+            <button id="btn-discover" type="button" class="btn sm ghost">Discover</button>
+            <button id="btn-refresh" type="button" class="btn sm primary">Refresh</button>
+          </div>
         </div>
       </header>
 
-      <!-- Global Draft & Deploy Bar (Always available across configuration tabs) -->
+      <!-- Global Draft & Deploy Bar -->
       <div id="global-deploy-bar" class="deploy-bar hidden">
         <div class="deploy-bar-left">
           <span id="deploy-status-pill" class="pill ok">All changes deployed</span>
           <div class="btn-row">
-            <button id="btn-global-undo" class="btn sm ghost" disabled title="Undo (Ctrl+Z)">↶</button>
-            <button id="btn-global-redo" class="btn sm ghost" disabled title="Redo (Ctrl+Y)">↷</button>
-            <button id="btn-global-diff" class="btn sm ghost hidden">Diff</button>
-            <button id="btn-global-discard" class="btn sm ghost hidden">Discard Draft</button>
+            <button id="btn-global-undo" type="button" class="btn sm ghost" disabled title="Undo (Ctrl+Z)">↶</button>
+            <button id="btn-global-redo" type="button" class="btn sm ghost" disabled title="Redo (Ctrl+Y)">↷</button>
+            <button id="btn-global-diff" type="button" class="btn sm ghost hidden">Diff</button>
+            <button id="btn-global-discard" type="button" class="btn sm ghost hidden">Discard Draft</button>
           </div>
         </div>
         <div class="deploy-bar-right">
-          <button id="btn-global-validate" class="btn sm">Validate</button>
-          <button id="btn-global-preflight" class="btn sm">Preflight</button>
-          <button id="btn-global-save-draft" class="btn sm">Save Draft</button>
-          <button id="btn-global-deploy" class="btn sm primary">Deploy &amp; Push</button>
-          <button id="btn-global-deploy-dns" class="btn sm accent-outline">Deploy + Sync DNS</button>
+          <button id="btn-global-validate" type="button" class="btn sm ghost">Validate</button>
+          <button id="btn-global-preflight" type="button" class="btn sm ghost">Preflight</button>
+          <button id="btn-global-save-draft" type="button" class="btn sm">Save Draft</button>
+          <button id="btn-global-deploy" type="button" class="btn sm primary">Deploy &amp; Push</button>
+          <button id="btn-global-deploy-dns" type="button" class="btn sm accent-outline">Deploy + Sync DNS</button>
         </div>
       </div>
 
       <!-- Global Validation / Error Strip -->
       <div id="global-val-bar" class="val-bar hidden"></div>
 
-      <!-- 1. Overview -->
-      <section id="tab-overview" class="tab-panel"></section>
+      <main class="main">
+        <!-- 1. Overview -->
+        <section id="tab-overview" class="tab-panel"></section>
 
-      <!-- 2. Hosts (Nodes + Links + Onboarding) -->
-      <section id="tab-hosts" class="tab-panel hidden"></section>
+        <!-- 2. Hosts -->
+        <section id="tab-hosts" class="tab-panel hidden"></section>
 
-      <!-- 3. Services (Service-Centric Declarative Exposure) -->
-      <section id="tab-services" class="tab-panel hidden"></section>
+        <!-- 3. Services -->
+        <section id="tab-services" class="tab-panel hidden"></section>
 
-      <!-- 4. Domains & DNS (Split-Horizon + Remote Records + Certs + Providers) -->
-      <section id="tab-domains" class="tab-panel hidden"></section>
+        <!-- 4. Domains & DNS -->
+        <section id="tab-domains" class="tab-panel hidden"></section>
 
-      <!-- 5. Security (Guards + Buckets + Custom Pages with Preview) -->
-      <section id="tab-security" class="tab-panel hidden"></section>
+        <!-- 5. Security -->
+        <section id="tab-security" class="tab-panel hidden"></section>
 
-      <!-- 6. Topology (Pure Physical Mesh Canvas & Service Route Tracer) -->
-      <section id="tab-topology" class="tab-panel hidden"></section>
+        <!-- 6. Topology -->
+        <section id="tab-topology" class="tab-panel hidden"></section>
 
-      <!-- 7. Analytics -->
-      <section id="tab-analytics" class="tab-panel hidden"></section>
+        <!-- 7. Analytics -->
+        <section id="tab-analytics" class="tab-panel hidden"></section>
 
-      <!-- 8. Logging (Access URL Logs + Visitor & Fingerprint Explorer) -->
-      <section id="tab-logging" class="tab-panel hidden"></section>
+        <!-- 8. Logging -->
+        <section id="tab-logging" class="tab-panel hidden"></section>
 
-      <!-- 9. System (Defaults + Versions + Audit + YAML) -->
-      <section id="tab-system" class="tab-panel hidden"></section>
-    </main>
+        <!-- 9. System -->
+        <section id="tab-system" class="tab-panel hidden"></section>
+      </main>
+    </div>
   </div>
 
   <!-- Floating Toast Stack -->
-  <div id="toast-stack" class="toast-stack"></div>
+  <div id="toast-stack" class="toast-stack" aria-live="polite"></div>
 
   <!-- Slide-Over Drawer -->
   <div id="drawer-backdrop" class="drawer-backdrop hidden">
@@ -205,7 +238,7 @@
           <h3 id="drawer-title">Details</h3>
           <div id="drawer-subtitle" class="muted-sm hidden"></div>
         </div>
-        <button id="btn-drawer-close" class="btn sm ghost" type="button">✕</button>
+        <button id="btn-drawer-close" class="btn sm ghost icon-only" type="button" aria-label="Close">✕</button>
       </div>
       <div id="drawer-body" class="drawer-body"></div>
       <div id="drawer-footer" class="drawer-footer hidden"></div>
@@ -217,7 +250,7 @@
     <div class="modal-card">
       <div class="modal-head">
         <h3 id="modal-title">Details</h3>
-        <button id="btn-modal-close" class="btn sm ghost" type="button">✕</button>
+        <button id="btn-modal-close" class="btn sm ghost icon-only" type="button" aria-label="Close">✕</button>
       </div>
       <div id="modal-body" class="modal-body"></div>
       <div id="modal-footer" class="modal-footer"></div>

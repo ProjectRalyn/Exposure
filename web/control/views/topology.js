@@ -1,19 +1,41 @@
-// Pure Physical Mesh Topology Canvas & Service Route Tracer
+// Physical Mesh Topology Canvas & Service Route Tracer (Non-Destructive, rAF-Throttled)
 import { themeColors } from "../charts.js";
 import { t } from "../i18n.js";
 import { resolveServiceTargetIngresses } from "../store.js";
-import { el, esc, parseNum, showToast } from "../ui.js";
+import {
+  createViewShell,
+  el,
+  esc,
+  parseNum,
+  patchAttr,
+  patchClass,
+  patchHtml,
+  patchText,
+  reconcileList,
+  showToast,
+  syncInputValue,
+} from "../ui.js";
 
 const POS_STORAGE_KEY = "exposure_topo_positions_v2";
-const NODE_W = 224;
-const NODE_DEFAULT_H = 104;
+const NODE_W = 196;
+const NODE_DEFAULT_H = 98;
 const GRID_STEP = 20;
+const MM_W = 148;
+const MM_H = 96;
+const SVG_NS = "http://www.w3.org/2000/svg";
 
 function loadPositions() {
-  try { return JSON.parse(localStorage.getItem(POS_STORAGE_KEY) || "{}"); } catch { return {}; }
+  try {
+    return JSON.parse(localStorage.getItem(POS_STORAGE_KEY) || "{}");
+  } catch {
+    return {};
+  }
 }
+
 function savePositions(pos) {
-  try { localStorage.setItem(POS_STORAGE_KEY, JSON.stringify(pos)); } catch {}
+  try {
+    localStorage.setItem(POS_STORAGE_KEY, JSON.stringify(pos));
+  } catch {}
 }
 
 function rectAnchor(rect, target) {
@@ -45,117 +67,59 @@ export function createTopologyView({ api, store, navigate }) {
     panDrag: null,
     wireDrag: null,
     suppressCanvasClick: false,
-    wiredGlobalEvents: false,
-    shellRendered: false,
+    hasFittedOnce: false,
+    mounted: false,
+    rafId: null,
+    pendingPointer: null,
+    edgePool: new Map(), // idx -> { g, hit, vis, pill, txt }
+    mmTransform: null, // { ox, oy, sc }
   };
 
-  function ensureShell() {
-    const root = el("tab-topology");
-    if (!root) return;
-    if (state.shellRendered && el("topo-canvas")) {
-      updateToolbarLabels();
-      return;
-    }
-    state.shellRendered = true;
-    root.innerHTML = `
-      <div class="panel topo-panel">
-        <div class="topo-toolbar">
-          <div class="btn-row">
-            <button id="btn-topo-connect" class="btn sm">${esc(t("Connect"))}</button>
-            <button id="btn-topo-auto-layout" class="btn sm">${esc(t("Auto Layout"))}</button>
-            <div class="toolbar-sep"></div>
-            <select id="topo-trace-select" class="select-sm" title="Highlight compiled service path">
-              <option value="">${esc(t("Trace Service: Off"))}</option>
-            </select>
-          </div>
-          <div class="btn-row">
-            <button id="btn-topo-go-hosts" class="btn sm">${esc(t("Configure Host →"))}</button>
-            <button id="btn-topo-go-services" class="btn sm">${esc(t("Manage Services →"))}</button>
-          </div>
-        </div>
+  /* ==================== GEOMETRY & COORDINATES ==================== */
 
-        <div class="topo-workspace">
-          <div id="topo-canvas" class="topo-canvas">
-            <div id="topo-viewport" class="topo-viewport">
-              <svg id="topo-svg" class="topo-svg" viewBox="-4000 -4000 8000 8000">
-                <defs>
-                  <marker id="arrow-ondemand" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-                    <path d="M 0 1 L 10 5 L 0 9 z" style="fill:var(--accent)"></path>
-                  </marker>
-                  <marker id="arrow-tunnel" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-                    <path d="M 0 1 L 10 5 L 0 9 z" style="fill:var(--ok)"></path>
-                  </marker>
-                  <marker id="arrow-selected" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
-                    <path d="M 0 1 L 10 5 L 0 9 z" style="fill:var(--warn)"></path>
-                  </marker>
-                  <marker id="arrow-danger" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
-                    <path d="M 0 1 L 10 5 L 0 9 z" style="fill:var(--danger)"></path>
-                  </marker>
-                </defs>
-              </svg>
-              <div id="topo-nodes-layer" class="topo-nodes-layer"></div>
-            </div>
-
-            <div class="topo-float-bar">
-              <button id="btn-zoom-out" class="btn sm">−</button>
-              <span id="topo-zoom-label" class="zoom-lbl">100%</span>
-              <button id="btn-zoom-in" class="btn sm">+</button>
-              <button id="btn-zoom-fit" class="btn sm">${esc(t("Fit"))}</button>
-              <button id="btn-toggle-grid" class="btn sm active">${esc(t("Grid"))}</button>
-              <button id="btn-toggle-live" class="btn sm active">${esc(t("Live"))}</button>
-            </div>
-            <div id="topo-minimap" class="topo-minimap"></div>
-            <div id="topo-connect-hint" class="topo-hint hidden">${esc(t("Click source host, then click target host to create a mesh link (Esc to cancel)"))}</div>
-          </div>
-          <aside id="topo-inspector" class="topo-inspector"></aside>
-        </div>
-      </div>
-    `;
-    wireCanvasEvents();
-  }
-
-  function updateToolbarLabels() {
-    if (el("btn-topo-connect")) el("btn-topo-connect").textContent = t("Connect");
-    if (el("btn-topo-auto-layout")) el("btn-topo-auto-layout").textContent = t("Auto Layout");
-    if (el("btn-topo-go-hosts")) el("btn-topo-go-hosts").textContent = t("Configure Host →");
-    if (el("btn-topo-go-services")) el("btn-topo-go-services").textContent = t("Manage Services →");
-    if (el("btn-zoom-fit")) el("btn-zoom-fit").textContent = t("Fit");
-    if (el("btn-toggle-grid")) el("btn-toggle-grid").textContent = t("Grid");
-    if (el("btn-toggle-live")) el("btn-toggle-live").textContent = t("Live");
-    if (el("topo-connect-hint")) el("topo-connect-hint").textContent = t("Click source host, then click target host to create a mesh link (Esc to cancel)");
-  }
-
-  function screenToWorld(clientX, clientY) {
-    const rect = el("topo-canvas").getBoundingClientRect();
+  function screenToWorld(clientX, clientY, cachedRect = null) {
+    const rect = cachedRect || el("topo-canvas")?.getBoundingClientRect();
+    if (!rect) return { x: 0, y: 0 };
     return {
       x: (clientX - rect.left - state.view.tx) / state.view.scale,
       y: (clientY - rect.top - state.view.ty) / state.view.scale,
     };
   }
 
-  function applyViewportTransform() {
+  function nodeRect(tag) {
+    const p = state.positions[tag] || { x: 40, y: 40 };
+    return { x: p.x, y: p.y, w: NODE_W, h: state.nodeHeights[tag] || NODE_DEFAULT_H };
+  }
+
+  function ensurePositions() {
+    const tags = Object.keys(store.spec.nodes || {});
+    let changed = false;
+    tags.forEach((tag, idx) => {
+      if (!state.positions[tag]) {
+        state.positions[tag] = { x: 40 + (idx % 3) * 260, y: 40 + Math.floor(idx / 3) * 170 };
+        changed = true;
+      }
+    });
+    if (changed) savePositions(state.positions);
+  }
+
+  function applyViewportTransform({ skipMinimapFull = false } = {}) {
     const vp = el("topo-viewport");
-    if (vp) vp.style.transform = `translate(${state.view.tx}px, ${state.view.ty}px) scale(${state.view.scale})`;
+    if (vp) {
+      vp.style.transform = `translate(${state.view.tx}px, ${state.view.ty}px) scale(${state.view.scale})`;
+    }
     const canvas = el("topo-canvas");
     if (canvas) {
       const sz = Math.max(10, GRID_STEP * state.view.scale);
       canvas.style.backgroundSize = `${sz}px ${sz}px`;
       canvas.style.backgroundPosition = `${state.view.tx}px ${state.view.ty}px`;
     }
-    if (el("topo-zoom-label")) el("topo-zoom-label").textContent = `${Math.round(state.view.scale * 100)}%`;
-    renderMinimap();
-  }
-
-  function ensurePositions() {
-    const tags = Object.keys(store.spec.nodes || {});
-    let idx = 0;
-    for (const tag of tags) {
-      if (!state.positions[tag]) {
-        state.positions[tag] = { x: 40 + (idx % 3) * 290, y: 40 + Math.floor(idx / 3) * 190 };
-      }
-      idx++;
+    patchText(el("topo-zoom-label"), `${Math.round(state.view.scale * 100)}%`);
+    if (skipMinimapFull) {
+      updateMinimapViewportRect();
+    } else {
+      syncMinimap();
     }
-    savePositions(state.positions);
   }
 
   function autoLayout() {
@@ -172,11 +136,11 @@ export function createTopologyView({ api, store, navigate }) {
     const ordered = [cols.ingress, cols.relay, cols.egress, cols.maintainer, cols.other].filter((c) => c.length > 0);
     ordered.forEach((colTags, ci) => {
       colTags.forEach((tag, ri) => {
-        state.positions[tag] = { x: 40 + ci * 310, y: 40 + ri * 190 };
+        state.positions[tag] = { x: 40 + ci * 280, y: 40 + ri * 170 };
       });
     });
     savePositions(state.positions);
-    render();
+    update("layout");
     fitToView();
   }
 
@@ -201,7 +165,16 @@ export function createTopologyView({ api, store, navigate }) {
     const rect = canvas.getBoundingClientRect();
     if (rect.width < 50 || rect.height < 50) return;
     const pad = 64;
-    const scale = Math.max(0.4, Math.min(1.25, Math.min(rect.width / Math.max(100, maxX - minX + pad * 2), rect.height / Math.max(100, maxY - minY + pad * 2))));
+    const scale = Math.max(
+      0.4,
+      Math.min(
+        1.25,
+        Math.min(
+          rect.width / Math.max(100, maxX - minX + pad * 2),
+          rect.height / Math.max(100, maxY - minY + pad * 2)
+        )
+      )
+    );
     state.view.scale = scale;
     state.view.tx = (rect.width - (maxX - minX) * scale) / 2 - minX * scale;
     state.view.ty = (rect.height - (maxY - minY) * scale) / 2 - minY * scale;
@@ -220,13 +193,10 @@ export function createTopologyView({ api, store, navigate }) {
       applyViewportTransform();
     }
     state.selected = { type: "node", tag };
-    render();
+    update("select");
   }
 
-  function nodeRect(tag) {
-    const p = state.positions[tag] || { x: 40, y: 40 };
-    return { x: p.x, y: p.y, w: NODE_W, h: state.nodeHeights[tag] || NODE_DEFAULT_H };
-  }
+  /* ==================== HELPERS ==================== */
 
   function findLiveLinkHealth(link) {
     const peerName = link.peer_tag || link.to;
@@ -275,6 +245,7 @@ export function createTopologyView({ api, store, navigate }) {
         tunnel_direction: isTunnel ? "outbound" : null,
         bidirectional: false,
         expected_client_addr: null,
+        max_bandwidth_bps: null,
         endpoints: [{ address: `${targetIp}:${port}`, priority: 10, weight: 100 }],
         reverse_endpoints: [],
       });
@@ -282,10 +253,26 @@ export function createTopologyView({ api, store, navigate }) {
     });
     state.selected = { type: "link", index: newIdx };
     showToast(`Created ${isTunnel ? "tunnel" : "on-demand"} link: ${fromTag} → ${toTag}`);
-    render();
+    update("mutate");
   }
 
-  function refreshTracerDropdown() {
+  /* ==================== TOOLBAR & TRACER ==================== */
+
+  function updateToolbarLabels() {
+    patchText(el("btn-topo-connect"), t("Connect"));
+    patchText(el("btn-topo-auto-layout"), t("Auto Layout"));
+    patchText(el("btn-topo-go-hosts"), t("Configure Host →"));
+    patchText(el("btn-topo-go-services"), t("Manage Services →"));
+    patchText(el("btn-zoom-fit"), t("Fit"));
+    patchText(el("btn-toggle-grid"), t("Grid"));
+    patchText(el("btn-toggle-live"), t("Live"));
+    patchText(
+      el("topo-connect-hint"),
+      t("Click source host, then click target host to create a mesh link (Esc to cancel)")
+    );
+  }
+
+  function syncTracerDropdown() {
     const sel = el("topo-trace-select");
     if (!sel) return;
     const svcs = new Set(Object.keys(store.spec.services || {}));
@@ -294,421 +281,638 @@ export function createTopologyView({ api, store, navigate }) {
       for (const s of Object.keys(n.egress?.services || {})) svcs.add(s);
     }
     const sorted = [...svcs].sort();
-    sel.innerHTML =
-      `<option value="">${esc(t("Trace Service: Off"))}</option>` +
-      sorted.map((s) => `<option value="${esc(s)}" ${state.tracedService === s ? "selected" : ""}>Trace: ${esc(s)}</option>`).join("");
+    const offLabel = t("Trace Service: Off");
+    const sig = `${offLabel}|${sorted.join("|")}`;
+    if (sel.dataset.sig !== sig) {
+      sel.dataset.sig = sig;
+      sel.innerHTML =
+        `<option value="">${esc(offLabel)}</option>` +
+        sorted.map((s) => `<option value="${esc(s)}">Trace: ${esc(s)}</option>`).join("");
+    }
+    syncInputValue(sel, state.tracedService);
   }
 
-  function renderEdges() {
-    const svg = el("topo-svg");
-    if (!svg) return;
-    const defs = svg.querySelector("defs");
-    svg.innerHTML = "";
-    if (defs) svg.appendChild(defs);
-    const ns = "http://www.w3.org/2000/svg";
-    const traced = getTracedSets();
+  /* ==================== NON-DESTRUCTIVE SVG EDGES ==================== */
 
+  function buildPairGroups(links) {
     const pairGroups = new Map();
-    (store.spec.links || []).forEach((l, i) => {
+    links.forEach((l, i) => {
       const key = [l.from, l.to].sort().join("|");
       if (!pairGroups.has(key)) pairGroups.set(key, []);
       pairGroups.get(key).push(i);
     });
+    return pairGroups;
+  }
 
-    (store.spec.links || []).forEach((link, idx) => {
-      if (!store.spec.nodes[link.from] || !store.spec.nodes[link.to]) return;
-      const rA = nodeRect(link.from);
-      const rB = nodeRect(link.to);
-      const cA = { x: rA.x + rA.w / 2, y: rA.y + rA.h / 2 };
-      const cB = { x: rB.x + rB.w / 2, y: rB.y + rB.h / 2 };
+  function computeEdgeGeometry(link, idx, pairGroups) {
+    const rA = nodeRect(link.from);
+    const rB = nodeRect(link.to);
+    const cA = { x: rA.x + rA.w / 2, y: rA.y + rA.h / 2 };
+    const cB = { x: rB.x + rB.w / 2, y: rB.y + rB.h / 2 };
 
-      const siblings = pairGroups.get([link.from, link.to].sort().join("|")) || [idx];
-      const sibPos = siblings.indexOf(idx);
-      const curveOffset = siblings.length > 1 ? (sibPos - (siblings.length - 1) / 2) * 58 : 0;
+    const siblings = pairGroups.get([link.from, link.to].sort().join("|")) || [idx];
+    const sibPos = siblings.indexOf(idx);
+    const curveOffset = siblings.length > 1 ? (sibPos - (siblings.length - 1) / 2) * 58 : 0;
 
-      const dx = cB.x - cA.x;
-      const dy = cB.y - cA.y;
-      const len = Math.hypot(dx, dy) || 1;
-      const nx = -dy / len;
-      const ny = dx / len;
-      const midCtrl = { x: (cA.x + cB.x) / 2 + nx * curveOffset, y: (cA.y + cB.y) / 2 + ny * curveOffset };
-      const start = rectAnchor(rA, curveOffset ? midCtrl : cB);
-      const end = rectAnchor(rB, curveOffset ? midCtrl : cA);
-      // A tunnel is dialed by exactly one side, so the arrowhead must follow the *initiating*
-      // direction instead of being drawn as bidirectional: `outbound` = `from` dials `to`,
-      // `inbound` = `to` dials `from`.
-      const isInboundTunnel = link.mode === "tunnel" && link.tunnel_direction === "inbound";
-      const arrowFrom = isInboundTunnel ? end : start;
-      const arrowTo = isInboundTunnel ? start : end;
-      const d = `M ${arrowFrom.x.toFixed(1)} ${arrowFrom.y.toFixed(1)} Q ${midCtrl.x.toFixed(1)} ${midCtrl.y.toFixed(1)} ${arrowTo.x.toFixed(1)} ${arrowTo.y.toFixed(1)}`;
-      const labelPos = {
-        x: 0.25 * arrowFrom.x + 0.5 * midCtrl.x + 0.25 * arrowTo.x,
-        y: 0.25 * arrowFrom.y + 0.5 * midCtrl.y + 0.25 * arrowTo.y,
-      };
+    const dx = cB.x - cA.x;
+    const dy = cB.y - cA.y;
+    const len = Math.hypot(dx, dy) || 1;
+    const nx = -dy / len;
+    const ny = dx / len;
+    const midCtrl = { x: (cA.x + cB.x) / 2 + nx * curveOffset, y: (cA.y + cB.y) / 2 + ny * curveOffset };
+    const start = rectAnchor(rA, curveOffset ? midCtrl : cB);
+    const end = rectAnchor(rB, curveOffset ? midCtrl : cA);
+    const isInboundTunnel = link.mode === "tunnel" && link.tunnel_direction === "inbound";
+    const arrowFrom = isInboundTunnel ? end : start;
+    const arrowTo = isInboundTunnel ? start : end;
+    const d = `M ${arrowFrom.x.toFixed(1)} ${arrowFrom.y.toFixed(1)} Q ${midCtrl.x.toFixed(1)} ${midCtrl.y.toFixed(1)} ${arrowTo.x.toFixed(1)} ${arrowTo.y.toFixed(1)}`;
+    const labelPos = {
+      x: 0.25 * arrowFrom.x + 0.5 * midCtrl.x + 0.25 * arrowTo.x,
+      y: 0.25 * arrowFrom.y + 0.5 * midCtrl.y + 0.25 * arrowTo.y,
+    };
+    return { d, labelPos, isInboundTunnel };
+  }
 
+  function getOrCreateEdgeDom(group, idx) {
+    let entry = state.edgePool.get(idx);
+    if (entry && entry.g.parentNode === group) return entry;
+
+    const g = document.createElementNS(SVG_NS, "g");
+    const hit = document.createElementNS(SVG_NS, "path");
+    hit.setAttribute("class", "topo-edge-hit");
+    hit.setAttribute("stroke", "transparent");
+    hit.setAttribute("stroke-width", "18");
+    hit.setAttribute("fill", "none");
+
+    const vis = document.createElementNS(SVG_NS, "path");
+    vis.setAttribute("class", "topo-edge");
+    vis.setAttribute("fill", "none");
+
+    const pill = document.createElementNS(SVG_NS, "rect");
+    pill.setAttribute("class", "topo-edge-pill");
+    pill.setAttribute("height", "20");
+    pill.setAttribute("rx", "10");
+    pill.style.cursor = "pointer";
+    pill.style.pointerEvents = "all";
+
+    const txt = document.createElementNS(SVG_NS, "text");
+    txt.setAttribute("class", "topo-edge-label");
+    txt.setAttribute("text-anchor", "middle");
+    txt.setAttribute("font-weight", "600");
+    txt.style.pointerEvents = "none";
+
+    const onSelect = (ev) => {
+      ev.stopPropagation();
+      const targetIdx = Number(g.dataset.linkIdx);
+      if (Number.isFinite(targetIdx)) {
+        state.selected = { type: "link", index: targetIdx };
+        update("select");
+      }
+    };
+    hit.addEventListener("click", onSelect);
+    pill.addEventListener("click", onSelect);
+
+    g.appendChild(hit);
+    g.appendChild(vis);
+    g.appendChild(pill);
+    g.appendChild(txt);
+    group.appendChild(g);
+
+    entry = { g, hit, vis, pill, txt, badgeW: 72 };
+    state.edgePool.set(idx, entry);
+    return entry;
+  }
+
+  function syncEdges() {
+    const group = el("topo-edges-group");
+    if (!group) return;
+    const links = store.spec.links || [];
+    const nodes = store.spec.nodes || {};
+    const traced = getTracedSets();
+    const pairGroups = buildPairGroups(links);
+    const tc = themeColors();
+    const activeIndices = new Set();
+
+    links.forEach((link, idx) => {
+      if (!nodes[link.from] || !nodes[link.to]) return;
+      activeIndices.add(idx);
+      const entry = getOrCreateEdgeDom(group, idx);
+      entry.g.dataset.linkIdx = String(idx);
+
+      const { d, labelPos, isInboundTunnel } = computeEdgeGeometry(link, idx, pairGroups);
       const isSelected = state.selected?.type === "link" && state.selected.index === idx;
       const isTraced = traced ? traced.edgePairs.has(`${link.from}->${link.to}`) : false;
-      const isDimmed = traced && !isTraced && !isSelected;
+      const isDimmed = Boolean(traced && !isTraced && !isSelected);
       const liveH = state.showLiveOverlay ? findLiveLinkHealth(link) : null;
 
-      const tc = themeColors();
       let stroke = link.mode === "tunnel" ? tc.ok : tc.accent;
       let marker = link.mode === "tunnel" ? "url(#arrow-tunnel)" : "url(#arrow-ondemand)";
-      if (liveH?.state === "DOWN") { stroke = tc.danger; marker = "url(#arrow-danger)"; }
-      else if (liveH?.state === "DEGRADED") { stroke = tc.warn; marker = "url(#arrow-selected)"; }
-      if (isSelected) { stroke = tc.warn; marker = "url(#arrow-selected)"; }
-      if (isTraced) { stroke = traced.hasErr ? tc.danger : tc.accent; }
+      if (liveH?.state === "DOWN") {
+        stroke = tc.danger;
+        marker = "url(#arrow-danger)";
+      } else if (liveH?.state === "DEGRADED") {
+        stroke = tc.warn;
+        marker = "url(#arrow-selected)";
+      }
+      if (isSelected) {
+        stroke = tc.warn;
+        marker = "url(#arrow-selected)";
+      }
+      if (isTraced) {
+        stroke = traced.hasErr ? tc.danger : tc.accent;
+      }
 
-      const isBidi = link.mode === "on-demand" && link.bidirectional !== false && (link.reverse_endpoints || []).length > 0;
+      const isBidi =
+        link.mode === "on-demand" && link.bidirectional !== false && (link.reverse_endpoints || []).length > 0;
 
-      const g = document.createElementNS(ns, "g");
-      if (isDimmed) g.setAttribute("opacity", "0.22");
+      patchAttr(entry.g, "opacity", isDimmed ? "0.22" : null);
+      patchAttr(entry.hit, "d", d);
+      patchAttr(entry.vis, "d", d);
+      patchAttr(entry.vis, "stroke", stroke);
+      patchAttr(entry.vis, "stroke-width", isSelected || isTraced ? "3.2" : "2.2");
+      patchAttr(entry.vis, "stroke-dasharray", link.mode === "tunnel" ? "7 5" : null);
+      patchAttr(entry.vis, "marker-end", marker);
+      patchAttr(entry.vis, "marker-start", isBidi ? marker : null);
 
-      const hit = document.createElementNS(ns, "path");
-      hit.setAttribute("d", d);
-      hit.setAttribute("stroke", "transparent");
-      hit.setAttribute("stroke-width", "18");
-      hit.setAttribute("fill", "none");
-      hit.style.cursor = "pointer";
-      hit.style.pointerEvents = "stroke";
-      hit.addEventListener("click", (ev) => {
-        ev.stopPropagation();
-        state.selected = { type: "link", index: idx };
-        render();
-      });
-
-      const vis = document.createElementNS(ns, "path");
-      vis.setAttribute("d", d);
-      vis.setAttribute("fill", "none");
-      vis.setAttribute("stroke", stroke);
-      vis.setAttribute("stroke-width", isSelected || isTraced ? "3.2" : "2.2");
-      if (link.mode === "tunnel") vis.setAttribute("stroke-dasharray", "7 5");
-      vis.setAttribute("marker-end", marker);
-      if (isBidi) vis.setAttribute("marker-start", marker);
-      if (isTraced) vis.classList.add("edge-traced");
-      vis.style.pointerEvents = "none";
-
-      let lblText = link.mode === "tunnel" ? (isInboundTunnel ? "tunnel · in" : "tunnel · out") : isBidi ? "on-demand ⇄" : "on-demand";
+      let lblText =
+        link.mode === "tunnel"
+          ? isInboundTunnel
+            ? "tunnel · in"
+            : "tunnel · out"
+          : isBidi
+          ? "on-demand ⇄"
+          : "on-demand";
       if (liveH) {
         const rtt = liveH.rtt_ms != null ? `${liveH.rtt_ms}ms` : "";
         const q = liveH.queued_requests > 0 ? ` · Q:${liveH.queued_requests}` : "";
         lblText = `${liveH.state}${rtt ? ` · ${rtt}` : ""}${q}`;
       }
-      const badgeW = Math.max(66, lblText.length * 6.5 + 14);
-      const pill = document.createElementNS(ns, "rect");
-      pill.setAttribute("x", (labelPos.x - badgeW / 2).toFixed(1));
-      pill.setAttribute("y", (labelPos.y - 10).toFixed(1));
-      pill.setAttribute("width", badgeW.toFixed(1));
-      pill.setAttribute("height", "20");
-      pill.setAttribute("rx", "10");
-      pill.setAttribute("fill", isSelected ? "#1e293b" : "#0f172a");
-      pill.setAttribute("stroke", stroke);
-      pill.setAttribute("stroke-width", isSelected ? "1.6" : "1");
-      pill.style.cursor = "pointer";
-      pill.style.pointerEvents = "all";
-      pill.addEventListener("click", (ev) => {
-        ev.stopPropagation();
-        state.selected = { type: "link", index: idx };
-        render();
-      });
+      const badgeW = Math.max(66, lblText.length * 6.4 + 14);
+      entry.badgeW = badgeW;
 
-      const txt = document.createElementNS(ns, "text");
-      txt.setAttribute("x", labelPos.x.toFixed(1));
-      txt.setAttribute("y", (labelPos.y + 3.5).toFixed(1));
-      txt.setAttribute("text-anchor", "middle");
-      txt.setAttribute("fill", isSelected ? tc.warn : tc.text);
-      txt.setAttribute("font-size", "10.5");
-      txt.setAttribute("font-weight", "600");
-      txt.style.pointerEvents = "none";
-      txt.textContent = lblText;
+      patchAttr(entry.pill, "x", (labelPos.x - badgeW / 2).toFixed(1));
+      patchAttr(entry.pill, "y", (labelPos.y - 10).toFixed(1));
+      patchAttr(entry.pill, "width", badgeW.toFixed(1));
+      patchAttr(entry.pill, "fill", isSelected ? "var(--surface-2)" : "var(--surface)");
+      patchAttr(entry.pill, "stroke", stroke);
+      patchAttr(entry.pill, "stroke-width", isSelected ? "1.6" : "1");
 
-      g.appendChild(hit);
-      g.appendChild(vis);
-      g.appendChild(pill);
-      g.appendChild(txt);
-      svg.appendChild(g);
+      patchAttr(entry.txt, "x", labelPos.x.toFixed(1));
+      patchAttr(entry.txt, "y", (labelPos.y + 3.5).toFixed(1));
+      patchAttr(entry.txt, "fill", isSelected ? tc.warn : tc.text);
+      patchText(entry.txt, lblText);
     });
 
-    if (state.wireDrag) {
-      const fromR = nodeRect(state.wireDrag.fromTag);
-      const start = { x: fromR.x + fromR.w, y: fromR.y + fromR.h / 2 };
-      const line = document.createElementNS(ns, "line");
-      line.setAttribute("x1", start.x.toFixed(1));
-      line.setAttribute("y1", start.y.toFixed(1));
-      line.setAttribute("x2", state.wireDrag.curX.toFixed(1));
-      line.setAttribute("y2", state.wireDrag.curY.toFixed(1));
-      line.setAttribute("stroke", themeColors().warn);
-      line.setAttribute("stroke-width", "2.5");
-      line.setAttribute("stroke-dasharray", "6 4");
-      svg.appendChild(line);
+    // Remove stale SVG edge groups
+    for (const [idx, entry] of state.edgePool.entries()) {
+      if (!activeIndices.has(idx)) {
+        entry.g.remove();
+        state.edgePool.delete(idx);
+      }
     }
+
+    syncWirePreview();
   }
 
-  function renderNodes() {
+  /** Fast path during node drag: only updates SVG path/label coordinates for edges touching `draggedTag`. */
+  function updateEdgeGeometryForNode(draggedTag) {
+    const links = store.spec.links || [];
+    const nodes = store.spec.nodes || {};
+    const pairGroups = buildPairGroups(links);
+    links.forEach((link, idx) => {
+      if (link.from !== draggedTag && link.to !== draggedTag) return;
+      if (!nodes[link.from] || !nodes[link.to]) return;
+      const entry = state.edgePool.get(idx);
+      if (!entry) return;
+      const { d, labelPos } = computeEdgeGeometry(link, idx, pairGroups);
+      patchAttr(entry.hit, "d", d);
+      patchAttr(entry.vis, "d", d);
+      patchAttr(entry.pill, "x", (labelPos.x - entry.badgeW / 2).toFixed(1));
+      patchAttr(entry.pill, "y", (labelPos.y - 10).toFixed(1));
+      patchAttr(entry.txt, "x", labelPos.x.toFixed(1));
+      patchAttr(entry.txt, "y", (labelPos.y + 3.5).toFixed(1));
+    });
+  }
+
+  function syncWirePreview() {
+    const line = el("topo-wire-preview");
+    if (!line) return;
+    if (!state.wireDrag) {
+      patchClass(line, "hidden", true);
+      return;
+    }
+    const fromR = nodeRect(state.wireDrag.fromTag);
+    const start = { x: fromR.x + fromR.w, y: fromR.y + fromR.h / 2 };
+    patchAttr(line, "x1", start.x.toFixed(1));
+    patchAttr(line, "y1", start.y.toFixed(1));
+    patchAttr(line, "x2", state.wireDrag.curX.toFixed(1));
+    patchAttr(line, "y2", state.wireDrag.curY.toFixed(1));
+    patchClass(line, "hidden", false);
+  }
+
+  /* ==================== NON-DESTRUCTIVE NODE CARDS ==================== */
+
+  function createNodeCard([tag]) {
+    const card = document.createElement("div");
+    card.className = "topo-node";
+    card.dataset.nodeTag = tag;
+    card.innerHTML = `
+      <div class="topo-node-head">
+        <div class="topo-node-title-wrap">
+          <span class="live-dot draft" data-n-dot></span>
+          <span class="topo-node-title" data-n-title></span>
+        </div>
+        <span class="rev-badge" data-n-rev></span>
+      </div>
+      <div class="topo-roles" data-n-roles></div>
+      <div class="topo-node-meta" style="display:flex;justify-content:space-between;gap:6px;margin-top:6px;">
+        <span data-n-ip style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"></span>
+        <span data-n-state></span>
+      </div>
+      <div class="node-port port-e" title="Drag to link"></div>
+    `;
+
+    card.querySelector(".node-port.port-e").addEventListener("mousedown", (ev) => {
+      ev.stopPropagation();
+      ev.preventDefault();
+      const canvasRect = el("topo-canvas")?.getBoundingClientRect() || null;
+      const pt = screenToWorld(ev.clientX, ev.clientY, canvasRect);
+      state.wireDrag = { fromTag: card.dataset.nodeTag, curX: pt.x, curY: pt.y, canvasRect };
+      syncWirePreview();
+    });
+
+    card.addEventListener("mousedown", (ev) => {
+      if (ev.button !== 0 || ev.target.closest(".node-port")) return;
+      ev.stopPropagation();
+      const nodeTag = card.dataset.nodeTag;
+      if (state.connectMode) {
+        if (!state.connectSource) {
+          state.connectSource = nodeTag;
+          syncNodes();
+        } else if (state.connectSource === nodeTag) {
+          state.connectSource = null;
+          syncNodes();
+        } else {
+          const src = state.connectSource;
+          state.connectSource = null;
+          state.connectMode = false;
+          patchClass(el("btn-topo-connect"), "primary", false);
+          patchClass(el("topo-connect-hint"), "hidden", true);
+          createLinkBetween(src, nodeTag);
+        }
+        return;
+      }
+      const canvasRect = el("topo-canvas")?.getBoundingClientRect() || null;
+      const pt = screenToWorld(ev.clientX, ev.clientY, canvasRect);
+      const pos = state.positions[nodeTag] || { x: 40, y: 40 };
+      state.dragNode = {
+        tag: nodeTag,
+        card,
+        startWorldX: pt.x,
+        startWorldY: pt.y,
+        origX: pos.x,
+        origY: pos.y,
+        canvasRect,
+        moved: false,
+      };
+    });
+
+    card.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      if (state.connectMode || state.suppressCanvasClick) return;
+      state.selected = { type: "node", tag: card.dataset.nodeTag };
+      update("select");
+    });
+
+    return card;
+  }
+
+  function syncNodes() {
     const layer = el("topo-nodes-layer");
     if (!layer) return;
     ensurePositions();
-    layer.innerHTML = "";
     const liveMap = store.liveNodeMap();
     const traced = getTracedSets();
+    const entries = Object.entries(store.spec.nodes || {});
 
-    for (const [tag, node] of Object.entries(store.spec.nodes || {})) {
-      const pos = state.positions[tag] || { x: 40, y: 40 };
-      const live = liveMap.get(tag);
-      const isSelected = state.selected?.type === "node" && state.selected.tag === tag;
-      const isConnSrc = state.connectMode && state.connectSource === tag;
-      const isTraced = traced ? traced.nodes.has(tag) : false;
-      const isDimmed = traced && !isTraced && !isSelected;
+    reconcileList(layer, entries, {
+      getKey: ([tag]) => tag,
+      create: createNodeCard,
+      update: (card, [tag, node]) => {
+        const pos = state.positions[tag] || { x: 40, y: 40 };
+        const live = liveMap.get(tag);
+        const isSelected = state.selected?.type === "node" && state.selected.tag === tag;
+        const isConnSrc = state.connectMode && state.connectSource === tag;
+        const isTraced = traced ? traced.nodes.has(tag) : false;
+        const isDimmed = Boolean(traced && !isTraced && !isSelected);
 
-      const card = document.createElement("div");
-      card.className = `topo-node${isSelected ? " selected" : ""}${isConnSrc ? " connect-source" : ""}${isTraced ? " traced" : ""}${isDimmed ? " dimmed" : ""}`;
-      card.dataset.nodeTag = tag;
-      card.style.left = `${pos.x}px`;
-      card.style.top = `${pos.y}px`;
+        card.dataset.nodeTag = tag;
+        patchClass(card, "selected", isSelected);
+        card.style.left = `${pos.x}px`;
+        card.style.top = `${pos.y}px`;
+        card.style.opacity = isDimmed ? "0.32" : "";
+        card.style.borderColor = isConnSrc ? "var(--warn)" : isTraced && !isSelected ? "var(--accent-hi)" : "";
 
-      const roles = ["ingress", "relay", "egress", "maintainer"]
-        .filter((r) => node.roles?.[r])
-        .map((r) => `<span class="role-chip ${r}">${r}</span>`)
-        .join("");
+        const dot = card.querySelector("[data-n-dot]");
+        const dotCls = !live ? "draft" : live.online ? "online" : "offline";
+        if (dot) dot.className = `live-dot ${dotCls}`;
 
-      const dotCls = !live ? "draft" : live.online ? "online" : "offline";
-      const ipMeta = node.external_ips?.length ? node.external_ips[0] : node.link_listener?.listen_addr || "outbound";
+        patchText(card.querySelector("[data-n-title]"), tag);
 
-      card.innerHTML = `
-        <div class="topo-node-head">
-          <div class="topo-node-title">
-            <span class="live-dot ${dotCls}"></span>
-            <span>${esc(tag)}</span>
-          </div>
-          <span class="topo-node-seq">${
-            live
-              ? `<span class="rev-badge ${store.latestRevision && live.config_revision !== store.latestRevision ? "drift" : ""}">${esc(live.config_revision || "—")}</span>`
-              : "draft"
-          }</span>
-        </div>
-        <div class="topo-node-roles">${roles || '<span class="muted-sm">no roles</span>'}</div>
-        <div class="topo-node-meta">
-          <span>${esc(ipMeta)}</span>
-          <span>${live ? (live.online ? "ONLINE" : "OFFLINE") : "DRAFT"}</span>
-        </div>
-        <div class="topo-port out" title="Drag to link"></div>
-      `;
-
-      card.querySelector(".topo-port.out").addEventListener("mousedown", (ev) => {
-        ev.stopPropagation();
-        ev.preventDefault();
-        const pt = screenToWorld(ev.clientX, ev.clientY);
-        state.wireDrag = { fromTag: tag, curX: pt.x, curY: pt.y };
-        renderEdges();
-      });
-
-      card.addEventListener("mousedown", (ev) => {
-        if (ev.button !== 0 || ev.target.closest(".topo-port")) return;
-        ev.stopPropagation();
-        if (state.connectMode) {
-          if (!state.connectSource) {
-            state.connectSource = tag;
-            renderNodes();
-          } else if (state.connectSource === tag) {
-            state.connectSource = null;
-            renderNodes();
-          } else {
-            const src = state.connectSource;
-            state.connectSource = null;
-            state.connectMode = false;
-            el("btn-topo-connect")?.classList.remove("primary");
-            el("topo-connect-hint")?.classList.add("hidden");
-            createLinkBetween(src, tag);
-          }
-          return;
+        const revEl = card.querySelector("[data-n-rev]");
+        if (revEl) {
+          const drift = Boolean(live && store.latestRevision && live.config_revision !== store.latestRevision);
+          patchText(revEl, live ? live.config_revision || "—" : "draft");
+          revEl.style.color = drift ? "var(--warn)" : "";
+          revEl.style.borderColor = drift ? "var(--warn)" : "";
         }
-        const pt = screenToWorld(ev.clientX, ev.clientY);
-        state.dragNode = { tag, startWorldX: pt.x, startWorldY: pt.y, origX: pos.x, origY: pos.y, moved: false };
-      });
 
-      card.addEventListener("click", (ev) => {
-        ev.stopPropagation();
-        if (state.connectMode || state.suppressCanvasClick) return;
-        state.selected = { type: "node", tag };
-        render();
-      });
+        const rolesEl = card.querySelector("[data-n-roles]");
+        const rolesHtml =
+          ["ingress", "relay", "egress", "maintainer"]
+            .filter((r) => node.roles?.[r])
+            .map((r) => `<span class="role-chip ${r}">${r}</span>`)
+            .join("") || `<span class="muted-sm">no roles</span>`;
+        patchHtml(rolesEl, rolesHtml, { guardFocus: false });
 
-      layer.appendChild(card);
-      state.nodeHeights[tag] = card.offsetHeight || NODE_DEFAULT_H;
-    }
+        const ipMeta = node.external_ips?.length ? node.external_ips[0] : node.link_listener?.listen_addr || "outbound";
+        patchText(card.querySelector("[data-n-ip]"), ipMeta);
+        patchText(card.querySelector("[data-n-state]"), live ? (live.online ? "ONLINE" : "OFFLINE") : "DRAFT");
+
+        if (card.offsetHeight > 0) state.nodeHeights[tag] = card.offsetHeight;
+      },
+    });
   }
 
-  function renderMinimap() {
-    const mm = el("topo-minimap");
-    const canvas = el("topo-canvas");
-    if (!mm || !canvas) return;
+  /* ==================== NON-DESTRUCTIVE MINIMAP ==================== */
+
+  function syncMinimap() {
+    const edgesG = el("topo-mm-edges");
+    const nodesG = el("topo-mm-nodes");
+    if (!edgesG || !nodesG) return;
     const tags = Object.keys(store.spec.nodes || {});
-    if (!tags.length) { mm.innerHTML = ""; return; }
+    if (!tags.length) {
+      edgesG.textContent = "";
+      nodesG.textContent = "";
+      state.mmTransform = null;
+      patchClass(el("topo-mm-vp"), "hidden", true);
+      return;
+    }
+
     let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
     for (const tag of tags) {
       const r = nodeRect(tag);
-      minX = Math.min(minX, r.x); minY = Math.min(minY, r.y);
-      maxX = Math.max(maxX, r.x + r.w); maxY = Math.max(maxY, r.y + r.h);
+      minX = Math.min(minX, r.x);
+      minY = Math.min(minY, r.y);
+      maxX = Math.max(maxX, r.x + r.w);
+      maxY = Math.max(maxY, r.y + r.h);
     }
     const pad = 60;
     const w = Math.max(300, maxX - minX + pad * 2);
     const h = Math.max(200, maxY - minY + pad * 2);
-    const ox = minX - pad, oy = minY - pad;
-    const mw = 152, mh = 96;
-    const sc = Math.min(mw / w, mh / h);
+    const ox = minX - pad;
+    const oy = minY - pad;
+    const sc = Math.min(MM_W / w, MM_H / h);
+    state.mmTransform = { ox, oy, sc };
+
     const mx = (x) => ((x - ox) * sc).toFixed(1);
     const my = (y) => ((y - oy) * sc).toFixed(1);
-
     const tc = themeColors();
-    const edgesSvg = (store.spec.links || [])
-      .filter((l) => store.spec.nodes[l.from] && store.spec.nodes[l.to])
+    const nodes = store.spec.nodes || {};
+
+    const validLinks = (store.spec.links || []).filter((l) => nodes[l.from] && nodes[l.to]);
+    const edgesHtml = validLinks
       .map((l) => {
-        const a = nodeRect(l.from), b = nodeRect(l.to);
-        return `<line x1="${mx(a.x + a.w / 2)}" y1="${my(a.y + a.h / 2)}" x2="${mx(b.x + b.w / 2)}" y2="${my(b.y + b.h / 2)}" stroke="${l.mode === "tunnel" ? tc.ok : tc.accent}" stroke-width="1" opacity="0.7" />`;
+        const a = nodeRect(l.from);
+        const b = nodeRect(l.to);
+        return `<line x1="${mx(a.x + a.w / 2)}" y1="${my(a.y + a.h / 2)}" x2="${mx(b.x + b.w / 2)}" y2="${my(b.y + b.h / 2)}" stroke="${l.mode === "tunnel" ? tc.ok : tc.accent}" stroke-width="1" opacity="0.65" />`;
       })
       .join("");
-    const nodesSvg = tags
+    const nodesHtml = tags
       .map((tag) => {
         const r = nodeRect(tag);
         const sel = state.selected?.type === "node" && state.selected.tag === tag;
-        return `<rect x="${mx(r.x)}" y="${my(r.y)}" width="${Math.max(4, r.w * sc).toFixed(1)}" height="${Math.max(3, r.h * sc).toFixed(1)}" rx="2" fill="${sel ? tc.warn : tc.accent}" />`;
+        return `<rect x="${mx(r.x)}" y="${my(r.y)}" width="${Math.max(4, r.w * sc).toFixed(1)}" height="${Math.max(3, r.h * sc).toFixed(1)}" rx="1.5" fill="${sel ? tc.warn : tc.accent}" />`;
       })
       .join("");
-    mm.innerHTML = `<svg width="${mw}" height="${mh}" viewBox="0 0 ${mw} ${mh}">${edgesSvg}${nodesSvg}</svg>`;
+
+    patchHtml(edgesG, edgesHtml, { guardFocus: false });
+    patchHtml(nodesG, nodesHtml, { guardFocus: false });
+    updateMinimapViewportRect();
   }
 
-  function renderInspector() {
-    const box = el("topo-inspector");
-    if (!box) return;
-    if (!state.selected) {
-      const nodeCnt = Object.keys(store.spec.nodes || {}).length;
-      const linkCnt = (store.spec.links || []).length;
-      const svcCnt = Object.keys(store.spec.services || {}).length;
-      box.innerHTML = `
-        <div class="inspector-empty">
-          <h3>Mesh Topology</h3>
-          <p class="muted-sm">${esc(t("Select a host or mesh link on the canvas to inspect its connections. Use Hosts & Services tabs for detailed configuration."))}</p>
-          <div class="inspector-stats">
-            <div><strong>${nodeCnt}</strong><span>Hosts</span></div>
-            <div><strong>${linkCnt}</strong><span>Links</span></div>
-            <div><strong>${svcCnt}</strong><span>Services</span></div>
-          </div>
-          <div class="btn-row" style="justify-content:center;margin-top:14px;">
-            <button type="button" id="ins-go-hosts" class="btn sm">${esc(t("Configure Host →"))}</button>
-            <button type="button" id="ins-go-svcs" class="btn sm primary">${esc(t("Manage Services →"))}</button>
-          </div>
-        </div>`;
-      el("ins-go-hosts")?.addEventListener("click", () => navigate("hosts"));
-      el("ins-go-svcs")?.addEventListener("click", () => navigate("services"));
-      return;
-    }
+  function updateMinimapViewportRect() {
+    const vpRect = el("topo-mm-vp");
+    const canvas = el("topo-canvas");
+    if (!vpRect || !canvas || !state.mmTransform) return;
+    const { ox, oy, sc } = state.mmTransform;
+    const cw = canvas.clientWidth;
+    const ch = canvas.clientHeight;
+    if (cw < 20 || ch < 20) return;
+    const worldX = -state.view.tx / state.view.scale;
+    const worldY = -state.view.ty / state.view.scale;
+    const worldW = cw / state.view.scale;
+    const worldH = ch / state.view.scale;
+    patchAttr(vpRect, "x", ((worldX - ox) * sc).toFixed(1));
+    patchAttr(vpRect, "y", ((worldY - oy) * sc).toFixed(1));
+    patchAttr(vpRect, "width", Math.max(6, worldW * sc).toFixed(1));
+    patchAttr(vpRect, "height", Math.max(6, worldH * sc).toFixed(1));
+    patchClass(vpRect, "hidden", false);
+  }
 
+  /* ==================== NON-DESTRUCTIVE INSPECTOR ==================== */
+
+  function computeInspectorKey() {
+    if (!state.selected) return "empty";
     if (state.selected.type === "node") {
-      const tag = state.selected.tag;
-      const node = store.spec.nodes?.[tag];
-      if (!node) { state.selected = null; renderInspector(); return; }
-      const live = store.liveNodeMap().get(tag);
-      const adjLinks = (store.spec.links || [])
-        .map((l, idx) => ({ l, idx }))
-        .filter(({ l }) => l.from === tag || l.to === tag);
-      const svcs = Object.entries(store.spec.services || {})
-        .filter(([, s]) => s.egress?.node === tag || (node.roles?.ingress && resolveServiceTargetIngresses(store.spec, s).includes(tag)))
-        .map(([n]) => n);
-
-      box.innerHTML = `
-        <div class="inspector-head">
-          <div>
-            <h3>${esc(tag)}</h3>
-            <span class="pill ${live?.online ? "ok" : live ? "err" : "warn"}">${live ? (live.online ? "ONLINE" : "OFFLINE") : "DRAFT"}</span>
-          </div>
-          <button type="button" id="ins-edit-host" class="btn sm primary">${esc(t("Configure Host →"))}</button>
-        </div>
-        <div class="inspector-body">
-          <div class="inspector-sec">
-            <div class="inspector-sec-head"><span>${esc(t("Host Summary"))}</span></div>
-            <div class="tag-list" style="margin-bottom:8px;">
-              ${["ingress", "relay", "egress", "maintainer"].filter((r) => node.roles?.[r]).map((r) => `<span class="role-chip ${r}">${r}</span>`).join("") || '<span class="muted-sm">No roles</span>'}
-            </div>
-            <div class="muted-sm">External IPs: <code>${esc((node.external_ips || []).join(", ") || "-")}</code></div>
-            <div class="muted-sm">Mesh Listener: <code>${esc(node.link_listener?.listen_addr || "outbound-only")}</code></div>
-          </div>
-
-          <div class="inspector-sec">
-            <div class="inspector-sec-head"><span>Connected Mesh Links (${adjLinks.length})</span></div>
-            ${
-              adjLinks
-                .map(
-                  ({ l, idx }) => `
-                <div class="diff-row" style="cursor:pointer;" data-ins-sel-link="${idx}">
-                  <div><code>${esc(l.from)}</code> → <code>${esc(l.to)}</code></div>
-                  <span class="pill">${esc(l.mode)}</span>
-                </div>`
-                )
-                .join("") || `<div class="muted-sm">No mesh links connected. Use Connect mode or drag the right port to link.</div>`
-            }
-          </div>
-
-          <div class="inspector-sec">
-            <div class="inspector-sec-head">
-              <span>Services (${svcs.length})</span>
-              <button type="button" id="ins-edit-svcs" class="btn sm">${esc(t("Manage Services →"))}</button>
-            </div>
-            <div class="tag-list">
-              ${svcs.map((s) => `<button type="button" class="acl-chip" data-ins-trace="${esc(s)}">${esc(s)}</button>`).join("") || '<span class="muted-sm">None</span>'}
-            </div>
-          </div>
-        </div>
-      `;
-      el("ins-edit-host")?.addEventListener("click", () => navigate("hosts", { editHost: tag }));
-      el("ins-edit-svcs")?.addEventListener("click", () => navigate("services"));
-      box.querySelectorAll("[data-ins-sel-link]").forEach((row) => {
-        row.addEventListener("click", () => {
-          state.selected = { type: "link", index: Number(row.dataset.insSelLink) };
-          render();
-        });
-      });
-      box.querySelectorAll("[data-ins-trace]").forEach((btn) => {
-        btn.addEventListener("click", () => {
-          state.tracedService = btn.dataset.insTrace;
-          render();
-        });
-      });
-      return;
+      if (!store.spec.nodes?.[state.selected.tag]) return "empty";
+      return `node:${state.selected.tag}`;
     }
-
-    // Link Inspector
     const idx = state.selected.index;
     const link = store.spec.links?.[idx];
-    if (!link) { state.selected = null; renderInspector(); return; }
-    const liveLink = findLiveLinkHealth(link);
+    if (!link) return "empty";
+    return `link:${idx}:${link.mode}:${Boolean(link.bidirectional)}:${(link.endpoints || []).length}:${(link.reverse_endpoints || []).length}`;
+  }
+
+  function mountEmptyInspector(box) {
+    box.innerHTML = `
+      <div class="inspector-empty">
+        <div class="inspector-empty-title">${esc(t("Mesh Topology"))}</div>
+        <p class="muted-sm">${esc(t("Select a host or mesh link on the canvas to inspect its connections. Use Hosts & Services tabs for detailed configuration."))}</p>
+        <div class="kpi-grid" style="grid-template-columns:repeat(3,minmax(0,1fr));margin-top:16px;">
+          <div class="kpi" style="padding:10px 8px;align-items:center;"><div class="kpi-val" style="font-size:18px;" id="ins-stat-hosts">0</div><div class="kpi-label">${esc(t("Hosts"))}</div></div>
+          <div class="kpi" style="padding:10px 8px;align-items:center;"><div class="kpi-val" style="font-size:18px;" id="ins-stat-links">0</div><div class="kpi-label">Links</div></div>
+          <div class="kpi" style="padding:10px 8px;align-items:center;"><div class="kpi-val" style="font-size:18px;" id="ins-stat-svcs">0</div><div class="kpi-label">${esc(t("Services"))}</div></div>
+        </div>
+        <div class="btn-row" style="justify-content:center;margin-top:16px;">
+          <button type="button" id="ins-go-hosts" class="btn sm">${esc(t("Configure Host →"))}</button>
+          <button type="button" id="ins-go-svcs" class="btn sm primary">${esc(t("Manage Services →"))}</button>
+        </div>
+      </div>`;
+    el("ins-go-hosts")?.addEventListener("click", () => navigate("hosts"));
+    el("ins-go-svcs")?.addEventListener("click", () => navigate("services"));
+  }
+
+  function patchEmptyInspector() {
+    patchText(el("ins-stat-hosts"), String(Object.keys(store.spec.nodes || {}).length));
+    patchText(el("ins-stat-links"), String((store.spec.links || []).length));
+    patchText(el("ins-stat-svcs"), String(Object.keys(store.spec.services || {}).length));
+  }
+
+  function mountNodeInspector(box, tag) {
+    box.innerHTML = `
+      <div class="inspector-header" style="display:flex;align-items:center;justify-content:space-between;gap:10px;">
+        <div style="min-width:0;">
+          <div class="inspector-title mono" id="ins-node-tag" style="overflow:hidden;text-overflow:ellipsis;">${esc(tag)}</div>
+          <div class="inspector-sub"><span id="ins-node-status" class="pill warn">DRAFT</span></div>
+        </div>
+        <button type="button" id="ins-edit-host" class="btn sm primary">${esc(t("Configure Host →"))}</button>
+      </div>
+      <div class="insp-body">
+        <div class="inspector-sec">
+          <div class="inspector-sec-head"><span>${esc(t("Host Summary"))}</span></div>
+          <div class="tag-list" id="ins-node-roles"></div>
+          <div class="muted-sm">External IPs: <code id="ins-node-ips">-</code></div>
+          <div class="muted-sm">Mesh Listener: <code id="ins-node-listener">outbound-only</code></div>
+        </div>
+
+        <div class="inspector-sec">
+          <div class="inspector-sec-head"><span id="ins-node-links-title"></span></div>
+          <div id="ins-node-links" class="diff-list"></div>
+        </div>
+
+        <div class="inspector-sec">
+          <div class="inspector-sec-head">
+            <span id="ins-node-svcs-title"></span>
+            <button type="button" id="ins-edit-svcs" class="btn sm">${esc(t("Manage Services →"))}</button>
+          </div>
+          <div class="tag-list" id="ins-node-svcs"></div>
+        </div>
+      </div>
+    `;
+
+    el("ins-edit-host")?.addEventListener("click", () => navigate("hosts", { editHost: tag }));
+    el("ins-edit-svcs")?.addEventListener("click", () => navigate("services"));
+    el("ins-node-links")?.addEventListener("click", (ev) => {
+      const row = ev.target.closest("[data-ins-sel-link]");
+      if (!row) return;
+      state.selected = { type: "link", index: Number(row.dataset.insSelLink) };
+      update("select");
+    });
+    el("ins-node-svcs")?.addEventListener("click", (ev) => {
+      const btn = ev.target.closest("[data-ins-trace]");
+      if (!btn) return;
+      state.tracedService = btn.dataset.insTrace;
+      update("trace");
+    });
+  }
+
+  function patchNodeInspector(tag) {
+    const node = store.spec.nodes?.[tag];
+    if (!node) return;
+    const live = store.liveNodeMap().get(tag);
+    const statusEl = el("ins-node-status");
+    if (statusEl) {
+      statusEl.className = `pill ${live?.online ? "ok" : live ? "err" : "warn"}`;
+      patchText(statusEl, live ? (live.online ? "ONLINE" : "OFFLINE") : "DRAFT");
+    }
+
+    const rolesHtml =
+      ["ingress", "relay", "egress", "maintainer"]
+        .filter((r) => node.roles?.[r])
+        .map((r) => `<span class="role-chip ${r}">${r}</span>`)
+        .join("") || `<span class="muted-sm">No roles</span>`;
+    patchHtml(el("ins-node-roles"), rolesHtml, { guardFocus: false });
+    patchText(el("ins-node-ips"), (node.external_ips || []).join(", ") || "-");
+    patchText(el("ins-node-listener"), node.link_listener?.listen_addr || "outbound-only");
+
+    const adjLinks = (store.spec.links || [])
+      .map((l, idx) => ({ l, idx }))
+      .filter(({ l }) => l.from === tag || l.to === tag);
+    patchText(el("ins-node-links-title"), `Connected Mesh Links (${adjLinks.length})`);
+    reconcileList(el("ins-node-links"), adjLinks, {
+      getKey: ({ idx }) => String(idx),
+      create: () => {
+        const div = document.createElement("div");
+        div.className = "diff-row";
+        div.style.cursor = "pointer";
+        div.innerHTML = `<div data-lk-pair></div><span class="pill" data-lk-mode></span>`;
+        return div;
+      },
+      update: (div, { l, idx }) => {
+        div.dataset.insSelLink = String(idx);
+        patchHtml(div.querySelector("[data-lk-pair]"), `<code>${esc(l.from)}</code> → <code>${esc(l.to)}</code>`, {
+          guardFocus: false,
+        });
+        patchText(div.querySelector("[data-lk-mode]"), l.mode);
+      },
+      emptyHtml: `<div class="muted-sm">No mesh links connected. Use Connect mode or drag the right port to link.</div>`,
+    });
+
+    const svcs = Object.entries(store.spec.services || {})
+      .filter(
+        ([, s]) =>
+          s.egress?.node === tag || (node.roles?.ingress && resolveServiceTargetIngresses(store.spec, s).includes(tag))
+      )
+      .map(([n]) => n);
+    patchText(el("ins-node-svcs-title"), `Services (${svcs.length})`);
+    reconcileList(el("ins-node-svcs"), svcs, {
+      getKey: (s) => s,
+      create: (s) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "acl-chip";
+        btn.style.cursor = "pointer";
+        btn.dataset.insTrace = s;
+        btn.textContent = s;
+        return btn;
+      },
+      update: (btn, s) => {
+        btn.dataset.insTrace = s;
+        patchText(btn, s);
+      },
+      emptyHtml: `<span class="muted-sm">None</span>`,
+    });
+  }
+
+  function renderEpCardsHtml(eps, kind) {
+    if (!eps || !eps.length) {
+      return `<div class="muted-sm">${
+        kind === "fwd" ? "At least one dial endpoint required." : "Specify address for target to dial source back."
+      }</div>`;
+    }
+    return eps
+      .map(
+        (ep, i) => `
+      <div class="subcard">
+        <div class="subcard-head">
+          <span>${kind === "fwd" ? "Endpoint" : "Reverse Endpoint"} #${i + 1}</span>
+          <button type="button" class="btn sm danger icon-only" data-lk-del-ep="${kind}:${i}" aria-label="Remove">×</button>
+        </div>
+        <label><span>Address (host:port)</span><input type="text" data-lk-ep-addr="${kind}:${i}" value="${esc(ep.address || "")}" /></label>
+        <div class="inspector-row">
+          <label><span>Priority</span><input type="number" data-lk-ep-prio="${kind}:${i}" value="${ep.priority ?? 10}" /></label>
+          <label><span>Weight</span><input type="number" data-lk-ep-wt="${kind}:${i}" value="${ep.weight ?? 100}" /></label>
+        </div>
+      </div>`
+      )
+      .join("");
+  }
+
+  function mountLinkInspector(box, idx) {
+    const link = store.spec.links?.[idx];
+    if (!link) return;
     const maxMbps = link.max_bandwidth_bps ? (link.max_bandwidth_bps / 125000).toFixed(2).replace(/\.?0+$/, "") : "";
-    const renderEpList = (eps, kind) =>
-      (eps || [])
-        .map(
-          (ep, i) => `
-        <div class="subcard">
-          <div class="subcard-head">
-            <span>${kind === "fwd" ? "Endpoint" : "Reverse Endpoint"} #${i + 1}</span>
-            <button type="button" class="btn sm danger" data-lk-del-ep="${kind}:${i}">×</button>
-          </div>
-          <label><span>Address (host:port)</span><input data-lk-ep-addr="${kind}:${i}" value="${esc(ep.address || "")}" /></label>
-          <div class="inspector-row">
-            <label><span>Priority</span><input type="number" data-lk-ep-prio="${kind}:${i}" value="${ep.priority ?? 10}" /></label>
-            <label><span>Weight</span><input type="number" data-lk-ep-wt="${kind}:${i}" value="${ep.weight ?? 100}" /></label>
-          </div>
-        </div>`
-        )
-        .join("");
 
     box.innerHTML = `
-      <div class="inspector-head">
-        <div>
-          <h3>${esc(t("Mesh Link"))}</h3>
-          <div class="muted-sm"><code>${esc(link.from)}</code> → <code>${esc(link.to)}</code></div>
+      <div class="inspector-header" style="display:flex;align-items:center;justify-content:space-between;gap:10px;">
+        <div style="min-width:0;">
+          <div class="inspector-title">${esc(t("Mesh Link"))}</div>
+          <div class="inspector-sub" id="lk-pair-sub"><code>${esc(link.from)}</code> → <code>${esc(link.to)}</code></div>
         </div>
         <button type="button" id="lk-del" class="btn sm danger">${esc(t("Delete Link"))}</button>
       </div>
-      <div class="inspector-body">
+      <div class="insp-body">
         <div class="inspector-sec">
           <div class="inspector-row">
             <label><span>Link Mode</span>
@@ -718,277 +922,535 @@ export function createTopologyView({ api, store, navigate }) {
               </select>
             </label>
             <label><span>Peer Tag (optional)</span>
-              <input id="lk-ptag" value="${esc(link.peer_tag || "")}" placeholder="${esc(link.to)}" />
+              <input id="lk-ptag" type="text" value="${esc(link.peer_tag || "")}" placeholder="${esc(link.to)}" />
             </label>
           </div>
           ${
             link.mode === "on-demand"
-              ? `<label class="check-inline" style="margin-top:6px;"><input type="checkbox" id="lk-bidi" ${link.bidirectional ? "checked" : ""} /> Bidirectional (requires reverse endpoints)</label>`
-              : `<label style="margin-top:6px;"><span>Expected Client IP/CIDR (optional)</span><input id="lk-exp-ip" value="${esc(link.expected_client_addr || "")}" placeholder="203.0.113.5" /></label>`
+              ? `<label class="check-inline"><input type="checkbox" id="lk-bidi" ${link.bidirectional ? "checked" : ""} /> Bidirectional (requires reverse endpoints)</label>`
+              : `<div class="inspector-row">
+                  <label><span>Mode</span>
+                    <select id="lk-tdir">
+                      <option value="outbound" ${(link.tunnel_direction || "outbound") === "outbound" ? "selected" : ""}>outbound (from → to)</option>
+                      <option value="inbound" ${link.tunnel_direction === "inbound" ? "selected" : ""}>inbound (to → from)</option>
+                    </select>
+                  </label>
+                  <label><span>Expected Client IP/CIDR (optional)</span>
+                    <input id="lk-exp-ip" type="text" value="${esc(link.expected_client_addr || "")}" placeholder="203.0.113.5" />
+                  </label>
+                </div>`
           }
-          <label style="margin-top:6px;"><span>Max Bandwidth (Mbps, blank = unlimited)</span>
+          <label><span>Max Bandwidth (Mbps, blank = unlimited)</span>
             <input id="lk-max-bw" type="number" min="0" step="0.1" value="${esc(maxMbps)}" placeholder="Unlimited" />
           </label>
-          ${
-            liveLink
-              ? `<div class="muted-sm" style="margin-top:6px;">Live: <strong>${esc(liveLink.state)}</strong>${liveLink.degraded_reason ? ` (${esc(liveLink.degraded_reason)})` : ""} · TX ${(liveLink.tx_bps / 125000).toFixed(2)} Mbps · Queued ${liveLink.queued_requests || 0}</div>`
-              : ""
-          }
-          <div class="btn-row" style="margin-top:8px;">
+          <div id="lk-live-health" class="muted-sm hidden"></div>
+          <div class="btn-row">
             <button type="button" id="lk-swap" class="btn sm">${esc(t("Reverse Direction"))}</button>
           </div>
         </div>
 
         <div class="inspector-sec">
           <div class="inspector-sec-head">
-            <span>Forward Endpoints (${(link.endpoints || []).length})</span>
+            <span id="lk-fwd-head">Forward Endpoints (${(link.endpoints || []).length})</span>
             <button type="button" id="lk-add-fwd" class="btn sm">+ Endpoint</button>
           </div>
-          ${renderEpList(link.endpoints, "fwd") || '<div class="muted-sm">At least one dial endpoint required.</div>'}
+          ${renderEpCardsHtml(link.endpoints, "fwd")}
         </div>
 
         ${
           link.mode === "on-demand" && link.bidirectional
             ? `<div class="inspector-sec">
                 <div class="inspector-sec-head">
-                  <span>Reverse Endpoints (${(link.reverse_endpoints || []).length})</span>
+                  <span id="lk-rev-head">Reverse Endpoints (${(link.reverse_endpoints || []).length})</span>
                   <button type="button" id="lk-add-rev" class="btn sm">+ Reverse EP</button>
                 </div>
-                ${renderEpList(link.reverse_endpoints, "rev") || '<div class="muted-sm">Specify address for target to dial source back.</div>'}
+                ${renderEpCardsHtml(link.reverse_endpoints, "rev")}
               </div>`
             : ""
         }
       </div>
     `;
 
+    const epListFor = (s, kind) => (kind === "fwd" ? s.links[idx].endpoints : s.links[idx].reverse_endpoints);
+
     el("lk-del")?.addEventListener("click", () => {
-      store.mutate((s) => { s.links.splice(idx, 1); });
+      store.mutate((s) => {
+        s.links.splice(idx, 1);
+      });
       state.selected = null;
-      render();
+      update("mutate");
     });
     el("lk-swap")?.addEventListener("click", () => {
       store.mutate((s) => {
         const l = s.links[idx];
+        if (!l) return;
         [l.from, l.to] = [l.to, l.from];
         [l.endpoints, l.reverse_endpoints] = [l.reverse_endpoints || [], l.endpoints || []];
       });
-      render();
+      update("mutate");
     });
     el("lk-mode")?.addEventListener("change", (ev) => {
       store.mutate((s) => {
         s.links[idx].mode = ev.target.value;
         s.links[idx].tunnel_direction = ev.target.value === "tunnel" ? "outbound" : null;
       });
-      render();
+      update("mutate");
+    });
+    el("lk-tdir")?.addEventListener("change", (ev) => {
+      store.mutate((s) => {
+        s.links[idx].tunnel_direction = ev.target.value;
+      });
+      syncEdges();
     });
     el("lk-ptag")?.addEventListener("input", (ev) => {
-      store.mutate((s) => { s.links[idx].peer_tag = ev.target.value.trim() || null; }, false);
+      store.mutate((s) => {
+        s.links[idx].peer_tag = ev.target.value.trim() || null;
+      }, false);
     });
     el("lk-bidi")?.addEventListener("change", (ev) => {
-      store.mutate((s) => { s.links[idx].bidirectional = ev.target.checked; });
-      render();
+      store.mutate((s) => {
+        s.links[idx].bidirectional = ev.target.checked;
+      });
+      update("mutate");
     });
     el("lk-exp-ip")?.addEventListener("input", (ev) => {
-      store.mutate((s) => { s.links[idx].expected_client_addr = ev.target.value.trim() || null; }, false);
+      store.mutate((s) => {
+        s.links[idx].expected_client_addr = ev.target.value.trim() || null;
+      }, false);
     });
     el("lk-max-bw")?.addEventListener("input", (ev) => {
       const mbps = Number(ev.target.value);
       store.mutate((s) => {
-        s.links[idx].max_bandwidth_bps = ev.target.value.trim() && Number.isFinite(mbps) && mbps > 0
-          ? Math.round(mbps * 125000)
-          : null;
+        s.links[idx].max_bandwidth_bps =
+          ev.target.value.trim() && Number.isFinite(mbps) && mbps > 0 ? Math.round(mbps * 125000) : null;
       }, false);
     });
     el("lk-add-fwd")?.addEventListener("click", () => {
-      store.mutate((s) => { s.links[idx].endpoints.push({ address: `${link.to}.internal:10802`, priority: 10, weight: 100 }); });
-      render();
+      const cur = store.spec.links?.[idx];
+      if (!cur) return;
+      store.mutate((s) => {
+        s.links[idx].endpoints.push({ address: `${cur.to}.internal:10802`, priority: 10, weight: 100 });
+      });
+      update("mutate");
     });
     el("lk-add-rev")?.addEventListener("click", () => {
+      const cur = store.spec.links?.[idx];
+      if (!cur) return;
       store.mutate((s) => {
         if (!s.links[idx].reverse_endpoints) s.links[idx].reverse_endpoints = [];
-        s.links[idx].reverse_endpoints.push({ address: `${link.from}.internal:10802`, priority: 10, weight: 100 });
+        s.links[idx].reverse_endpoints.push({ address: `${cur.from}.internal:10802`, priority: 10, weight: 100 });
       });
-      render();
+      update("mutate");
     });
-    const epListFor = (s, kind) => (kind === "fwd" ? s.links[idx].endpoints : s.links[idx].reverse_endpoints);
+
     box.querySelectorAll("[data-lk-del-ep]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const [kind, i] = btn.dataset.lkDelEp.split(":");
-        store.mutate((s) => { epListFor(s, kind).splice(Number(i), 1); });
-        render();
+        store.mutate((s) => {
+          epListFor(s, kind).splice(Number(i), 1);
+        });
+        update("mutate");
       });
     });
     box.querySelectorAll("[data-lk-ep-addr]").forEach((inp) => {
       inp.addEventListener("input", () => {
         const [kind, i] = inp.dataset.lkEpAddr.split(":");
-        store.mutate((s) => { epListFor(s, kind)[Number(i)].address = inp.value.trim(); }, false);
+        store.mutate((s) => {
+          epListFor(s, kind)[Number(i)].address = inp.value.trim();
+        }, false);
       });
     });
     box.querySelectorAll("[data-lk-ep-prio]").forEach((inp) => {
       inp.addEventListener("input", () => {
         const [kind, i] = inp.dataset.lkEpPrio.split(":");
-        store.mutate((s) => { epListFor(s, kind)[Number(i)].priority = parseNum(inp.value, 10, 0); }, false);
+        store.mutate((s) => {
+          epListFor(s, kind)[Number(i)].priority = parseNum(inp.value, 10, 0);
+        }, false);
       });
     });
     box.querySelectorAll("[data-lk-ep-wt]").forEach((inp) => {
       inp.addEventListener("input", () => {
         const [kind, i] = inp.dataset.lkEpWt.split(":");
-        store.mutate((s) => { epListFor(s, kind)[Number(i)].weight = parseNum(inp.value, 100, 0); }, false);
+        store.mutate((s) => {
+          epListFor(s, kind)[Number(i)].weight = parseNum(inp.value, 100, 0);
+        }, false);
       });
     });
   }
 
-  function wireCanvasEvents() {
-    el("btn-topo-connect")?.addEventListener("click", () => {
-      state.connectMode = !state.connectMode;
-      state.connectSource = null;
-      el("btn-topo-connect")?.classList.toggle("primary", state.connectMode);
-      el("topo-connect-hint")?.classList.toggle("hidden", !state.connectMode);
-      renderNodes();
+  function patchLinkInspector(idx) {
+    const link = store.spec.links?.[idx];
+    if (!link) return;
+    patchHtml(el("lk-pair-sub"), `<code>${esc(link.from)}</code> → <code>${esc(link.to)}</code>`, {
+      guardFocus: false,
     });
-    el("btn-topo-auto-layout")?.addEventListener("click", autoLayout);
-    el("btn-topo-go-hosts")?.addEventListener("click", () => navigate("hosts"));
-    el("btn-topo-go-services")?.addEventListener("click", () => navigate("services"));
-    el("topo-trace-select")?.addEventListener("change", (ev) => {
-      state.tracedService = ev.target.value;
-      render();
-    });
+    syncInputValue(el("lk-mode"), link.mode);
+    syncInputValue(el("lk-ptag"), link.peer_tag || "");
+    if (link.mode === "on-demand") {
+      syncInputValue(el("lk-bidi"), Boolean(link.bidirectional));
+    } else {
+      syncInputValue(el("lk-tdir"), link.tunnel_direction || "outbound");
+      syncInputValue(el("lk-exp-ip"), link.expected_client_addr || "");
+    }
+    const maxMbps = link.max_bandwidth_bps ? (link.max_bandwidth_bps / 125000).toFixed(2).replace(/\.?0+$/, "") : "";
+    syncInputValue(el("lk-max-bw"), maxMbps);
 
-    el("btn-zoom-in")?.addEventListener("click", () => { state.view.scale = Math.min(2, state.view.scale * 1.15); applyViewportTransform(); });
-    el("btn-zoom-out")?.addEventListener("click", () => { state.view.scale = Math.max(0.35, state.view.scale / 1.15); applyViewportTransform(); });
-    el("btn-zoom-fit")?.addEventListener("click", fitToView);
-    el("btn-toggle-grid")?.addEventListener("click", () => {
-      state.snapGrid = !state.snapGrid;
-      el("btn-toggle-grid")?.classList.toggle("active", state.snapGrid);
-    });
-    el("btn-toggle-live")?.addEventListener("click", () => {
-      state.showLiveOverlay = !state.showLiveOverlay;
-      el("btn-toggle-live")?.classList.toggle("active", state.showLiveOverlay);
-      render();
-    });
+    const liveLink = findLiveLinkHealth(link);
+    const liveEl = el("lk-live-health");
+    if (liveEl) {
+      if (liveLink) {
+        patchClass(liveEl, "hidden", false);
+        patchHtml(
+          liveEl,
+          `Live: <strong>${esc(liveLink.state)}</strong>${liveLink.degraded_reason ? ` (${esc(liveLink.degraded_reason)})` : ""} · TX ${(liveLink.tx_bps / 125000).toFixed(2)} Mbps · Queued ${liveLink.queued_requests || 0}`,
+          { guardFocus: false }
+        );
+      } else {
+        patchClass(liveEl, "hidden", true);
+      }
+    }
 
-    const canvas = el("topo-canvas");
-    canvas?.addEventListener("mousedown", (ev) => {
-      if (ev.button !== 0 || ev.target.closest(".topo-node") || ev.target.closest(".topo-float-bar")) return;
-      state.panDrag = { startX: ev.clientX, startY: ev.clientY, origTx: state.view.tx, origTy: state.view.ty, moved: false };
-    });
-    canvas?.addEventListener("click", () => {
-      if (state.suppressCanvasClick) { state.suppressCanvasClick = false; return; }
-      if (state.connectMode) return;
-      state.selected = null;
-      render();
-    });
-    canvas?.addEventListener("wheel", (ev) => {
-      ev.preventDefault();
-      const rect = canvas.getBoundingClientRect();
-      const mx = ev.clientX - rect.left;
-      const my = ev.clientY - rect.top;
-      const factor = ev.deltaY < 0 ? 1.1 : 0.9;
-      const nextScale = Math.max(0.35, Math.min(2.0, state.view.scale * factor));
-      const ratio = nextScale / state.view.scale;
-      state.view.tx = mx - (mx - state.view.tx) * ratio;
-      state.view.ty = my - (my - state.view.ty) * ratio;
-      state.view.scale = nextScale;
-      applyViewportTransform();
-    }, { passive: false });
-
-    if (!state.wiredGlobalEvents) {
-      state.wiredGlobalEvents = true;
-      window.addEventListener("mousemove", (ev) => {
-        if (state.dragNode) {
-          const pt = screenToWorld(ev.clientX, ev.clientY);
-          const dx = pt.x - state.dragNode.startWorldX;
-          const dy = pt.y - state.dragNode.startWorldY;
-          if (Math.hypot(dx, dy) > 3) state.dragNode.moved = true;
-          let nx = state.dragNode.origX + dx;
-          let ny = state.dragNode.origY + dy;
-          if (state.snapGrid) {
-            nx = Math.round(nx / GRID_STEP) * GRID_STEP;
-            ny = Math.round(ny / GRID_STEP) * GRID_STEP;
-          }
-          state.positions[state.dragNode.tag] = { x: nx, y: ny };
-          const card = el("topo-nodes-layer")?.querySelector(`[data-node-tag="${CSS.escape(state.dragNode.tag)}"]`);
-          if (card) { card.style.left = `${nx}px`; card.style.top = `${ny}px`; }
-          renderEdges();
-          renderMinimap();
-        } else if (state.panDrag) {
-          const dx = ev.clientX - state.panDrag.startX;
-          const dy = ev.clientY - state.panDrag.startY;
-          if (Math.hypot(dx, dy) > 3) state.panDrag.moved = true;
-          state.view.tx = state.panDrag.origTx + dx;
-          state.view.ty = state.panDrag.origTy + dy;
-          applyViewportTransform();
-        } else if (state.wireDrag) {
-          const pt = screenToWorld(ev.clientX, ev.clientY);
-          state.wireDrag.curX = pt.x;
-          state.wireDrag.curY = pt.y;
-          renderEdges();
-        }
-      });
-
-      window.addEventListener("mouseup", (ev) => {
-        if (state.dragNode) {
-          if (state.dragNode.moved) {
-            savePositions(state.positions);
-            state.suppressCanvasClick = true;
-            setTimeout(() => { state.suppressCanvasClick = false; }, 0);
-          }
-          state.dragNode = null;
-        }
-        if (state.panDrag) {
-          if (state.panDrag.moved) state.suppressCanvasClick = true;
-          state.panDrag = null;
-        }
-        if (state.wireDrag) {
-          const hit = document.elementFromPoint(ev.clientX, ev.clientY)?.closest?.(".topo-node");
-          const from = state.wireDrag.fromTag;
-          state.wireDrag = null;
-          if (hit?.dataset?.nodeTag && hit.dataset.nodeTag !== from) {
-            createLinkBetween(from, hit.dataset.nodeTag);
-          } else {
-            renderEdges();
-          }
-        }
-      });
-
-      window.addEventListener("keydown", (ev) => {
-        if (ev.key === "Escape" && state.connectMode) {
-          state.connectMode = false;
-          state.connectSource = null;
-          el("btn-topo-connect")?.classList.remove("primary");
-          el("topo-connect-hint")?.classList.add("hidden");
-          renderNodes();
-        }
+    const box = el("topo-inspector");
+    if (!box) return;
+    for (const kind of ["fwd", "rev"]) {
+      const eps = kind === "fwd" ? link.endpoints || [] : link.reverse_endpoints || [];
+      eps.forEach((ep, i) => {
+        syncInputValue(box.querySelector(`[data-lk-ep-addr="${kind}:${i}"]`), ep.address || "");
+        syncInputValue(box.querySelector(`[data-lk-ep-prio="${kind}:${i}"]`), ep.priority ?? 10);
+        syncInputValue(box.querySelector(`[data-lk-ep-wt="${kind}:${i}"]`), ep.weight ?? 100);
       });
     }
   }
 
-  function render() {
-    ensureShell();
-    refreshTracerDropdown();
-    renderNodes();
-    renderEdges();
-    renderInspector();
+  function syncInspector(reason) {
+    const box = el("topo-inspector");
+    if (!box) return;
+    const key = computeInspectorKey();
+    if (key === "empty" && state.selected) state.selected = null;
+
+    if (box.dataset.inspectorKey !== key || reason === "lang") {
+      box.dataset.inspectorKey = key;
+      if (key === "empty") mountEmptyInspector(box);
+      else if (key.startsWith("node:")) mountNodeInspector(box, state.selected.tag);
+      else if (key.startsWith("link:")) mountLinkInspector(box, state.selected.index);
+    }
+
+    if (key === "empty") patchEmptyInspector();
+    else if (key.startsWith("node:")) patchNodeInspector(state.selected.tag);
+    else if (key.startsWith("link:")) patchLinkInspector(state.selected.index);
+  }
+
+  /* ==================== rAF-THROTTLED POINTER HANDLERS ==================== */
+
+  function flushPointerFrame() {
+    state.rafId = null;
+    const ev = state.pendingPointer;
+    state.pendingPointer = null;
+    if (!ev) return;
+
+    if (state.dragNode) {
+      const pt = screenToWorld(ev.clientX, ev.clientY, state.dragNode.canvasRect);
+      const dx = pt.x - state.dragNode.startWorldX;
+      const dy = pt.y - state.dragNode.startWorldY;
+      if (Math.hypot(dx, dy) > 3) state.dragNode.moved = true;
+      let nx = state.dragNode.origX + dx;
+      let ny = state.dragNode.origY + dy;
+      if (state.snapGrid) {
+        nx = Math.round(nx / GRID_STEP) * GRID_STEP;
+        ny = Math.round(ny / GRID_STEP) * GRID_STEP;
+      }
+      const prev = state.positions[state.dragNode.tag];
+      if (!prev || prev.x !== nx || prev.y !== ny) {
+        state.positions[state.dragNode.tag] = { x: nx, y: ny };
+        if (state.dragNode.card) {
+          state.dragNode.card.style.left = `${nx}px`;
+          state.dragNode.card.style.top = `${ny}px`;
+        }
+        updateEdgeGeometryForNode(state.dragNode.tag);
+        syncMinimap();
+      }
+    } else if (state.panDrag) {
+      const dx = ev.clientX - state.panDrag.startX;
+      const dy = ev.clientY - state.panDrag.startY;
+      if (Math.hypot(dx, dy) > 3) state.panDrag.moved = true;
+      state.view.tx = state.panDrag.origTx + dx;
+      state.view.ty = state.panDrag.origTy + dy;
+      applyViewportTransform({ skipMinimapFull: true });
+    } else if (state.wireDrag) {
+      const pt = screenToWorld(ev.clientX, ev.clientY, state.wireDrag.canvasRect);
+      state.wireDrag.curX = pt.x;
+      state.wireDrag.curY = pt.y;
+      syncWirePreview();
+    }
+  }
+
+  function onWindowMouseMove(ev) {
+    if (!state.dragNode && !state.panDrag && !state.wireDrag) return;
+    state.pendingPointer = { clientX: ev.clientX, clientY: ev.clientY };
+    if (!state.rafId) {
+      state.rafId = requestAnimationFrame(flushPointerFrame);
+    }
+  }
+
+  function onWindowMouseUp(ev) {
+    if (state.rafId) {
+      cancelAnimationFrame(state.rafId);
+      state.rafId = null;
+    }
+    if (state.pendingPointer) {
+      flushPointerFrame();
+    }
+    if (state.dragNode) {
+      if (state.dragNode.moved) {
+        savePositions(state.positions);
+        state.suppressCanvasClick = true;
+        setTimeout(() => {
+          state.suppressCanvasClick = false;
+        }, 0);
+      }
+      state.dragNode = null;
+    }
+    if (state.panDrag) {
+      if (state.panDrag.moved) state.suppressCanvasClick = true;
+      state.panDrag = null;
+    }
+    if (state.wireDrag) {
+      const hit = document.elementFromPoint(ev.clientX, ev.clientY)?.closest?.(".topo-node");
+      const from = state.wireDrag.fromTag;
+      state.wireDrag = null;
+      syncWirePreview();
+      if (hit?.dataset?.nodeTag && hit.dataset.nodeTag !== from) {
+        createLinkBetween(from, hit.dataset.nodeTag);
+      }
+    }
+  }
+
+  function onWindowKeyDown(ev) {
+    if (ev.key === "Escape" && state.connectMode) {
+      state.connectMode = false;
+      state.connectSource = null;
+      patchClass(el("btn-topo-connect"), "primary", false);
+      patchClass(el("topo-connect-hint"), "hidden", true);
+      syncNodes();
+    }
+  }
+
+  /* ==================== SHELL & LIFECYCLE ==================== */
+
+  function mount(root) {
+    const target = root || el("tab-topology");
+    if (!target) return;
+    if (!state.mounted) {
+      state.mounted = true;
+      window.addEventListener("mousemove", onWindowMouseMove);
+      window.addEventListener("mouseup", onWindowMouseUp);
+      window.addEventListener("keydown", onWindowKeyDown);
+    }
+
+    createViewShell(target, {
+      key: "topology",
+      html: `
+        <div class="topo-workspace">
+          <div class="topo-panel">
+            <div class="topo-toolbar">
+              <div class="btn-row">
+                <button type="button" id="btn-topo-connect" class="btn sm">${esc(t("Connect"))}</button>
+                <button type="button" id="btn-topo-auto-layout" class="btn sm">${esc(t("Auto Layout"))}</button>
+                <div class="toolbar-sep"></div>
+                <select id="topo-trace-select" class="select-sm" title="Highlight compiled service path">
+                  <option value="">${esc(t("Trace Service: Off"))}</option>
+                </select>
+              </div>
+              <div class="btn-row">
+                <button type="button" id="btn-topo-go-hosts" class="btn sm">${esc(t("Configure Host →"))}</button>
+                <button type="button" id="btn-topo-go-services" class="btn sm">${esc(t("Manage Services →"))}</button>
+              </div>
+            </div>
+
+            <div id="topo-canvas" class="topo-canvas">
+              <div id="topo-viewport" class="topo-viewport">
+                <svg id="topo-svg" class="topo-svg" viewBox="-4000 -4000 8000 8000">
+                  <defs>
+                    <marker id="arrow-ondemand" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                      <path d="M 0 1 L 10 5 L 0 9 z" style="fill:var(--accent)"></path>
+                    </marker>
+                    <marker id="arrow-tunnel" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                      <path d="M 0 1 L 10 5 L 0 9 z" style="fill:var(--ok)"></path>
+                    </marker>
+                    <marker id="arrow-selected" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+                      <path d="M 0 1 L 10 5 L 0 9 z" style="fill:var(--warn)"></path>
+                    </marker>
+                    <marker id="arrow-danger" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+                      <path d="M 0 1 L 10 5 L 0 9 z" style="fill:var(--danger)"></path>
+                    </marker>
+                  </defs>
+                  <g id="topo-edges-group"></g>
+                  <line id="topo-wire-preview" class="topo-wire-preview hidden"></line>
+                </svg>
+                <div id="topo-nodes-layer" class="topo-nodes-layer"></div>
+              </div>
+
+              <div class="topo-float-bar">
+                <button type="button" id="btn-zoom-out" class="btn sm icon-only" aria-label="Zoom out">−</button>
+                <span id="topo-zoom-label" class="zoom-lbl">100%</span>
+                <button type="button" id="btn-zoom-in" class="btn sm icon-only" aria-label="Zoom in">+</button>
+                <button type="button" id="btn-zoom-fit" class="btn sm">${esc(t("Fit"))}</button>
+                <button type="button" id="btn-toggle-grid" class="btn sm accent-outline">${esc(t("Grid"))}</button>
+                <button type="button" id="btn-toggle-live" class="btn sm accent-outline">${esc(t("Live"))}</button>
+              </div>
+              <div id="topo-minimap" class="topo-minimap">
+                <svg id="topo-minimap-svg" width="${MM_W}" height="${MM_H}" viewBox="0 0 ${MM_W} ${MM_H}">
+                  <g id="topo-mm-edges"></g>
+                  <g id="topo-mm-nodes"></g>
+                  <rect id="topo-mm-vp" fill="none" stroke="var(--accent-hi)" stroke-width="1" stroke-dasharray="2 2" opacity="0.75" class="hidden"></rect>
+                </svg>
+              </div>
+              <div id="topo-connect-hint" class="topo-hint hidden">${esc(t("Click source host, then click target host to create a mesh link (Esc to cancel)"))}</div>
+            </div>
+          </div>
+
+          <aside id="topo-inspector" class="topo-inspector"></aside>
+        </div>
+      `,
+      onMount: () => {
+        state.edgePool.clear();
+        el("btn-topo-connect")?.addEventListener("click", () => {
+          state.connectMode = !state.connectMode;
+          state.connectSource = null;
+          patchClass(el("btn-topo-connect"), "primary", state.connectMode);
+          patchClass(el("topo-connect-hint"), "hidden", !state.connectMode);
+          syncNodes();
+        });
+        el("btn-topo-auto-layout")?.addEventListener("click", autoLayout);
+        el("btn-topo-go-hosts")?.addEventListener("click", () => navigate("hosts"));
+        el("btn-topo-go-services")?.addEventListener("click", () => navigate("services"));
+        el("topo-trace-select")?.addEventListener("change", (ev) => {
+          state.tracedService = ev.target.value;
+          update("trace");
+        });
+
+        el("btn-zoom-in")?.addEventListener("click", () => {
+          state.view.scale = Math.min(2, state.view.scale * 1.15);
+          applyViewportTransform({ skipMinimapFull: true });
+        });
+        el("btn-zoom-out")?.addEventListener("click", () => {
+          state.view.scale = Math.max(0.35, state.view.scale / 1.15);
+          applyViewportTransform({ skipMinimapFull: true });
+        });
+        el("btn-zoom-fit")?.addEventListener("click", fitToView);
+        el("btn-toggle-grid")?.addEventListener("click", () => {
+          state.snapGrid = !state.snapGrid;
+          patchClass(el("btn-toggle-grid"), "accent-outline", state.snapGrid);
+        });
+        el("btn-toggle-live")?.addEventListener("click", () => {
+          state.showLiveOverlay = !state.showLiveOverlay;
+          patchClass(el("btn-toggle-live"), "accent-outline", state.showLiveOverlay);
+          syncEdges();
+        });
+
+        const canvas = el("topo-canvas");
+        canvas?.addEventListener("mousedown", (ev) => {
+          if (ev.button !== 0 || ev.target.closest(".topo-node") || ev.target.closest(".topo-float-bar")) return;
+          state.panDrag = {
+            startX: ev.clientX,
+            startY: ev.clientY,
+            origTx: state.view.tx,
+            origTy: state.view.ty,
+            moved: false,
+          };
+        });
+        canvas?.addEventListener("click", () => {
+          if (state.suppressCanvasClick) {
+            state.suppressCanvasClick = false;
+            return;
+          }
+          if (state.connectMode) return;
+          if (state.selected) {
+            state.selected = null;
+            update("select");
+          }
+        });
+        canvas?.addEventListener(
+          "wheel",
+          (ev) => {
+            ev.preventDefault();
+            const rect = canvas.getBoundingClientRect();
+            const mx = ev.clientX - rect.left;
+            const my = ev.clientY - rect.top;
+            const factor = ev.deltaY < 0 ? 1.1 : 0.9;
+            const nextScale = Math.max(0.35, Math.min(2.0, state.view.scale * factor));
+            const ratio = nextScale / state.view.scale;
+            state.view.tx = mx - (mx - state.view.tx) * ratio;
+            state.view.ty = my - (my - state.view.ty) * ratio;
+            state.view.scale = nextScale;
+            applyViewportTransform({ skipMinimapFull: true });
+          },
+          { passive: false }
+        );
+      },
+    });
+  }
+
+  function update(reason = "update") {
+    mount();
+    if (reason === "live" && (state.dragNode || state.panDrag || state.wireDrag)) return;
+    if (reason === "lang") updateToolbarLabels();
+    syncTracerDropdown();
+    syncNodes();
+    syncEdges();
+    syncInspector(reason);
     applyViewportTransform();
   }
 
   async function refresh(opts = {}) {
+    mount();
     if (!store.loaded) await store.loadTopology(false);
-    if (!(store.liveNodes || []).length) {
+    if (!(store.liveNodes || []).length || opts.background || !opts.skipLiveFetch) {
       try {
         const nd = await api("/api/nodes");
-        store.liveNodes = nd.nodes || [];
-        store.liveLinks = nd.links || [];
         store.latestRevision = nd.latest_revision || "";
+        store.updateLiveData({
+          liveNodes: nd.nodes || [],
+          liveLinks: nd.links || [],
+        });
       } catch {
         /* topology still renders the saved draft without live state */
       }
     }
     if (opts.traceService != null) state.tracedService = opts.traceService;
-    render();
-    if (opts.focusNode) focusNode(opts.focusNode);
-    else if (!opts.skipFit) setTimeout(fitToView, 20);
+    update(opts.background ? "live" : "refresh");
+    if (opts.focusNode) {
+      focusNode(opts.focusNode);
+    } else if (!opts.skipFit && !state.hasFittedOnce) {
+      state.hasFittedOnce = true;
+      requestAnimationFrame(() => fitToView());
+    }
   }
 
-  return { refresh, render, focusNode };
+  function unmount() {
+    if (state.rafId) {
+      cancelAnimationFrame(state.rafId);
+      state.rafId = null;
+    }
+    state.pendingPointer = null;
+    state.dragNode = null;
+    state.panDrag = null;
+    state.wireDrag = null;
+    if (state.mounted) {
+      state.mounted = false;
+      window.removeEventListener("mousemove", onWindowMouseMove);
+      window.removeEventListener("mouseup", onWindowMouseUp);
+      window.removeEventListener("keydown", onWindowKeyDown);
+    }
+  }
+
+  return {
+    nonDestructive: true,
+    mount,
+    update,
+    refresh,
+    render: () => update("render"),
+    unmount,
+    focusNode,
+  };
 }

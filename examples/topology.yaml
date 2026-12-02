@@ -5,7 +5,9 @@ defaults:
     cert_store_dir: "./data/ingress-certs"
     # Replace with your own 32-byte random hex secret (e.g. `openssl rand -hex 32`)
     clearance_secret: "9f8e7d6c5b4a392817162534435261708f9ea0b1c2d3e4f5a6b7c8d9e0f1a2b3"
-    default_guard: "standard"
+    default_bucket: "web-default"
+    default_antibot: "standard"
+    default_waf: "monitor-waf"
     intercept_errors: false
     js_fp_beacon: true
     js_fp_ttl_secs: 3600
@@ -45,33 +47,34 @@ bucket_templates:
     capacity: 20
     refill_per_sec: 4
 
-# Globally reusable Guard templates selectable directly on Ingress rules
-guard_templates:
+# Globally reusable Antibot templates selectable on Ingress rules or Services
+antibot_templates:
   standard:
     antibot: challenge
-    rate_limit_bucket: web-default
     challenge_threshold: 50
     reject_threshold: 85
     pow_difficulty: 16
     clearance_ttl_secs: 1800
-    waf:
-      # Supported modes: off | monitor | block | evilpot (divert attacks to embedded honeypot & behavior analysis)
-      mode: monitor
-      inspect_headers: true
-      inspect_body: true
-      max_body_bytes: 32768
   under-attack:
     antibot: always
-    rate_limit_bucket: strict-api
     pow_difficulty: 18
     block_bots: true
     block_headless: true
     require_client_fp: true
-    waf:
-      mode: evilpot
-      inspect_headers: true
-      inspect_body: true
-      max_body_bytes: 32768
+
+# Globally reusable OWASP CRS WAF templates selectable on Ingress rules or Services
+waf_templates:
+  monitor-waf:
+    # Supported modes: off | monitor | block | evilpot (divert attacks to embedded honeypot & behavior analysis)
+    mode: monitor
+    inspect_headers: true
+    inspect_body: true
+    max_body_bytes: 32768
+  evilpot-waf:
+    mode: evilpot
+    inspect_headers: true
+    inspect_body: true
+    max_body_bytes: 32768
 
 dns_providers:
   cf-prod:

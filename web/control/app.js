@@ -1,8 +1,21 @@
-// Exposure Control Plane — Redesigned Modular App Coordinator
+// Exposure Control Plane — Non-Destructive Modular App Coordinator
 import { formatDateTime } from "./charts.js";
 import { applyI18n, getAvailableLangs, getLang, onLangChange, setLang, t } from "./i18n.js";
 import { createControlStore } from "./store.js";
-import { closeDrawer, closeModal, el, esc, initOverlayControls, openModal, showToast } from "./ui.js";
+import {
+  closeDrawer,
+  closeModal,
+  el,
+  esc,
+  hasOpenOverlay,
+  initOverlayControls,
+  isUserEditing,
+  openModal,
+  patchClass,
+  patchText,
+  preserveFocusDuring,
+  showToast,
+} from "./ui.js";
 import { createAnalyticsViews } from "./views/analytics.js";
 import { createDomainsView } from "./views/domains.js";
 import { createHostsView } from "./views/hosts.js";
@@ -24,12 +37,16 @@ const VALID_TABS = new Set([
   "topology",
   "system",
 ]);
+const TIME_WINDOW_TABS = new Set(["overview", "analytics", "logging"]);
+
 const appState = {
   authenticated: false,
   activeTab: "overview",
   autoRefreshMs: 30000,
   refreshTimer: null,
   heartbeatTimer: null,
+  refreshInFlight: false,
+  heartbeatInFlight: false,
 };
 
 const SIDEBAR_HEARTBEAT_MS = 30000;
@@ -114,12 +131,50 @@ const topologyView = createTopologyView({ api, store, navigate });
 const analyticsViews = createAnalyticsViews({ api, store, navigate, getTimeRangeParams });
 const systemView = createSystemView({ api, store });
 
+/** Unified view registry supporting both new lifecycle (mount/update/refresh/unmount) and legacy (refresh/render). */
+function getViewController(tab) {
+  switch (tab) {
+    case "overview": return overviewView;
+    case "hosts": return hostsView;
+    case "services": return servicesView;
+    case "domains": return domainsView;
+    case "security": return securityView;
+    case "topology": return topologyView;
+    case "analytics":
+      return {
+        mount: analyticsViews.mountAnalytics,
+        update: analyticsViews.updateAnalytics,
+        refresh: analyticsViews.refreshAnalytics,
+        render: analyticsViews.renderAnalytics,
+        unmount: analyticsViews.unmountAnalytics,
+        nonDestructive: Boolean(analyticsViews.nonDestructive || analyticsViews.updateAnalytics),
+      };
+    case "logging":
+      return {
+        mount: analyticsViews.mountLogging,
+        update: analyticsViews.updateLogging,
+        refresh: analyticsViews.refreshLogging,
+        render: analyticsViews.renderLogging,
+        unmount: analyticsViews.unmountLogging,
+        nonDestructive: Boolean(analyticsViews.nonDestructive || analyticsViews.updateLogging),
+      };
+    case "system": return systemView;
+    default: return overviewView;
+  }
+}
+
 /* ==================== AUTH & SHELL STATE ==================== */
+
+function closeMobileSidebar() {
+  el("sidebar")?.classList.remove("open");
+  el("sidebar-backdrop")?.classList.add("hidden");
+}
 
 function resetToLogin(opts = {}) {
   appState.authenticated = false;
   stopAutoRefresh();
   stopHeartbeat();
+  closeMobileSidebar();
   closeModal();
   closeDrawer();
   if (el("login-pass")) el("login-pass").value = "";
@@ -146,23 +201,26 @@ async function logout() {
 }
 
 function updateBootstrapBadge(bootTag) {
-  const card = el("sidebar-bootstrap-status");
-  if (!card) return;
+  const dot = el("bootstrap-dot");
+  const val = el("bootstrap-val");
   const connected = Boolean(bootTag);
-  card.innerHTML = `
-    <span class="live-dot ${connected ? "online" : "offline"}"></span>
-    <div class="bootstrap-card-text">
-      <div class="bootstrap-card-lbl">${esc(t("Bootstrap Link"))}</div>
-      <div class="bootstrap-card-val">${connected ? esc(bootTag) : esc(t("Disconnected"))}</div>
-    </div>`;
+  if (dot) {
+    dot.className = `live-dot ${connected ? "online" : "offline"}`;
+  }
+  if (val) {
+    patchText(val, connected ? String(bootTag) : t("Disconnected"));
+  }
 }
 
 function updateTopbarTimestamp(iso) {
   const elTime = el("topbar-updated");
   if (!elTime) return;
-  elTime.textContent = iso
-    ? t("Telemetry: {time}", { time: formatDateTime(iso) })
-    : t("Updated {time}", { time: formatDateTime(new Date().toISOString()) });
+  patchText(
+    elTime,
+    iso
+      ? t("Telemetry: {time}", { time: formatDateTime(iso) })
+      : t("Updated {time}", { time: formatDateTime(new Date().toISOString()) })
+  );
 }
 
 /* ==================== GLOBAL DEPLOY BAR & VALIDATION STRIP ==================== */
@@ -171,40 +229,48 @@ function updateSidebarBadges() {
   const hostCnt = Object.keys(store.spec.nodes || {}).length;
   const svcCnt = Object.keys(store.spec.services || {}).length;
   const domCnt = Object.keys(store.spec.domains || {}).length;
-  if (el("nav-badge-hosts")) el("nav-badge-hosts").textContent = String(hostCnt);
-  if (el("nav-badge-services")) el("nav-badge-services").textContent = String(svcCnt);
-  if (el("nav-badge-domains")) el("nav-badge-domains").textContent = String(domCnt);
+  patchText(el("nav-badge-hosts"), String(hostCnt));
+  patchText(el("nav-badge-services"), String(svcCnt));
+  patchText(el("nav-badge-domains"), String(domCnt));
 }
 
 function updateDeployBar() {
   const bar = el("global-deploy-bar");
   if (!bar) return;
   const showBar = store.dirty || CONFIG_TABS.has(appState.activeTab);
-  bar.classList.toggle("hidden", !showBar);
-  bar.classList.toggle("dirty", store.dirty);
+  patchClass(bar, "hidden", !showBar);
+  patchClass(bar, "dirty", store.dirty);
 
   const changes = store.dirty ? store.computeDiff() : [];
   const pill = el("deploy-status-pill");
   if (pill) {
-    pill.className = `pill ${store.dirty ? "warn" : "ok"}`;
-    pill.textContent = store.dirty
-      ? t("{count} pending change(s)", { count: Math.max(1, changes.length) })
-      : t("All changes deployed");
+    const nextCls = `pill ${store.dirty ? "warn" : "ok"}`;
+    if (pill.className !== nextCls) pill.className = nextCls;
+    patchText(
+      pill,
+      store.dirty
+        ? t("{count} pending change(s)", { count: Math.max(1, changes.length) })
+        : t("All changes deployed")
+    );
   }
   if (el("btn-global-undo")) el("btn-global-undo").disabled = store.undoStack.length === 0;
   if (el("btn-global-redo")) el("btn-global-redo").disabled = store.redoStack.length === 0;
-  el("btn-global-diff")?.classList.toggle("hidden", !store.dirty);
-  el("btn-global-discard")?.classList.toggle("hidden", !store.dirty);
+  patchClass(el("btn-global-diff"), "hidden", !store.dirty);
+  patchClass(el("btn-global-discard"), "hidden", !store.dirty);
 
   updateValidationBar();
   updateSidebarBadges();
 }
 
+let lastValSig = "";
 function updateValidationBar() {
   const bar = el("global-val-bar");
   if (!bar) return;
   const errs = store.errors || [];
   const warns = store.warnings || [];
+  const sig = JSON.stringify([errs, warns]);
+  if (sig === lastValSig) return;
+  lastValSig = sig;
   if (!errs.length && !warns.length) {
     bar.classList.add("hidden");
     return;
@@ -215,13 +281,14 @@ function updateValidationBar() {
     ...errs.map((e) => `✖ ${e}`),
     ...warns.map((w) => `⚠ ${w}`),
   ];
-  bar.innerHTML = `<div style="display:flex;justify-content:space-between;gap:10px;align-items:flex-start;">
-    <div style="white-space:pre-wrap;">${esc(lines.join("\n"))}</div>
-    <button type="button" id="btn-dismiss-val" class="btn sm ghost">✕</button>
+  bar.innerHTML = `<div class="val-bar-inner">
+    <div class="val-bar-text" data-i18n-skip>${esc(lines.join("\n"))}</div>
+    <button type="button" id="btn-dismiss-val" class="btn sm ghost icon-only" aria-label="Close">✕</button>
   </div>`;
   el("btn-dismiss-val")?.addEventListener("click", () => {
     store.errors = [];
     store.warnings = [];
+    lastValSig = JSON.stringify([[], []]);
     bar.classList.add("hidden");
   });
 }
@@ -229,7 +296,7 @@ function updateValidationBar() {
 store.subscribe((reason) => {
   updateDeployBar();
   if (reason === "undo" || reason === "redo" || reason === "discard") {
-    renderActiveTabOnly();
+    preserveFocusDuring(() => renderActiveTabOnly(reason));
   }
 });
 
@@ -261,20 +328,39 @@ function tabTitle(tab) {
 
 function updatePageTitle() {
   const titleText = tabTitle(appState.activeTab);
-  if (el("page-title")) el("page-title").textContent = titleText;
+  patchText(el("page-title"), titleText);
   document.title = `${titleText} · Exposure Control`;
+}
+
+function syncTopbarControlsForTab(tab) {
+  const showWin = TIME_WINDOW_TABS.has(tab);
+  patchClass(el("sel-time-window"), "hidden", !showWin);
+  if (!showWin) {
+    patchClass(el("time-custom-wrap"), "hidden", true);
+  } else {
+    syncCustomTimeVisibility();
+  }
 }
 
 function switchTab(tab, opts = {}) {
   const targetTab = VALID_TABS.has(tab) ? tab : "overview";
+  const prevTab = appState.activeTab;
+  if (prevTab && prevTab !== targetTab) {
+    const prevCtrl = getViewController(prevTab);
+    prevCtrl?.unmount?.();
+  }
   appState.activeTab = targetTab;
+  closeMobileSidebar();
+
   document.querySelectorAll(".nav-item").forEach((b) => {
     b.classList.toggle("active", b.dataset.tab === targetTab);
   });
   document.querySelectorAll(".tab-panel").forEach((p) => {
     p.classList.toggle("hidden", p.id !== `tab-${targetTab}`);
   });
+
   updatePageTitle();
+  syncTopbarControlsForTab(targetTab);
   updateDeployBar();
 
   if (!opts.skipHistory) {
@@ -284,61 +370,57 @@ function switchTab(tab, opts = {}) {
       else history.pushState({ tab: targetTab }, "", targetHash);
     }
   }
+
+  const ctrl = getViewController(targetTab);
+  const root = el(`tab-${targetTab}`);
+  if (ctrl?.mount && root) ctrl.mount(root, opts);
   refreshCurrentTab(opts);
-  // Tabs other than overview/hosts don't return cluster bootstrap state, so refresh the
-  // sidebar badge independently instead of leaving it stale until the user opens Overview.
+
   if (targetTab !== "overview" && targetTab !== "hosts") sidebarHeartbeat();
 }
 
-function renderActiveTabOnly() {
+function renderActiveTabOnly(reason = "render") {
   const tab = appState.activeTab;
-  if (tab === "overview") overviewView.render();
-  else if (tab === "hosts") hostsView.render();
-  else if (tab === "services") servicesView.render();
-  else if (tab === "domains") domainsView.render();
-  else if (tab === "security") securityView.render();
-  else if (tab === "topology") topologyView.render();
-  else if (tab === "analytics") analyticsViews.renderAnalytics();
-  else if (tab === "logging") analyticsViews.renderLogging();
-  else if (tab === "system") systemView.render();
+  const ctrl = getViewController(tab);
+  if (!ctrl) return;
+  if (typeof ctrl.update === "function") {
+    ctrl.update(reason);
+  } else if (typeof ctrl.render === "function") {
+    ctrl.render();
+  }
 }
 
 async function refreshCurrentTab(opts = {}) {
+  if (appState.refreshInFlight && opts.background) return;
+  appState.refreshInFlight = true;
   try {
     const tab = appState.activeTab;
-    if (tab === "overview") {
-      const ov = await overviewView.refresh();
-      if (ov) {
-        if (el("control-role-badge")) el("control-role-badge").textContent = (ov.role || "active").toUpperCase();
-        updateBootstrapBadge(ov.bootstrap_node);
-        updateTopbarTimestamp(ov.last_pulled_at);
+    const ctrl = getViewController(tab);
+    if (!ctrl?.refresh) return;
+
+    // For background auto-refresh on legacy views, never interrupt active typing or open overlays
+    if (opts.background && !ctrl.nonDestructive) {
+      if (store.dirty || store.hasLocalDraft() || isUserEditing() || hasOpenOverlay()) {
+        return;
       }
-    } else if (tab === "hosts") {
-      const nd = await hostsView.refresh(opts);
-      if (nd) {
-        updateBootstrapBadge(nd.bootstrap_node);
-        updateTopbarTimestamp(nd.last_pulled_at);
-      }
-    } else if (tab === "services") {
-      await servicesView.refresh();
-    } else if (tab === "domains") {
-      await domainsView.refresh(opts);
-    } else if (tab === "security") {
-      await securityView.refresh(opts);
-    } else if (tab === "topology") {
-      await topologyView.refresh(opts);
-    } else if (tab === "analytics") {
-      const data = await analyticsViews.refreshAnalytics();
-      if (data) updateTopbarTimestamp(data.last_pulled_at);
-    } else if (tab === "logging") {
-      const data = await analyticsViews.refreshLogging(opts);
-      if (data) updateTopbarTimestamp(data.last_pulled_at);
-    } else if (tab === "system") {
-      await systemView.refresh(opts);
+    }
+
+    const res = await ctrl.refresh(opts);
+    if (tab === "overview" && res) {
+      patchText(el("control-role-badge"), (res.role || "active").toUpperCase());
+      updateBootstrapBadge(res.bootstrap_node);
+      updateTopbarTimestamp(res.last_pulled_at);
+    } else if (tab === "hosts" && res) {
+      updateBootstrapBadge(res.bootstrap_node);
+      updateTopbarTimestamp(res.last_pulled_at);
+    } else if ((tab === "analytics" || tab === "logging") && res) {
+      updateTopbarTimestamp(res.last_pulled_at);
     }
     updateDeployBar();
   } catch (e) {
-    showToast(e.message, true);
+    if (!opts.background) showToast(e.message, true);
+  } finally {
+    appState.refreshInFlight = false;
   }
 }
 
@@ -353,7 +435,7 @@ async function handleValidate() {
         : t("Validation failed: {count} error(s)", { count: (res.errors || []).length }),
       !res.valid
     );
-    renderActiveTabOnly();
+    renderActiveTabOnly("validate");
   } catch (e) {
     showToast(e.message, true);
   }
@@ -412,7 +494,7 @@ async function handleDeploy(push, syncDns = false) {
     } else {
       showToast(t("Save Draft"));
     }
-    renderActiveTabOnly();
+    renderActiveTabOnly("server");
   } catch (e) {
     showToast(e.message, true);
   }
@@ -453,7 +535,7 @@ function applyTheme(theme) {
   document.querySelectorAll(".theme-btn").forEach((b) => {
     b.classList.toggle("active", b.dataset.themeVal === next);
   });
-  if (appState.authenticated) renderActiveTabOnly();
+  if (appState.authenticated) preserveFocusDuring(() => renderActiveTabOnly("theme"));
 }
 
 applyTheme((() => {
@@ -464,8 +546,6 @@ document.querySelectorAll(".theme-btn").forEach((btn) => {
   btn.addEventListener("click", () => applyTheme(btn.dataset.themeVal));
 });
 
-// Language pickers are rendered from the locale files on disk, so adding a new
-// translation file is enough to expose it in both the login and topbar selectors.
 function renderLangSelectors() {
   const langs = getAvailableLangs();
   const current = getLang();
@@ -490,7 +570,7 @@ function syncLanguageUI() {
   renderLangSelectors();
   updatePageTitle();
   updateDeployBar();
-  if (appState.authenticated) renderActiveTabOnly();
+  if (appState.authenticated) preserveFocusDuring(() => renderActiveTabOnly("lang"));
 }
 
 onLangChange(syncLanguageUI);
@@ -499,28 +579,51 @@ for (const id of ["sel-lang", "sel-lang-login"]) {
   el(id)?.addEventListener("change", (ev) => setLang(ev.target.value));
 }
 
-// Views replace innerHTML wholesale, so translated text must be re-applied after every
-// repaint. A debounced MutationObserver keeps this automatic: developers write plain
-// English and never annotate nodes. API-driven regions are excluded inside applyI18n().
+// Incremental i18n observer: translates only newly added DOM subtrees (never re-walks
+// the whole document on minor text/attribute updates, skips English completely, and
+// ignores chart tooltips / SVGs / topology canvases).
+const I18N_IGNORE_ANCESTOR = ".chart-tooltip,.chart-svg-wrap,.topo-canvas,.topo-minimap,svg,[data-i18n-skip]";
+
 function observeI18nDom() {
   if (typeof MutationObserver === "undefined") return;
-  const root = el("app-view") || document.body;
-  if (!root) return;
+  const targets = [el("app-view"), el("drawer-backdrop"), el("modal-backdrop")].filter(Boolean);
+  if (!targets.length) return;
+  const pendingNodes = new Set();
   let queued = false;
   const flush = () => {
     queued = false;
-    applyI18n(root);
+    if (getLang() === "en") {
+      pendingNodes.clear();
+      return;
+    }
+    for (const node of pendingNodes) {
+      if (node.isConnected) applyI18n(node);
+    }
+    pendingNodes.clear();
   };
-  new MutationObserver(() => {
-    if (queued) return;
-    queued = true;
-    requestAnimationFrame(flush);
-  }).observe(root, {
-    childList: true,
-    subtree: true,
-    attributes: true,
-    attributeFilter: ["placeholder", "title", "aria-label", "alt"],
+  const observer = new MutationObserver((records) => {
+    if (getLang() === "en") return;
+    for (const rec of records) {
+      if (rec.type !== "childList") continue;
+      const targetEl = rec.target?.nodeType === 1 ? rec.target : rec.target?.parentElement;
+      if (targetEl?.closest?.(I18N_IGNORE_ANCESTOR)) continue;
+      for (const n of rec.addedNodes) {
+        if (n.nodeType === Node.ELEMENT_NODE) {
+          if (n.matches?.(I18N_IGNORE_ANCESTOR)) continue;
+          pendingNodes.add(n);
+        } else if (n.nodeType === Node.TEXT_NODE) {
+          pendingNodes.add(n);
+        }
+      }
+    }
+    if (pendingNodes.size && !queued) {
+      queued = true;
+      requestAnimationFrame(flush);
+    }
   });
+  for (const target of targets) {
+    observer.observe(target, { childList: true, subtree: true });
+  }
 }
 observeI18nDom();
 
@@ -528,8 +631,9 @@ function startAutoRefresh() {
   stopAutoRefresh();
   if (appState.autoRefreshMs > 0 && appState.authenticated) {
     appState.refreshTimer = setInterval(() => {
-      if (store.dirty) return; // Never disrupt active draft editing
-      refreshCurrentTab({ skipFit: true });
+      if (document.hidden || appState.refreshInFlight) return;
+      if (store.dirty || store.hasLocalDraft() || isUserEditing() || hasOpenOverlay()) return;
+      refreshCurrentTab({ skipFit: true, background: true });
     }, appState.autoRefreshMs);
   }
 }
@@ -537,16 +641,19 @@ function stopAutoRefresh() {
   if (appState.refreshTimer) { clearInterval(appState.refreshTimer); appState.refreshTimer = null; }
 }
 
-// Lightweight cluster heartbeat: keeps the sidebar "Bootstrap Link" card and the topbar
-// "updated at" timestamp fresh no matter which tab is currently selected.
 async function sidebarHeartbeat() {
-  if (!appState.authenticated) return;
+  if (!appState.authenticated || document.hidden || appState.heartbeatInFlight) return;
+  // Overview and Hosts already fetch /api/overview and /api/nodes and feed the sidebar badge.
+  if (appState.activeTab === "overview" || appState.activeTab === "hosts") return;
+  appState.heartbeatInFlight = true;
   try {
     const nd = await api("/api/nodes", { method: "GET" });
     updateBootstrapBadge(nd.bootstrap_node);
     if (nd.last_pulled_at) updateTopbarTimestamp(nd.last_pulled_at);
   } catch {
-    /* transient network/auth errors are surfaced by the active tab refresh instead */
+    /* transient errors surfaced by active tab refresh */
+  } finally {
+    appState.heartbeatInFlight = false;
   }
 }
 function startHeartbeat() {
@@ -559,9 +666,29 @@ function stopHeartbeat() {
   if (appState.heartbeatTimer) { clearInterval(appState.heartbeatTimer); appState.heartbeatTimer = null; }
 }
 
+document.addEventListener("visibilitychange", () => {
+  if (!appState.authenticated) return;
+  if (document.hidden) {
+    stopAutoRefresh();
+    stopHeartbeat();
+  } else {
+    startAutoRefresh();
+    startHeartbeat();
+    if (!store.dirty && !store.hasLocalDraft() && !isUserEditing() && !hasOpenOverlay()) {
+      refreshCurrentTab({ skipFit: true, background: true });
+    }
+  }
+});
+
 /* ==================== WIRE GLOBAL EVENTS ==================== */
 
 initOverlayControls();
+
+el("btn-sidebar-toggle")?.addEventListener("click", () => {
+  const open = el("sidebar")?.classList.toggle("open");
+  el("sidebar-backdrop")?.classList.toggle("hidden", !open);
+});
+el("sidebar-backdrop")?.addEventListener("click", closeMobileSidebar);
 
 document.querySelectorAll(".nav-item").forEach((btn) => {
   btn.addEventListener("click", () => switchTab(btn.dataset.tab));
@@ -611,7 +738,7 @@ const savedWin = localStorage.getItem("exposure_time_window");
 const savedFrom = localStorage.getItem("exposure_time_from");
 const savedTo = localStorage.getItem("exposure_time_to");
 function syncCustomTimeVisibility() {
-  const isCustom = el("sel-time-window")?.value === "custom";
+  const isCustom = TIME_WINDOW_TABS.has(appState.activeTab) && el("sel-time-window")?.value === "custom";
   el("time-custom-wrap")?.classList.toggle("hidden", !isCustom);
   if (isCustom) {
     if (el("inp-time-from") && !el("inp-time-from").value) {
@@ -647,8 +774,7 @@ el("btn-time-apply")?.addEventListener("click", () => {
 
 window.addEventListener("keydown", (ev) => {
   if (!appState.authenticated) return;
-  const tag = document.activeElement?.tagName;
-  const inInput = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+  const inInput = isUserEditing();
   if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "s") {
     ev.preventDefault();
     if (store.dirty) handleDeploy(false, false);

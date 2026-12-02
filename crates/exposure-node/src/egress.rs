@@ -3,6 +3,7 @@ use std::io::BufReader;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -200,6 +201,235 @@ pub fn full_body(data: impl Into<Bytes>) -> ProxyBody {
     Full::new(data.into())
         .map_err(|never| match never {})
         .boxed()
+}
+
+/// Pass-through body wrapper that counts actual `Frame::data` bytes yielded.
+pub(crate) struct CountingBody {
+    inner: ProxyBody,
+    bytes: Arc<AtomicU64>,
+}
+
+impl CountingBody {
+    pub(crate) fn new(inner: ProxyBody) -> (Self, Arc<AtomicU64>) {
+        let bytes = Arc::new(AtomicU64::new(0));
+        (
+            Self {
+                inner,
+                bytes: Arc::clone(&bytes),
+            },
+            bytes,
+        )
+    }
+}
+
+impl Body for CountingBody {
+    type Data = Bytes;
+    type Error = hyper::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<std::result::Result<Frame<Self::Data>, Self::Error>>> {
+        let res = Pin::new(&mut self.inner).poll_frame(cx);
+        if let Poll::Ready(Some(Ok(ref frame))) = res {
+            if let Some(data) = frame.data_ref() {
+                self.bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
+            }
+        }
+        res
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+/// Owned counterpart to `AccessLogMeta<'_>` so deferred body-completion loggers can move
+/// metadata into `LoggedResponseBody` and emit `record_access_log` when streaming finishes.
+#[derive(Default)]
+pub(crate) struct OwnedAccessLogMeta {
+    pub(crate) ray_id: Option<String>,
+    pub(crate) method: Option<String>,
+    pub(crate) host: Option<String>,
+    pub(crate) path: Option<String>,
+    pub(crate) query: Option<String>,
+    pub(crate) protocol: Option<String>,
+    pub(crate) scheme: Option<String>,
+    pub(crate) user_agent: Option<String>,
+    pub(crate) referer: Option<String>,
+    pub(crate) action: Option<String>,
+    pub(crate) cache_status: Option<String>,
+    pub(crate) tls_ja3: Option<String>,
+    pub(crate) waf_rule_id: Option<u32>,
+    pub(crate) waf_category: Option<String>,
+    pub(crate) suspicion_score: Option<u8>,
+    pub(crate) abuse_score: Option<u8>,
+    pub(crate) block_reason: Option<String>,
+    pub(crate) client_country: Option<String>,
+}
+
+impl OwnedAccessLogMeta {
+    pub(crate) fn from_meta(m: AccessLogMeta<'_>) -> Self {
+        Self {
+            ray_id: m.ray_id.map(str::to_string),
+            method: m.method.map(str::to_string),
+            host: m.host.map(str::to_string),
+            path: m.path.map(str::to_string),
+            query: m.query.map(str::to_string),
+            protocol: m.protocol.map(str::to_string),
+            scheme: m.scheme.map(str::to_string),
+            user_agent: m.user_agent.map(str::to_string),
+            referer: m.referer.map(str::to_string),
+            action: m.action.map(str::to_string),
+            cache_status: m.cache_status.map(str::to_string),
+            tls_ja3: m.tls_ja3.map(str::to_string),
+            waf_rule_id: m.waf_rule_id,
+            waf_category: m.waf_category.map(str::to_string),
+            suspicion_score: m.suspicion_score,
+            abuse_score: m.abuse_score,
+            block_reason: m.block_reason.map(str::to_string),
+            client_country: m.client_country.map(str::to_string),
+        }
+    }
+
+    pub(crate) fn as_meta(&self) -> AccessLogMeta<'_> {
+        AccessLogMeta {
+            ray_id: self.ray_id.as_deref(),
+            method: self.method.as_deref(),
+            host: self.host.as_deref(),
+            path: self.path.as_deref(),
+            query: self.query.as_deref(),
+            protocol: self.protocol.as_deref(),
+            scheme: self.scheme.as_deref(),
+            user_agent: self.user_agent.as_deref(),
+            referer: self.referer.as_deref(),
+            action: self.action.as_deref(),
+            cache_status: self.cache_status.as_deref(),
+            tls_ja3: self.tls_ja3.as_deref(),
+            waf_rule_id: self.waf_rule_id,
+            waf_category: self.waf_category.as_deref(),
+            suspicion_score: self.suspicion_score,
+            abuse_score: self.abuse_score,
+            block_reason: self.block_reason.as_deref(),
+            client_country: self.client_country.as_deref(),
+        }
+    }
+}
+
+pub(crate) struct DeferredAccessLog {
+    pub(crate) logger: Arc<NodeLogger>,
+    pub(crate) role: &'static str,
+    pub(crate) service_tag: String,
+    pub(crate) client_ip: String,
+    pub(crate) status: u16,
+    pub(crate) latency_ms: f64,
+    pub(crate) bytes_in: Arc<AtomicU64>,
+    pub(crate) rate_limited: bool,
+    pub(crate) challenged: bool,
+    pub(crate) challenge_passed: bool,
+    pub(crate) error: Option<String>,
+    pub(crate) device_type: Option<String>,
+    pub(crate) browser_family: Option<String>,
+    pub(crate) os_family: Option<String>,
+    pub(crate) client_fp_verified: bool,
+    pub(crate) meta: OwnedAccessLogMeta,
+}
+
+/// Response body wrapper that counts actual `Frame::data` bytes yielded and emits
+/// `NodeLogger::record_access_log` exactly once on `Poll::Ready(None)`, `Err`, or `Drop`.
+pub(crate) struct LoggedResponseBody {
+    inner: ProxyBody,
+    bytes_out: u64,
+    finalize: Option<DeferredAccessLog>,
+}
+
+impl LoggedResponseBody {
+    pub(crate) fn wrap(inner: ProxyBody, finalize: DeferredAccessLog) -> ProxyBody {
+        Self {
+            inner,
+            bytes_out: 0,
+            finalize: Some(finalize),
+        }
+        .boxed()
+    }
+
+    fn emit_once(&mut self) {
+        let Some(ctx) = self.finalize.take() else {
+            return;
+        };
+        let bytes_out = self.bytes_out;
+        let bytes_in = ctx.bytes_in.load(Ordering::Relaxed);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                ctx.logger
+                    .record_access_log(
+                        ctx.role,
+                        &ctx.service_tag,
+                        &ctx.client_ip,
+                        ctx.status,
+                        ctx.latency_ms,
+                        bytes_in,
+                        bytes_out,
+                        ctx.rate_limited,
+                        ctx.challenged,
+                        ctx.challenge_passed,
+                        ctx.error,
+                        ctx.device_type,
+                        ctx.browser_family,
+                        ctx.os_family,
+                        ctx.client_fp_verified,
+                        ctx.meta.as_meta(),
+                    )
+                    .await;
+            });
+        }
+    }
+}
+
+impl Body for LoggedResponseBody {
+    type Data = Bytes;
+    type Error = hyper::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<std::result::Result<Frame<Self::Data>, Self::Error>>> {
+        match Pin::new(&mut self.inner).poll_frame(cx) {
+            Poll::Ready(Some(Ok(frame))) => {
+                if let Some(data) = frame.data_ref() {
+                    self.bytes_out = self.bytes_out.saturating_add(data.len() as u64);
+                }
+                Poll::Ready(Some(Ok(frame)))
+            }
+            Poll::Ready(None) => {
+                self.emit_once();
+                Poll::Ready(None)
+            }
+            Poll::Ready(Some(Err(e))) => {
+                self.emit_once();
+                Poll::Ready(Some(Err(e)))
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+impl Drop for LoggedResponseBody {
+    fn drop(&mut self) {
+        self.emit_once();
+    }
 }
 
 /// Pass-through body wrapper prepending already-buffered bytes ahead of an unconsumed stream.
@@ -1090,18 +1320,13 @@ impl EgressHandler {
             );
         }
 
-        let req_bytes_in = req
-            .headers()
-            .get(header::CONTENT_LENGTH)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or_else(|| req.body().size_hint().lower());
-
         let timeout = Duration::from_millis(svc.timeout_ms.max(1000));
         let mut upstream_proto: &'static str = proto_hint;
         let pool_key = BackendPoolKey::from_svc(svc, backend_tls);
 
-        let mut req_opt = Some(req.map(|b| b.boxed()));
+        let (req_parts, req_body) = req.into_parts();
+        let (counted_req_body, req_bytes_in) = CountingBody::new(req_body.boxed());
+        let mut req_opt = Some(Request::from_parts(req_parts, counted_req_body.boxed()));
         let mut pooled_res: Option<std::result::Result<Response<ProxyBody>, (StatusCode, String)>> =
             None;
 
@@ -1152,30 +1377,38 @@ impl EgressHandler {
         // HTTP/1.1, where per-request connections are required for concurrency.
         let expect_h2 = (h2c_upstream || svc.protocol == BackendProtocol::H2)
             && (backend_tls || h2c_upstream);
-        let h2_dial_guard = if !is_upgrade && pooled_res.is_none() && expect_h2 {
+        let mut h2_dial_guard = if !is_upgrade && pooled_res.is_none() && expect_h2 {
             let lock = self
                 .h2_locks
                 .entry(pool_key.clone())
                 .or_insert_with(|| Arc::new(AsyncMutex::new(())))
                 .clone();
             let guard = lock.lock_owned().await;
-            match self
-                .try_send_pooled_h2(
-                    &pool_key,
-                    req_opt.take().unwrap(),
-                    backend_tls,
-                    &svc.backend,
-                    timeout,
-                )
-                .await
-            {
-                Ok(res) => {
-                    upstream_proto = "HTTP/2";
-                    pooled_res = Some(res);
+            if let Some(sender) = self.take_live_pooled_h2_sender(&pool_key) {
+                // Drop the single-flight dial lock before awaiting ready()/send_request()
+                // so concurrent requests can multiplex onto this H2 connection immediately.
+                drop(guard);
+                match self
+                    .send_with_pooled_h2_sender(
+                        &pool_key,
+                        sender,
+                        req_opt.take().unwrap(),
+                        backend_tls,
+                        &svc.backend,
+                        timeout,
+                    )
+                    .await
+                {
+                    Ok(res) => {
+                        upstream_proto = "HTTP/2";
+                        pooled_res = Some(res);
+                    }
+                    Err(returned_req) => req_opt = Some(returned_req),
                 }
-                Err(returned_req) => req_opt = Some(returned_req),
+                None
+            } else {
+                Some(guard)
             }
-            Some(guard)
         } else {
             None
         };
@@ -1211,7 +1444,7 @@ impl EgressHandler {
                                 client_ip,
                                 502,
                                 start.elapsed().as_secs_f64() * 1000.0,
-                                req_bytes_in,
+                                req_bytes_in.load(Ordering::Relaxed),
                                 0,
                                 false,
                                 false,
@@ -1254,7 +1487,7 @@ impl EgressHandler {
                                 client_ip,
                                 504,
                                 start.elapsed().as_secs_f64() * 1000.0,
-                                req_bytes_in,
+                                req_bytes_in.load(Ordering::Relaxed),
                                 0,
                                 false,
                                 false,
@@ -1324,6 +1557,7 @@ impl EgressHandler {
                                             true,
                                             &svc.backend,
                                             timeout,
+                                            h2_dial_guard.take(),
                                         )
                                         .await
                                     }
@@ -1347,6 +1581,7 @@ impl EgressHandler {
                         false,
                         &svc.backend,
                         timeout,
+                        h2_dial_guard.take(),
                     )
                     .await
                 }
@@ -1383,40 +1618,37 @@ impl EgressHandler {
                 } else {
                     (resp, None)
                 };
-                let resp_bytes_out = final_resp
-                    .headers()
-                    .get(header::CONTENT_LENGTH)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .unwrap_or_else(|| final_resp.body().size_hint().lower());
-                self.logger
-                    .record_access_log(
-                        "egress",
-                        &hdr.service_tag,
-                        client_ip,
+                let meta = OwnedAccessLogMeta::from_meta(make_meta(
+                    if status >= 500 {
+                        "upstream_error"
+                    } else {
+                        "allow"
+                    },
+                    upstream_proto,
+                ));
+                let (resp_parts, resp_body) = final_resp.into_parts();
+                let logged_body = LoggedResponseBody::wrap(
+                    resp_body,
+                    DeferredAccessLog {
+                        logger: Arc::clone(&self.logger),
+                        role: "egress",
+                        service_tag: hdr.service_tag.clone(),
+                        client_ip: client_ip.to_string(),
                         status,
-                        elapsed_ms,
-                        req_bytes_in,
-                        resp_bytes_out,
-                        false,
-                        false,
-                        false,
-                        logged_err,
-                        None,
-                        None,
-                        None,
-                        false,
-                        make_meta(
-                            if status >= 500 {
-                                "upstream_error"
-                            } else {
-                                "allow"
-                            },
-                            upstream_proto,
-                        ),
-                    )
-                    .await;
-                final_resp
+                        latency_ms: elapsed_ms,
+                        bytes_in: Arc::clone(&req_bytes_in),
+                        rate_limited: false,
+                        challenged: false,
+                        challenge_passed: false,
+                        error: logged_err,
+                        device_type: None,
+                        browser_family: None,
+                        os_family: None,
+                        client_fp_verified: false,
+                        meta,
+                    },
+                );
+                Response::from_parts(resp_parts, logged_body)
             }
             Err((err_status, err_msg)) => {
                 if let Some(suppressed) = self
@@ -1433,7 +1665,7 @@ impl EgressHandler {
                         client_ip,
                         err_status.as_u16(),
                         elapsed_ms,
-                        req_bytes_in,
+                        req_bytes_in.load(Ordering::Relaxed),
                         0,
                         false,
                         false,
@@ -1638,9 +1870,32 @@ fn response_requests_close(resp: &Response<Incoming>) -> bool {
 }
 
 impl EgressHandler {
-    async fn try_send_pooled_h2(
+    fn take_live_pooled_h2_sender(
         &self,
         key: &BackendPoolKey,
+    ) -> Option<hyper::client::conn::http2::SendRequest<ProxyBody>> {
+        // Drop the DashMap shard read guard (`Ref`) before calling `remove` on the same key
+        // to avoid a guaranteed same-thread read->write shard self-deadlock.
+        let (sender_opt, evict_stale) = match self.h2_pool.get(key) {
+            Some(entry)
+                if !entry.sender.is_closed()
+                    && entry.last_used.elapsed() < BACKEND_POOL_IDLE_TTL =>
+            {
+                (Some(entry.sender.clone()), false)
+            }
+            Some(_) => (None, true),
+            None => (None, false),
+        };
+        if evict_stale {
+            self.h2_pool.remove(key);
+        }
+        sender_opt
+    }
+
+    async fn send_with_pooled_h2_sender(
+        &self,
+        key: &BackendPoolKey,
+        mut sender: hyper::client::conn::http2::SendRequest<ProxyBody>,
         mut req: Request<ProxyBody>,
         use_tls: bool,
         backend_addr: &str,
@@ -1649,20 +1904,6 @@ impl EgressHandler {
         std::result::Result<Response<ProxyBody>, (StatusCode, String)>,
         Request<ProxyBody>,
     > {
-        let mut sender = match self.h2_pool.get(key) {
-            Some(entry)
-                if !entry.sender.is_closed()
-                    && entry.last_used.elapsed() < BACKEND_POOL_IDLE_TTL =>
-            {
-                entry.sender.clone()
-            }
-            Some(_) => {
-                drop(self.h2_pool.remove(key));
-                return Err(req);
-            }
-            None => return Err(req),
-        };
-
         match tokio::time::timeout(timeout, sender.ready()).await {
             Ok(Ok(())) => {}
             Ok(Err(_)) => {
@@ -1695,6 +1936,24 @@ impl EgressHandler {
                 "h2 upstream timeout".into(),
             ))),
         }
+    }
+
+    async fn try_send_pooled_h2(
+        &self,
+        key: &BackendPoolKey,
+        req: Request<ProxyBody>,
+        use_tls: bool,
+        backend_addr: &str,
+        timeout: Duration,
+    ) -> std::result::Result<
+        std::result::Result<Response<ProxyBody>, (StatusCode, String)>,
+        Request<ProxyBody>,
+    > {
+        let Some(sender) = self.take_live_pooled_h2_sender(key) else {
+            return Err(req);
+        };
+        self.send_with_pooled_h2_sender(key, sender, req, use_tls, backend_addr, timeout)
+            .await
     }
 
     async fn try_send_pooled_h1(
@@ -1780,6 +2039,7 @@ impl EgressHandler {
         use_tls: bool,
         backend_addr: &str,
         timeout: Duration,
+        h2_dial_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
     ) -> std::result::Result<Response<ProxyBody>, (StatusCode, String)>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -1789,9 +2049,12 @@ impl EgressHandler {
             let hs = tokio::time::timeout(
                 timeout,
                 hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+                    .timer(TokioTimer::new())
                     .initial_stream_window_size(H2_INITIAL_STREAM_WINDOW)
                     .initial_connection_window_size(H2_INITIAL_CONN_WINDOW)
                     .adaptive_window(true)
+                    .keep_alive_interval(Duration::from_secs(30))
+                    .keep_alive_timeout(Duration::from_secs(15))
                     .handshake(TokioIo::new(stream)),
             )
             .await;
@@ -1807,6 +2070,9 @@ impl EgressHandler {
                             last_used: Instant::now(),
                         },
                     );
+                    // Release the cold-start single-flight lock before awaiting upstream response
+                    // headers so concurrent requests can multiplex onto this H2 connection.
+                    drop(h2_dial_guard);
                     match tokio::time::timeout(timeout, sender.send_request(req)).await {
                         Ok(Ok(mut resp)) => {
                             strip_hop_by_hop_headers(resp.headers_mut(), true, false);
@@ -2429,6 +2695,7 @@ mod tests {
             "eg",
             exposure_core::config::LoggerConfig {
                 hmac_key: exposure_core::crypto::generate_random_secret_hex(32),
+                sample_rate: 1.0,
                 segment: exposure_core::config::SegmentConfig {
                     dir: dir.to_string_lossy().to_string(),
                     ..Default::default()
@@ -2464,7 +2731,17 @@ mod tests {
             .body(Empty::<Bytes>::new().map_err(|never| match never {}).boxed())
             .unwrap();
         let resp1 = handler
-            .forward_http_stream_pooled(tcp, req1, &key, false, false, false, &svc.backend, timeout)
+            .forward_http_stream_pooled(
+                tcp,
+                req1,
+                &key,
+                false,
+                false,
+                false,
+                &svc.backend,
+                timeout,
+                None,
+            )
             .await
             .expect("first pooled h1 request");
         assert_eq!(resp1.status(), StatusCode::OK);
@@ -2502,7 +2779,17 @@ mod tests {
             .body(Empty::<Bytes>::new().map_err(|never| match never {}).boxed())
             .unwrap();
         let resp1 = handler
-            .forward_http_stream_pooled(tcp, req1, &key, true, false, false, &svc.backend, timeout)
+            .forward_http_stream_pooled(
+                tcp,
+                req1,
+                &key,
+                true,
+                false,
+                false,
+                &svc.backend,
+                timeout,
+                None,
+            )
             .await
             .expect("first pooled h2 request");
         assert_eq!(resp1.status(), StatusCode::OK);
@@ -2522,5 +2809,166 @@ mod tests {
             let _ = resp.into_body().collect().await.unwrap();
         }
         assert_eq!(accepts.load(Ordering::Relaxed), 1, "expected exactly 1 backend TCP accept");
+
+        // Bug #1 regression test: evicting an expired pooled H2 sender must not DashMap self-deadlock.
+        if let Some(mut entry) = handler.h2_pool.get_mut(&key) {
+            entry.last_used = Instant::now() - BACKEND_POOL_IDLE_TTL - Duration::from_secs(1);
+        }
+        let stale_req = Request::builder()
+            .uri("/after-ttl")
+            .body(Empty::<Bytes>::new().map_err(|never| match never {}).boxed())
+            .unwrap();
+        let evicted = tokio::time::timeout(
+            Duration::from_secs(2),
+            handler.try_send_pooled_h2(&key, stale_req, false, &svc.backend, timeout),
+        )
+        .await
+        .expect("try_send_pooled_h2 must not deadlock on stale entry eviction");
+        assert!(evicted.is_err(), "stale entry should be evicted and return Err(req)");
+        assert!(handler.h2_pool.get(&key).is_none(), "stale entry must be removed from h2_pool");
+    }
+
+    struct ChunkVecBody {
+        chunks: std::collections::VecDeque<Bytes>,
+    }
+
+    impl Body for ChunkVecBody {
+        type Data = Bytes;
+        type Error = hyper::Error;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Option<std::result::Result<Frame<Self::Data>, Self::Error>>> {
+            match self.chunks.pop_front() {
+                Some(b) => Poll::Ready(Some(Ok(Frame::data(b)))),
+                None => Poll::Ready(None),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn logged_response_body_counts_actual_bytes_on_early_drop_and_full_stream() {
+        let dir = std::env::temp_dir().join(format!("exp-log-body-{}", uuid::Uuid::new_v4()));
+        let logger = NodeLogger::new(
+            "eg",
+            exposure_core::config::LoggerConfig {
+                hmac_key: exposure_core::crypto::generate_random_secret_hex(32),
+                sample_rate: 1.0,
+                segment: exposure_core::config::SegmentConfig {
+                    dir: dir.to_string_lossy().to_string(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // Simulate a request body of 123 bytes counted via CountingBody.
+        let (mut counted_req, req_bytes_in) = CountingBody::new(full_body(vec![b'a'; 123]));
+        while counted_req.frame().await.is_some() {}
+        assert_eq!(req_bytes_in.load(Ordering::Relaxed), 123);
+
+        // 1. Early drop (aborted 206 Partial Content stream): 5 chunks of 1024B total, client reads 2 then aborts.
+        let early_inner = ChunkVecBody {
+            chunks: std::collections::VecDeque::from(vec![
+                Bytes::from(vec![0u8; 1024]),
+                Bytes::from(vec![0u8; 1024]),
+                Bytes::from(vec![0u8; 1024]),
+                Bytes::from(vec![0u8; 1024]),
+                Bytes::from(vec![0u8; 1024]),
+            ]),
+        }
+        .boxed();
+        let mut early_body = LoggedResponseBody::wrap(
+            early_inner,
+            DeferredAccessLog {
+                logger: Arc::clone(&logger),
+                role: "ingress",
+                service_tag: "video".into(),
+                client_ip: "1.2.3.4".into(),
+                status: 206,
+                latency_ms: 12.5,
+                bytes_in: Arc::clone(&req_bytes_in),
+                rate_limited: false,
+                challenged: false,
+                challenge_passed: false,
+                error: None,
+                device_type: None,
+                browser_family: None,
+                os_family: None,
+                client_fp_verified: false,
+                meta: OwnedAccessLogMeta::from_meta(AccessLogMeta {
+                    action: Some("allow"),
+                    ..Default::default()
+                }),
+            },
+        );
+        assert!(early_body.frame().await.is_some());
+        assert!(early_body.frame().await.is_some());
+        drop(early_body);
+
+        // Give the spawned finalization task a moment to run.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let batch1 = logger.drain_batch_for_maintainer().await;
+        assert_eq!(
+            batch1.records.len(),
+            1,
+            "early drop must emit exactly one access log"
+        );
+        assert_eq!(batch1.records[0].bytes_in, 123);
+        assert_eq!(batch1.records[0].bytes_out, 2048);
+        assert_eq!(batch1.summaries.len(), 1);
+        assert_eq!(batch1.summaries[0].bytes_in, 123);
+        assert_eq!(batch1.summaries[0].bytes_out, 2048);
+
+        // 2. Full stream completion + subsequent drop: must emit exactly once with full 3072B.
+        let full_inner = ChunkVecBody {
+            chunks: std::collections::VecDeque::from(vec![
+                Bytes::from(vec![1u8; 1024]),
+                Bytes::from(vec![1u8; 1024]),
+                Bytes::from(vec![1u8; 1024]),
+            ]),
+        }
+        .boxed();
+        let full_body_logged = LoggedResponseBody::wrap(
+            full_inner,
+            DeferredAccessLog {
+                logger: Arc::clone(&logger),
+                role: "ingress",
+                service_tag: "video".into(),
+                client_ip: "1.2.3.4".into(),
+                status: 200,
+                latency_ms: 8.0,
+                bytes_in: Arc::new(AtomicU64::new(0)),
+                rate_limited: false,
+                challenged: false,
+                challenge_passed: false,
+                error: None,
+                device_type: None,
+                browser_family: None,
+                os_family: None,
+                client_fp_verified: false,
+                meta: OwnedAccessLogMeta::from_meta(AccessLogMeta {
+                    action: Some("allow"),
+                    ..Default::default()
+                }),
+            },
+        );
+        let collected = full_body_logged.collect().await.unwrap().to_bytes();
+        assert_eq!(collected.len(), 3072);
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let batch2 = logger.drain_batch_for_maintainer().await;
+        assert_eq!(
+            batch2.records.len(),
+            1,
+            "full stream + drop must emit exactly one access log"
+        );
+        assert_eq!(batch2.records[0].bytes_out, 3072);
+        assert_eq!(batch2.summaries.len(), 1);
+        assert_eq!(batch2.summaries[0].bytes_out, 3072);
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

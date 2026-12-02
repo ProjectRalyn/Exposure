@@ -8,11 +8,12 @@ use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use dashmap::DashMap;
+use dashmap::mapref::entry::Entry as DashEntry;
 use exposure_core::config::AbuseIpDbConfig;
 pub use exposure_core::routing::{canonical_ip, is_public_routable_ip};
 use exposure_core::segment::{read_json_snapshot, write_json_snapshot_atomic};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{RwLock, Semaphore};
+use tokio::sync::{RwLock, Semaphore, watch};
 use tracing::{debug, info, warn};
 
 use crate::ban::evict_half;
@@ -179,8 +180,10 @@ struct AbuseApiData {
     total_reports: u32,
 }
 
+type InFlightRx = watch::Receiver<Option<Option<AbuseIpReport>>>;
+
 struct InFlightGuard {
-    map: Arc<DashMap<IpAddr, ()>>,
+    map: Arc<DashMap<IpAddr, InFlightRx>>,
     ip: IpAddr,
 }
 
@@ -200,12 +203,13 @@ pub struct AbuseIpDbClient {
     report_url: String,
     http: reqwest::Client,
     cache: DashMap<IpAddr, CachedAbuseEntry>,
-    in_flight: Arc<DashMap<IpAddr, ()>>,
+    in_flight: Arc<DashMap<IpAddr, InFlightRx>>,
     bg_sem: Arc<Semaphore>,
     daily_quota: StdMutex<(u64, u32)>,
     backoff_until_unix: AtomicU64,
     report_state: StdMutex<ReportState>,
     report_state_path: StdMutex<Option<std::path::PathBuf>>,
+    persist_lock: StdMutex<()>,
     report_backoff_until_unix: AtomicU64,
 }
 
@@ -242,6 +246,7 @@ impl AbuseIpDbClient {
             backoff_until_unix: AtomicU64::new(0),
             report_state: StdMutex::new(ReportState::default()),
             report_state_path: StdMutex::new(None),
+            persist_lock: StdMutex::new(()),
             report_backoff_until_unix: AtomicU64::new(0),
         })
     }
@@ -328,6 +333,23 @@ impl AbuseIpDbClient {
         F: FnOnce(AbuseIpReport) -> Fut + Send + 'static,
         Fut: std::future::Future<Output = ()> + Send + 'static,
     {
+        self.lookup_with_backfill_wait(raw_ip, None, on_complete)
+            .await
+    }
+
+    /// Look up IP reputation with an optional per-request synchronous wait budget override
+    /// (`wait_override_ms`). Concurrent cold-cache requests for the same IP share the single
+    /// in-flight HTTP lookup and each honors its own wait budget.
+    pub async fn lookup_with_backfill_wait<F, Fut>(
+        self: &Arc<Self>,
+        raw_ip: IpAddr,
+        wait_override_ms: Option<u16>,
+        on_complete: F,
+    ) -> Option<AbuseIpReport>
+    where
+        F: FnOnce(AbuseIpReport) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
         if !self.enabled.load(Ordering::Relaxed) {
             return None;
         }
@@ -353,56 +375,55 @@ impl AbuseIpDbClient {
             return None;
         }
 
-        // Single-flight deduplication per IP + concurrency cap for background lookups
-        if self.in_flight.insert(ip, ()).is_some() {
-            return None;
-        }
-        let guard = InFlightGuard {
-            map: Arc::clone(&self.in_flight),
-            ip,
-        };
-        let Ok(bg_permit) = Arc::clone(&self.bg_sem).try_acquire_owned() else {
-            return None;
-        };
+        // Effective synchronous budget for this caller.
+        let wait_ms = wait_override_ms
+            .unwrap_or(cfg.lookup_wait_ms)
+            .min(REQUEST_WAIT_MAX_MS);
 
-        // Daily lookup quota enforcement (preserves free-tier 1000/day API keys)
-        if !self.consume_daily_quota(cfg.max_daily_lookups.max(1)) {
-            return None;
-        }
-
-        // Operator-controlled synchronous budget. Read before `cfg` moves into the task.
-        let wait_ms = cfg.lookup_wait_ms.min(REQUEST_WAIT_MAX_MS);
-
-        let this = Arc::clone(self);
-        let handle = tokio::spawn(async move {
-            let _guard = guard;
-            let _bg_permit = bg_permit;
-            let res = this.fetch_and_cache(ip, &cfg).await;
-            if let Some(ref rep) = res {
-                on_complete(rep.clone()).await;
+        // Single-flight deduplication per IP: if another request already started a lookup
+        // for `ip`, share its watch receiver so this caller can await the result within its
+        // own `wait_ms` budget instead of immediately returning `None`.
+        let mut rx = match self.in_flight.entry(ip) {
+            DashEntry::Occupied(occ) => occ.get().clone(),
+            DashEntry::Vacant(vac) => {
+                let Ok(bg_permit) = Arc::clone(&self.bg_sem).try_acquire_owned() else {
+                    return None;
+                };
+                // Daily lookup quota enforcement (preserves free-tier 1000/day API keys)
+                if !self.consume_daily_quota(cfg.max_daily_lookups.max(1)) {
+                    return None;
+                }
+                let (tx, rx) = watch::channel::<Option<Option<AbuseIpReport>>>(None);
+                vac.insert(rx.clone());
+                let guard = InFlightGuard {
+                    map: Arc::clone(&self.in_flight),
+                    ip,
+                };
+                let this = Arc::clone(self);
+                let cfg_task = Arc::clone(&cfg);
+                tokio::spawn(async move {
+                    let _guard = guard;
+                    let _bg_permit = bg_permit;
+                    let res = this.fetch_and_cache(ip, &cfg_task).await;
+                    let _ = tx.send(Some(res.clone()));
+                    if let Some(ref rep) = res {
+                        on_complete(rep.clone()).await;
+                    }
+                });
+                rx
             }
-            res
-        });
+        };
 
-        // First-seen IP: block the caller only when the operator explicitly opted into a
-        // synchronous budget (`abuseipdb.lookup_wait_ms`). The default (0) adds no latency at
-        // all — the lookup finishes in the background and enriches the *next* request. Against a
-        // remote API whose RTT exceeds the budget, waiting only burns request time.
+        if let Some(done) = rx.borrow().as_ref() {
+            return done.clone();
+        }
         let wait = Duration::from_millis(u64::from(wait_ms));
-        let mut handle = handle;
         if wait.is_zero() {
-            // Detach the task (dropping a JoinHandle does not cancel it): the cache entry and
-            // the backfill hook still run.
-            drop(handle);
             return None;
         }
-        match tokio::time::timeout(wait, &mut handle).await {
-            Ok(Ok(report)) => report,
-            Ok(Err(_)) => None,
-            Err(_) => {
-                // Keep task running in background to populate cache and run backfill hook
-                None
-            }
+        match tokio::time::timeout(wait, rx.wait_for(|v| v.is_some())).await {
+            Ok(Ok(val)) => val.clone().flatten(),
+            Ok(Err(_)) | Err(_) => None,
         }
     }
 
@@ -430,7 +451,7 @@ impl AbuseIpDbClient {
         }
 
         let quota = cfg.report_daily_quota.max(1);
-        let (snapshot, sent_today) = {
+        let sent_today = {
             let mut st = self.report_state.lock().unwrap_or_else(|e| e.into_inner());
             st.roll_day(now_unix / 86_400);
             if let Some(last) = st.last_by_ip.get(&ip) {
@@ -444,9 +465,9 @@ impl AbuseIpDbClient {
             st.submitted_today = st.submitted_today.saturating_add(1);
             st.last_by_ip.insert(ip, now_unix);
             st.prune(now_unix);
-            (st.to_persisted(), st.submitted_today)
+            st.submitted_today
         };
-        self.persist_report_state(snapshot);
+        self.persist_current_report_state();
 
         let categories = resolve_report_categories(&cfg.report_categories, &facts.reason);
         let categories_csv = categories
@@ -543,14 +564,20 @@ impl AbuseIpDbClient {
     }
 
     fn rollback_report_entry(&self, ip: IpAddr, refund_quota: bool) {
-        let mut st = self.report_state.lock().unwrap_or_else(|e| e.into_inner());
-        if refund_quota {
-            st.submitted_today = st.submitted_today.saturating_sub(1);
+        {
+            let mut st = self.report_state.lock().unwrap_or_else(|e| e.into_inner());
+            if refund_quota {
+                st.submitted_today = st.submitted_today.saturating_sub(1);
+            }
+            st.last_by_ip.remove(&ip);
         }
-        st.last_by_ip.remove(&ip);
+        // Persist rollback so a restart after transport/429/5xx failure does not
+        // permanently suppress retrying this IP for 24 hours.
+        self.persist_current_report_state();
     }
 
-    fn persist_report_state(&self, state: PersistedReportState) {
+    fn persist_current_report_state(&self) {
+        let _persist_guard = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
         let path = self
             .report_state_path
             .lock()
@@ -559,8 +586,12 @@ impl AbuseIpDbClient {
         let Some(path) = path else {
             return;
         };
-        // Written synchronously on purpose: `report()` always runs inside a spawned task (never
-        // the request hot path), and a completed write guarantees a restart cannot re-report.
+        let state = {
+            let st = self.report_state.lock().unwrap_or_else(|e| e.into_inner());
+            st.to_persisted()
+        };
+        // Written synchronously under `persist_lock` so concurrent report()/rollback()
+        // calls cannot rename an older snapshot over a newer one.
         if let Err(e) = write_json_snapshot_atomic(&path, &state) {
             debug!(error = %e, path = %path.display(), "failed to persist AbuseIPDB report ledger");
         }
@@ -1143,5 +1174,108 @@ mod tests {
         assert!(c.len() <= MAX_REPORT_COMMENT_BYTES);
         assert!(c.starts_with("Honeypot-confirmed web exploit attempt"));
         assert!(!c.contains('\n'));
+    }
+
+    #[tokio::test]
+    async fn concurrent_cold_cache_lookups_share_in_flight_request() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicU32::new(0));
+        let hits_srv = Arc::clone(&hits);
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                let body = r#"{"data":{"ipAddress":"162.14.81.106","abuseConfidenceScore":100,"countryCode":"CN","isp":"Cloud","usageType":"Data Center","isTor":false,"totalReports":99}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let client = AbuseIpDbClient::with_endpoint(
+            AbuseIpDbConfig {
+                enabled: true,
+                api_key: "test-key".into(),
+                lookup_wait_ms: 0,
+                max_daily_lookups: 10,
+                cache_ttl_secs: 3600,
+                ..Default::default()
+            },
+            format!("http://{addr}/api/v2/check"),
+        );
+
+        let ip: IpAddr = "162.14.81.106".parse().unwrap();
+        let (r1, r2) = tokio::join!(
+            client.lookup_with_backfill_wait(ip, Some(500), |_| async {}),
+            client.lookup_with_backfill_wait(ip, Some(500), |_| async {}),
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "concurrent cold lookups must share 1 HTTP call");
+        assert_eq!(r1.as_ref().map(|r| r.abuse_confidence_score), Some(100));
+        assert_eq!(r2.as_ref().map(|r| r.abuse_confidence_score), Some(100));
+    }
+
+    #[test]
+    fn phase_d_action_names_match_telemetry_classifiers() {
+        use exposure_core::telemetry::{
+            SessionSummary, is_mitigated_record, is_security_block_action,
+        };
+
+        assert!(is_security_block_action(Some("abuse_block")));
+        assert!(is_security_block_action(Some("abuse_evilpot")));
+        assert!(!is_security_block_action(Some("abuseipdb")));
+
+        let make_rec = |action: &str, status: u16, challenged: bool| SessionSummary {
+            timestamp_ms: 0,
+            node_tag: "ing".into(),
+            role: "ingress".into(),
+            service_tag: "svc".into(),
+            ip_hmac: "tag".into(),
+            raw_ip: None,
+            status,
+            latency_ms: 1.0,
+            bytes_in: 0,
+            bytes_out: 0,
+            rate_limited: false,
+            challenged,
+            challenge_passed: false,
+            error: None,
+            device_type: None,
+            browser_family: None,
+            os_family: None,
+            client_fp_verified: false,
+            ray_id: None,
+            method: None,
+            host: None,
+            path: None,
+            query: None,
+            protocol: None,
+            scheme: None,
+            user_agent: None,
+            referer: None,
+            action: Some(action.into()),
+            cache_status: None,
+            tls_ja3: None,
+            waf_rule_id: None,
+            waf_category: None,
+            suspicion_score: None,
+            abuse_score: Some(100),
+            block_reason: None,
+            client_country: None,
+            repeat_count: 1,
+        };
+
+        assert!(is_mitigated_record(&make_rec("abuse_block", 403, false)));
+        assert!(is_mitigated_record(&make_rec("abuse_challenge", 302, true)));
+        assert!(is_mitigated_record(&make_rec("abuse_evilpot", 200, false)));
     }
 }

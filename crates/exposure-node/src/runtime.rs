@@ -2093,13 +2093,21 @@ impl NodeRuntime {
             new_cfg.identity_secret_key = self.keypair.secret_key_b64();
         }
 
-        // Pre-validate TLS cert files and YAML serialization atomically before mutating live components
+        let prev_tls_certs = self.config.read().await.ingress.tls_certs.clone();
+
+        // Pre-validate TLS cert files before mutating live components; rollback on any
+        // subsequent fallible update failure, and persist YAML only after all updates succeed.
         self.reload_tls_files(&new_cfg.ingress.tls_certs).await?;
-        self.persist_config_yaml(&new_cfg).await?;
 
         // Update logger & maintainer (fallible) before mutating forwarding planes
-        self.logger.update_config(new_cfg.logger.clone()).await?;
-        self.reconcile_maintainer(&new_cfg).await?;
+        if let Err(e) = self.logger.update_config(new_cfg.logger.clone()).await {
+            let _ = self.reload_tls_files(&prev_tls_certs).await;
+            return Err(e);
+        }
+        if let Err(e) = self.reconcile_maintainer(&new_cfg).await {
+            let _ = self.reload_tls_files(&prev_tls_certs).await;
+            return Err(e);
+        }
 
         let trusted_ctrl = collect_trusted_control_keys(&new_cfg);
         if !trusted_ctrl.is_empty() {
@@ -2120,12 +2128,20 @@ impl NodeRuntime {
             .update_config(new_cfg.egress.clone(), new_cfg.trusted_origins.clone())
             .await;
         self.ingress.update_default_ttl(new_cfg.default_ttl);
-        self.ingress
+        if let Err(e) = self
+            .ingress
             .update_config(
                 new_cfg.ingress.clone(),
                 new_cfg.roles.ingress && !new_cfg.roles.maintainer,
             )
-            .await?;
+            .await
+        {
+            let _ = self.reload_tls_files(&prev_tls_certs).await;
+            return Err(e);
+        }
+
+        // Persist YAML only after all fallible live component updates have succeeded.
+        self.persist_config_yaml(&new_cfg).await?;
 
         if new_cfg.roles.egress && !self.egress_hc_started.swap(true, Ordering::AcqRel) {
             self.egress.spawn_local_health_checks();

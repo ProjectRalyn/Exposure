@@ -1203,6 +1203,11 @@ impl MaintainerService {
                 })
                 .collect();
 
+            let has_desired_addr = !entry.ipv4s.is_empty() || !entry.ipv6s.is_empty();
+            let has_desired_cname = !entry.cnames.is_empty();
+            let mut to_add_line: Vec<(&'static str, String)> = Vec::new();
+            let mut to_delete_conflict: Vec<String> = Vec::new();
+
             for (rtype, desired_list) in [
                 ("A", &entry.ipv4s),
                 ("AAAA", &entry.ipv6s),
@@ -1289,32 +1294,54 @@ impl MaintainerService {
                         } else {
                             unchanged += 1;
                         }
+                    } else if (rtype == "CNAME" && has_desired_addr)
+                        || ((rtype == "A" || rtype == "AAAA") && has_desired_cname)
+                    {
+                        // RFC 1034 CNAME exclusivity: delete conflicting old record type before
+                        // creating the new type so Aliyun does not reject with DomainRecordConflict.
+                        to_delete_conflict.push(rec_id);
                     } else {
                         to_delete.push(rec_id);
                     }
                 }
 
-                // Create missing records before deleting stale ones to avoid resolution gaps
                 for val in &desired {
                     if !matched_vals.contains(val) {
-                        self.call_alidns_api(
-                            base_url,
-                            access_key_id,
-                            access_key_secret,
-                            "AddDomainRecord",
-                            &[
-                                ("DomainName", &root_domain),
-                                ("RR", &rr),
-                                ("Type", rtype),
-                                ("Value", val),
-                                ("Line", &line),
-                                ("TTL", &ttl_str),
-                            ],
-                        )
-                        .await?;
-                        created += 1;
+                        to_add_line.push((rtype, val.clone()));
                     }
                 }
+            }
+
+            for rec_id in to_delete_conflict {
+                self.call_alidns_api(
+                    base_url,
+                    access_key_id,
+                    access_key_secret,
+                    "DeleteDomainRecord",
+                    &[("RecordId", &rec_id)],
+                )
+                .await?;
+                deleted += 1;
+            }
+
+            // Create missing records before deleting non-conflicting stale ones to avoid resolution gaps
+            for (rtype, val) in to_add_line {
+                self.call_alidns_api(
+                    base_url,
+                    access_key_id,
+                    access_key_secret,
+                    "AddDomainRecord",
+                    &[
+                        ("DomainName", &root_domain),
+                        ("RR", &rr),
+                        ("Type", rtype),
+                        ("Value", &val),
+                        ("Line", &line),
+                        ("TTL", &ttl_str),
+                    ],
+                )
+                .await?;
+                created += 1;
             }
         }
 
@@ -1841,7 +1868,14 @@ impl MaintainerService {
         let v6_vec: Vec<String> = merged_v6.into_iter().collect();
         let cn_vec: Vec<String> = merged_cname.into_iter().collect();
 
-        for (rtype, desired_list) in [("A", &v4_vec), ("AAAA", &v6_vec), ("CNAME", &cn_vec)] {
+        // Order record types so CNAME <-> A/AAAA transitions delete the conflicting old
+        // record type before creating the new type (RFC 1034 CNAME exclusivity / CF error 81053).
+        let type_order: [(&str, &Vec<String>); 3] = if cn_vec.is_empty() {
+            [("CNAME", &cn_vec), ("A", &v4_vec), ("AAAA", &v6_vec)]
+        } else {
+            [("A", &v4_vec), ("AAAA", &v6_vec), ("CNAME", &cn_vec)]
+        };
+        for (rtype, desired_list) in type_order {
             let mut existing = Vec::new();
             let mut page = 1u64;
             loop {
@@ -3663,7 +3697,12 @@ mod tests {
                 200,
                 r#"{"success":true,"result":[{"id":"zone-abc","name":"example.com"}]}"#.to_string(),
             ),
-            // 3. GET A records
+            // 3. GET CNAME records (empty; checked/cleared first before creating A/AAAA)
+            (
+                200,
+                r#"{"success":true,"result_info":{"total_pages":1},"result":[]}"#.to_string(),
+            ),
+            // 4. GET A records
             (
                 200,
                 r#"{"success":true,"result_info":{"total_pages":1},"result":[
@@ -3672,18 +3711,13 @@ mod tests {
                 ]}"#
                     .to_string(),
             ),
-            // 4. PATCH cf-1 (proxied false -> true)
+            // 5. PATCH cf-1 (proxied false -> true)
             (200, r#"{"success":true,"result":{"id":"cf-1"}}"#.to_string()),
-            // 5. POST 5.6.7.8
+            // 6. POST 5.6.7.8
             (200, r#"{"success":true,"result":{"id":"cf-2"}}"#.to_string()),
-            // 6. DELETE cf-old
+            // 7. DELETE cf-old
             (200, r#"{"success":true,"result":{"id":"cf-old"}}"#.to_string()),
-            // 7. GET AAAA records (empty)
-            (
-                200,
-                r#"{"success":true,"result_info":{"total_pages":1},"result":[]}"#.to_string(),
-            ),
-            // 8. GET CNAME records (empty)
+            // 8. GET AAAA records (empty)
             (
                 200,
                 r#"{"success":true,"result_info":{"total_pages":1},"result":[]}"#.to_string(),
@@ -3715,11 +3749,11 @@ mod tests {
         let captured = reqs.lock().await;
         assert_eq!(captured[0].target, "/zones?name=app.example.com");
         assert_eq!(captured[1].target, "/zones?name=example.com");
-        assert_eq!(captured[3].method, "PATCH");
-        assert!(captured[3].body.contains("\"proxied\":true"));
-        assert_eq!(captured[4].method, "POST");
-        assert!(captured[4].body.contains("\"content\":\"5.6.7.8\""));
-        assert_eq!(captured[5].method, "DELETE");
+        assert_eq!(captured[4].method, "PATCH");
+        assert!(captured[4].body.contains("\"proxied\":true"));
+        assert_eq!(captured[5].method, "POST");
+        assert!(captured[5].body.contains("\"content\":\"5.6.7.8\""));
+        assert_eq!(captured[6].method, "DELETE");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

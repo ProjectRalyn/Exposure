@@ -122,33 +122,8 @@ fn resolve_antibot_profile(ab: &AntibotProfile, defs: &GuardDefaults) -> Antibot
     out
 }
 
-fn resolve_guard_profile(g: &GuardProfile, defs: &GuardDefaults) -> GuardProfile {
-    let mut out = g.clone();
-    if out
-        .rate_limit_bucket
-        .as_deref()
-        .map(str::trim)
-        .unwrap_or("")
-        .is_empty()
-    {
-        out.rate_limit_bucket = defs.rate_limit_bucket.clone();
-    }
-    out.bind_ua = Some(out.bind_ua.unwrap_or(defs.bind_ua));
-    out.bind_ip_prefix = Some(out.bind_ip_prefix.unwrap_or(defs.bind_ip_prefix));
-    out.block_bots = Some(out.block_bots.unwrap_or(defs.block_bots));
-    out.browser_only = Some(out.browser_only.unwrap_or(defs.browser_only));
-    out.block_headless = Some(out.block_headless.unwrap_or(defs.block_headless));
-    out.require_client_fp = Some(out.require_client_fp.unwrap_or(defs.require_client_fp));
-    out.js_fp_beacon = Some(out.js_fp_beacon.unwrap_or(defs.js_fp_beacon));
-    out.js_fp_ttl_secs = Some(out.js_fp_ttl_secs.unwrap_or(defs.js_fp_ttl_secs).max(60));
-    let waf = out.waf.unwrap_or_else(|| defs.waf.clone());
-    out.waf = Some(normalize_waf_config(waf));
-    out
-}
-
 fn synthesize_guard_from_sets(
     antibot_set: Option<&AntibotProfile>,
-    legacy_guard: Option<&GuardProfile>,
     eff_bucket: Option<&str>,
     waf_set: Option<&WafConfig>,
     defs: &GuardDefaults,
@@ -157,7 +132,7 @@ fn synthesize_guard_from_sets(
         let ab = resolve_antibot_profile(ab, defs);
         GuardProfile {
             antibot: ab.antibot,
-            rate_limit_bucket: legacy_guard.and_then(|lg| lg.rate_limit_bucket.clone()),
+            rate_limit_bucket: None,
             allow_cidrs: ab.allow_cidrs,
             deny_cidrs: ab.deny_cidrs,
             challenge_threshold: ab.challenge_threshold,
@@ -179,8 +154,6 @@ fn synthesize_guard_from_sets(
             }),
             geo: ab.geo,
         }
-    } else if let Some(lg) = legacy_guard {
-        resolve_guard_profile(lg, defs)
     } else {
         // Pure bucket and/or WAF binding without an antibot set must keep antibot and all
         // bot/browser/beacon flags strictly disabled so `GuardDefaults` cannot leak into them.
@@ -214,9 +187,6 @@ fn synthesize_guard_from_sets(
     }
     if let Some(w) = waf_set {
         out.waf = Some(normalize_waf_config(w.clone()));
-    } else if let Some(lg) = legacy_guard {
-        let lg_waf = lg.waf.clone().unwrap_or_else(|| defs.waf.clone());
-        out.waf = Some(normalize_waf_config(lg_waf));
     } else {
         out.waf = Some(WafConfig {
             mode: WafMode::Off,
@@ -725,7 +695,6 @@ fn resolve_ingress_config(
     ingress_defs: &IngressDefaults,
     guard_defs: &GuardDefaults,
     page_defs: &CustomPagesConfig,
-    global_guards: &BTreeMap<String, GuardProfile>,
     global_buckets: &BTreeMap<String, RateLimitBucket>,
     global_antibots: &BTreeMap<String, AntibotProfile>,
     global_wafs: &BTreeMap<String, WafConfig>,
@@ -761,16 +730,7 @@ fn resolve_ingress_config(
         eff_wafs.insert(k.clone(), normalize_waf_config(v.clone()));
     }
     out.waf_sets = eff_wafs;
-
-    // Merge global guard templates + node-local overrides, resolving tri-state defaults (legacy)
-    let mut eff_guards: BTreeMap<String, GuardProfile> = global_guards
-        .iter()
-        .map(|(k, v)| (k.clone(), resolve_guard_profile(v, guard_defs)))
-        .collect();
-    for (k, v) in &src.guards {
-        eff_guards.insert(k.clone(), resolve_guard_profile(v, guard_defs));
-    }
-    out.guards = eff_guards;
+    out.guards = BTreeMap::new();
 
     if out
         .default_bucket
@@ -834,17 +794,8 @@ fn resolve_ingress_config(
     out.crs = merge_crs_config(&out.crs, &ingress_defs.crs);
     out.crs.paranoia_level = out.crs.paranoia_level.clamp(1, 4);
     out.crs.update_interval_hours = out.crs.update_interval_hours.clamp(1, 720);
-    // Merge cluster-wide disabled rule IDs into both legacy guards and modular WAF sets.
+    // Merge cluster-wide disabled rule IDs into modular WAF sets.
     if !out.crs.disabled_rule_ids.is_empty() {
-        for g in out.guards.values_mut() {
-            if let Some(ref mut waf) = g.waf {
-                for &id in &out.crs.disabled_rule_ids {
-                    if !waf.disabled_rule_ids.contains(&id) {
-                        waf.disabled_rule_ids.push(id);
-                    }
-                }
-            }
-        }
         for waf in out.waf_sets.values_mut() {
             for &id in &out.crs.disabled_rule_ids {
                 if !waf.disabled_rule_ids.contains(&id) {
@@ -855,44 +806,9 @@ fn resolve_ingress_config(
     }
 
     for rule in &mut out.rules {
-        let raw_guard = opt_non_empty(&rule.guard);
-        let lg_ref = raw_guard.as_deref().and_then(|k| out.guards.get(k));
-        let expl_bucket = opt_non_empty(&rule.bucket);
-        let expl_antibot = opt_non_empty(&rule.antibot);
-        let expl_waf = opt_non_empty(&rule.waf);
-
-        // An explicit rule.guard on the rule overrides cluster/node defaults for antibot & WAF,
-        // while explicit rule.{bucket,antibot,waf} always take highest priority, and unset
-        // bucket/waf slots on a legacy guard can still be backfilled from defaults.
-        let lg_has_bucket = lg_ref
-            .and_then(|g| opt_non_empty(&g.rate_limit_bucket))
-            .is_some();
-        let lg_has_waf = lg_ref
-            .and_then(|g| g.waf.as_ref())
-            .map(|w| w.mode != WafMode::Off)
-            .unwrap_or(false);
-
-        let eff_bucket = expl_bucket.or_else(|| {
-            if lg_has_bucket {
-                None
-            } else {
-                out.default_bucket.clone()
-            }
-        });
-        let eff_antibot = expl_antibot.or_else(|| {
-            if raw_guard.is_some() {
-                None
-            } else {
-                out.default_antibot.clone()
-            }
-        });
-        let eff_waf = expl_waf.or_else(|| {
-            if lg_has_waf {
-                None
-            } else {
-                out.default_waf.clone()
-            }
-        });
+        let eff_bucket = opt_non_empty(&rule.bucket).or_else(|| out.default_bucket.clone());
+        let eff_antibot = opt_non_empty(&rule.antibot).or_else(|| out.default_antibot.clone());
+        let eff_waf = opt_non_empty(&rule.waf).or_else(|| out.default_waf.clone());
 
         if eff_bucket.is_some() || eff_antibot.is_some() || eff_waf.is_some() {
             rule.bucket = eff_bucket.clone();
@@ -911,25 +827,19 @@ fn resolve_ingress_config(
                 .as_deref()
                 .map(|k| out.rate_limit_buckets.contains_key(k))
                 .unwrap_or(true);
-            let lg_ok = raw_guard
-                .as_deref()
-                .map(|k| out.guards.contains_key(k))
-                .unwrap_or(true);
 
-            if ab_ok && waf_ok && bk_ok && lg_ok {
+            if ab_ok && waf_ok && bk_ok {
                 let synth_key = format!(
-                    "__sec:b={}|a={}|w={}|g={}",
+                    "__sec:b={}|a={}|w={}",
                     eff_bucket.as_deref().unwrap_or("-"),
                     eff_antibot.as_deref().unwrap_or("-"),
-                    eff_waf.as_deref().unwrap_or("-"),
-                    raw_guard.as_deref().unwrap_or("-")
+                    eff_waf.as_deref().unwrap_or("-")
                 );
                 if !out.guards.contains_key(&synth_key) {
                     let ab_ref = eff_antibot.as_deref().and_then(|k| out.antibot_sets.get(k));
                     let waf_ref = eff_waf.as_deref().and_then(|k| out.waf_sets.get(k));
                     let synth = synthesize_guard_from_sets(
                         ab_ref,
-                        lg_ref,
                         eff_bucket.as_deref(),
                         waf_ref,
                         guard_defs,
@@ -938,8 +848,8 @@ fn resolve_ingress_config(
                 }
                 rule.guard = Some(synth_key);
             }
-        } else if raw_guard.is_none() {
-            rule.guard = opt_non_empty(&ingress_defs.default_guard);
+        } else {
+            rule.guard = None;
         }
 
         rule.intercept_errors = Some(
@@ -1490,9 +1400,6 @@ fn expand_declarative_services(
                 }
             }
 
-            let eff_guard = ov
-                .and_then(|o| o.guard.clone())
-                .or_else(|| svc.guard.clone());
             let eff_bucket = ov
                 .and_then(|o| o.bucket.clone())
                 .or_else(|| svc.bucket.clone());
@@ -1529,7 +1436,7 @@ fn expand_declarative_services(
                         next_peer: next_peer.clone(),
                         fallback_peers: fallback_peers.clone(),
                         qos: eff_qos,
-                        guard: eff_guard.clone(),
+                        guard: None,
                         bucket: eff_bucket.clone(),
                         antibot: eff_antibot.clone(),
                         waf: eff_waf.clone(),
@@ -1694,7 +1601,6 @@ pub fn compile_topology_full(
                     &topo.defaults.ingress,
                     &topo.defaults.guard,
                     &topo.defaults.pages,
-                    &topo.guard_templates,
                     &topo.bucket_templates,
                     &topo.antibot_templates,
                     &topo.waf_templates,
@@ -1782,29 +1688,6 @@ pub fn compile_topology_full(
                 &format!("antibot_templates '{a_name}'.geo"),
                 &mut errors,
             );
-        }
-    }
-    for (g_name, g) in &topo.guard_templates {
-        let resolved_g = resolve_guard_profile(g, &topo.defaults.guard);
-        validate_cidr_list(
-            &resolved_g.allow_cidrs,
-            &format!("guard_templates '{g_name}'.allow_cidrs"),
-            &mut errors,
-        );
-        validate_cidr_list(
-            &resolved_g.deny_cidrs,
-            &format!("guard_templates '{g_name}'.deny_cidrs"),
-            &mut errors,
-        );
-        if let Some(ref geo) = resolved_g.geo {
-            validate_geo_policy_cfg(geo, &format!("guard_templates '{g_name}'.geo"), &mut errors);
-        }
-        if let Some(ref bname) = resolved_g.rate_limit_bucket {
-            if !bname.trim().is_empty() && !topo.bucket_templates.contains_key(bname) {
-                warnings.push(format!(
-                    "guard_template '{g_name}' references rate_limit_bucket '{bname}' not in bucket_templates (must exist on each ingress node using it)"
-                ));
-            }
         }
     }
 
@@ -3041,12 +2924,9 @@ mod tests {
                 per_ip: None,
             },
         );
-        topo.guard_templates.insert(
+        topo.antibot_templates.insert(
             "global-web".into(),
-            GuardProfile {
-                rate_limit_bucket: Some("global-std".into()),
-                ..Default::default()
-            },
+            AntibotProfile::default(),
         );
         topo.nodes.insert(
             "ingress-a".into(),
@@ -3070,7 +2950,8 @@ mod tests {
                         },
                         service_tag: "web".into(),
                         next_peer: "relay-1".into(),
-                        guard: Some("global-web".into()),
+                        bucket: Some("global-std".into()),
+                        antibot: Some("global-web".into()),
                         intercept_errors: None,
                         js_fp_beacon: None,
                         cache: None,
@@ -3202,7 +3083,11 @@ mod tests {
             compiled["ingress-a"].ingress.clearance_secret,
             "super-secret-global-clearance-key-0123456789"
         );
-        assert!(compiled["ingress-a"].ingress.guards["global-web"].effective_block_bots());
+        let synth_guard_key = compiled["ingress-a"].ingress.rules[0]
+            .guard
+            .as_ref()
+            .expect("synthesized guard key");
+        assert!(compiled["ingress-a"].ingress.guards[synth_guard_key].effective_block_bots());
         assert!(
             compiled["ingress-a"]
                 .ingress
@@ -3403,10 +3288,10 @@ mod tests {
         let mut topo = TopologySpec::default();
         topo.defaults.ingress.clearance_secret =
             "super-secret-global-clearance-key-0123456789".into();
-        topo.guard_templates
-            .insert("std".into(), GuardProfile::default());
-        topo.guard_templates
-            .insert("strict".into(), GuardProfile::default());
+        topo.antibot_templates
+            .insert("std".into(), AntibotProfile::default());
+        topo.antibot_templates
+            .insert("strict".into(), AntibotProfile::default());
 
         for (tag, roles) in [
             (
@@ -3510,7 +3395,7 @@ mod tests {
         overrides.insert(
             "ingress-jp".into(),
             ServiceIngressOverride {
-                guard: Some("strict".into()),
+                antibot: Some("strict".into()),
                 ..Default::default()
             },
         );
@@ -3523,7 +3408,7 @@ mod tests {
                     nodes: vec![],
                     overrides,
                 },
-                guard: Some("std".into()),
+                antibot: Some("std".into()),
                 egress: ServiceEgressTarget {
                     node: "egress-home".into(),
                     backend: "127.0.0.1:8080".into(),
@@ -3573,11 +3458,11 @@ mod tests {
         assert_eq!(compiled["ingress-hk"].ingress.rules.len(), 2);
         assert_eq!(compiled["ingress-jp"].ingress.rules.len(), 2);
         assert_eq!(
-            compiled["ingress-hk"].ingress.rules[0].guard.as_deref(),
+            compiled["ingress-hk"].ingress.rules[0].antibot.as_deref(),
             Some("std")
         );
         assert_eq!(
-            compiled["ingress-jp"].ingress.rules[0].guard.as_deref(),
+            compiled["ingress-jp"].ingress.rules[0].antibot.as_deref(),
             Some("strict")
         );
         // Relay receives deduplicated relay rule
@@ -3591,35 +3476,6 @@ mod tests {
         // 4 valid service route traces (2 ingresses x 2 hosts)
         assert_eq!(report.paths.len(), 4);
         assert!(report.paths.iter().all(|p| p.valid));
-    }
-
-    #[test]
-    fn resolve_guard_profile_inherits_and_clamps_waf_config() {
-        use exposure_core::config::{WafConfig, WafMode};
-
-        let mut defs = GuardDefaults::default();
-        defs.waf = WafConfig {
-            mode: WafMode::Monitor,
-            max_body_bytes: 512 * 1024, // exceeds 256 KiB hard ceiling
-            ..Default::default()
-        };
-        let inherited = resolve_guard_profile(&GuardProfile::default(), &defs);
-        let iw = inherited.waf.expect("inherited waf");
-        assert_eq!(iw.mode, WafMode::Monitor);
-        assert_eq!(iw.max_body_bytes, 256 * 1024);
-
-        let custom = GuardProfile {
-            waf: Some(WafConfig {
-                mode: WafMode::Block,
-                max_body_bytes: 16 * 1024,
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        let resolved = resolve_guard_profile(&custom, &defs);
-        let rw = resolved.waf.expect("custom waf");
-        assert_eq!(rw.mode, WafMode::Block);
-        assert_eq!(rw.max_body_bytes, 16 * 1024);
     }
 
     #[test]
@@ -3784,38 +3640,6 @@ mod tests {
         assert_eq!(us_g.rate_limit_bucket.as_deref(), Some("tight-rate"));
         assert_eq!(us_g.waf.as_ref().unwrap().mode, WafMode::Evilpot);
         assert!(us_g.geo.as_ref().unwrap().enabled);
-
-        // Legacy guard with WAF must NOT be wiped when default_antibot / default_bucket is also set!
-        let mut hybrid = topo.clone();
-        hybrid.defaults.ingress.default_waf = None;
-        hybrid.defaults.ingress.default_antibot = Some("cn-challenge".into());
-        hybrid.guard_templates.insert(
-            "legacy-waf".into(),
-            GuardProfile {
-                antibot: AntibotMode::Off,
-                waf: Some(WafConfig {
-                    mode: WafMode::Block,
-                    ..Default::default()
-                }),
-                ..Default::default()
-            },
-        );
-        hybrid.services.get_mut("api").unwrap().guard = Some("legacy-waf".into());
-        let (hyb_rep, hyb_comp) = compile_topology(&hybrid, "ctrl-pk", &pubkeys, &HashMap::new());
-        assert!(hyb_rep.valid, "hybrid errors: {:?}", hyb_rep.errors);
-        let hyb_g = hyb_comp["ingress-cn"]
-            .ingress
-            .guards
-            .get(
-                hyb_comp["ingress-cn"].ingress.rules[0]
-                    .guard
-                    .as_ref()
-                    .unwrap(),
-            )
-            .unwrap();
-        assert_eq!(hyb_g.waf.as_ref().unwrap().mode, WafMode::Block);
-        assert_eq!(hyb_g.rate_limit_bucket.as_deref(), Some("std-rate"));
-        assert_eq!(hyb_g.antibot, AntibotMode::Off);
 
         // compute_control_hops treats LinkMode::Tunnel with tunnel_direction: None as Outbound
         let mut tun_topo = TopologySpec::default();

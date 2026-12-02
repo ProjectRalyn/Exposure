@@ -3,7 +3,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -46,8 +46,9 @@ use crate::cache::{
     build_response_from_cache,
 };
 use crate::egress::{
-    H2_INITIAL_CONN_WINDOW, H2_INITIAL_STREAM_WINDOW, H2_MAX_CONCURRENT_STREAMS,
-    INTERNAL_UPSTREAM_ERR_HEADER, PrefixBody, ProxyBody, RAY_ID_HEADER, attach_ray_id_header,
+    CountingBody, DeferredAccessLog, H2_INITIAL_CONN_WINDOW, H2_INITIAL_STREAM_WINDOW,
+    H2_MAX_CONCURRENT_STREAMS, INTERNAL_UPSTREAM_ERR_HEADER, LoggedResponseBody,
+    OwnedAccessLogMeta, PrefixBody, ProxyBody, RAY_ID_HEADER, attach_ray_id_header,
     capture_5xx_response_error, full_body, status_title_and_detail, strip_hop_by_hop_headers,
 };
 use crate::forwarder::Forwarder;
@@ -253,6 +254,7 @@ struct RequestLogCtx<'a> {
     referer: Option<&'a str>,
     tls_ja3: Option<&'a str>,
     suspicion_score: Option<u8>,
+    abuse_score: Option<u8>,
     client_country: Option<&'a str>,
 }
 
@@ -280,6 +282,7 @@ impl<'a> RequestLogCtx<'a> {
             waf_rule_id,
             waf_category,
             suspicion_score: self.suspicion_score,
+            abuse_score: self.abuse_score,
             client_country: self.client_country,
             ..Default::default()
         }
@@ -1981,28 +1984,49 @@ impl IngressServer {
         let local_continent = local_geo.as_ref().map(|g| g.continent);
 
         // Proactively look up client IP reputation (cache hit -> immediate, miss -> AbuseIPDB v2 API)
-        // for non-banned public IPs, with background backfill when upstream API exceeds REQUEST_WAIT_BUDGET.
-        let abuse_rep =
-            if !is_exempt && cfg.abuseipdb.enabled && !cfg.abuseipdb.api_key.trim().is_empty() {
-                let logger_bf = Arc::clone(&self.logger);
-                let ip_str_bf = client_ip.to_string();
-                self.abuseipdb
-                    .lookup_with_backfill(client_ip, move |rep| async move {
-                        logger_bf
-                            .backfill_abuse_report(
-                                &ip_str_bf,
-                                rep.abuse_confidence_score,
-                                rep.country_code.as_deref(),
-                                rep.isp.as_deref(),
-                                rep.is_tor,
-                            )
-                            .await;
-                    })
-                    .await
+        // for non-banned public IPs, with background backfill when upstream API exceeds wait budget.
+        // When `lookup_wait_ms == 0` and `high_risk_action` is enforcing, apply a bounded smart wait
+        // (500ms) only when the request already looks suspicious (`pre_abuse_score >= 25`) so
+        // suspicious cold-cache IPs are enforced on request #1 while clean browsers pay 0ms.
+        let abuse_enabled =
+            !is_exempt && cfg.abuseipdb.enabled && !cfg.abuseipdb.api_key.trim().is_empty();
+        let abuse_rep = if abuse_enabled {
+            let wait_override_ms = if cfg.abuseipdb.lookup_wait_ms > 0 {
+                Some(cfg.abuseipdb.lookup_wait_ms)
+            } else if matches!(
+                cfg.abuseipdb.high_risk_action,
+                AbuseIpDbAction::Block | AbuseIpDbAction::Challenge | AbuseIpDbAction::Evilpot
+            ) {
+                let pre_abuse_score = compute_server_suspicion_score_for_mode(
+                    req.headers(),
+                    tls_signal,
+                    None,
+                    false,
+                );
+                Some(if pre_abuse_score >= 25 { 500 } else { 0 })
             } else {
-                None
+                Some(0)
             };
+            let logger_bf = Arc::clone(&self.logger);
+            let ip_str_bf = client_ip.to_string();
+            self.abuseipdb
+                .lookup_with_backfill_wait(client_ip, wait_override_ms, move |rep| async move {
+                    logger_bf
+                        .backfill_abuse_report(
+                            &ip_str_bf,
+                            rep.abuse_confidence_score,
+                            rep.country_code.as_deref(),
+                            rep.isp.as_deref(),
+                            rep.is_tor,
+                        )
+                        .await;
+                })
+                .await
+        } else {
+            None
+        };
         let abuse_score = abuse_rep.as_ref().map(|r| r.abuse_confidence_score);
+        let abuse_lookup_pending = abuse_enabled && abuse_score.is_none();
         let fp_extras = FpServerExtras {
             tls_ja3,
             tls_grease: tls_signal.map(|s| s.has_grease).unwrap_or(false),
@@ -2468,7 +2492,7 @@ impl IngressServer {
         );
         let mut geo_score_boost: i16 = 0;
         let geo_eval = active_profile.and_then(|profile| {
-            if is_api_bypassed {
+            if is_api_bypassed || is_exempt {
                 return None;
             }
             profile.geo.as_ref().filter(|gp| gp.enabled).map(|gp| {
@@ -2501,6 +2525,7 @@ impl IngressServer {
             referer: referer_opt.as_deref(),
             tls_ja3,
             suspicion_score: Some(suspicion_score),
+            abuse_score,
             client_country: local_country.as_deref(),
         };
 
@@ -3464,7 +3489,7 @@ impl IngressServer {
                                         Some(client_fp.os_family.to_string()),
                                         false,
                                         log_ctx.meta(
-                                            "abuseipdb",
+                                            "abuse_challenge",
                                             None,
                                             None,
                                             Some("ip-reputation"),
@@ -3534,7 +3559,7 @@ impl IngressServer {
                                     tls_signal,
                                     &fp_extras,
                                     &log_ctx,
-                                    "evilpot",
+                                    "abuse_evilpot",
                                     finding,
                                     rule.effective_intercept_errors(),
                                     is_browser_navigation(req.method(), req.headers()),
@@ -3572,7 +3597,7 @@ impl IngressServer {
                                     Some(client_fp.browser_family.to_string()),
                                     Some(client_fp.os_family.to_string()),
                                     false,
-                                    log_ctx.meta("abuseipdb", None, None, Some("ip-reputation")),
+                                    log_ctx.meta("abuse_block", None, None, Some("ip-reputation")),
                                 )
                                 .await;
                             self.logger
@@ -3659,6 +3684,7 @@ impl IngressServer {
         };
         let mut cache_store_key: Option<String> = None;
         let mut stale_fallback: Option<(String, Arc<CachedEntry>)> = None;
+        let mut ingress_injected_conditional = false;
 
         if cache_policy.enabled {
             let lookup_headers = orig_req_headers.as_ref().unwrap();
@@ -3695,6 +3721,7 @@ impl IngressServer {
                             resp = maybe_inject_fp_beacon(resp, fp_token, &self.buffer_sem).await;
                         }
                         if !is_exempt
+                            && !abuse_lookup_pending
                             && !client_fp.is_scanner
                             && suspicion_score < 50
                             && resp.status().as_u16() < 400
@@ -3706,33 +3733,37 @@ impl IngressServer {
                                 req_js_fp_hash.as_deref(),
                             );
                         }
-                        let resp_bytes_out = resp
-                            .headers()
-                            .get(header::CONTENT_LENGTH)
-                            .and_then(|v| v.to_str().ok())
-                            .and_then(|s| s.parse::<u64>().ok())
-                            .unwrap_or_else(|| resp.body().size_hint().lower());
                         let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
-                        self.logger
-                            .record_access_log(
-                                "ingress",
-                                &rule.service_tag,
-                                &client_ip.to_string(),
-                                resp.status().as_u16(),
+                        let status = resp.status().as_u16();
+                        let meta = OwnedAccessLogMeta::from_meta(log_ctx.meta(
+                            "cache_hit",
+                            Some("HIT"),
+                            None,
+                            None,
+                        ));
+                        let (resp_parts, resp_body) = resp.into_parts();
+                        let logged_body = LoggedResponseBody::wrap(
+                            resp_body,
+                            DeferredAccessLog {
+                                logger: Arc::clone(&self.logger),
+                                role: "ingress",
+                                service_tag: rule.service_tag.clone(),
+                                client_ip: client_ip.to_string(),
+                                status,
                                 latency_ms,
-                                0,
-                                resp_bytes_out,
-                                false,
-                                false,
-                                false,
-                                None,
-                                Some(client_fp.device_type.to_string()),
-                                Some(client_fp.browser_family.to_string()),
-                                Some(client_fp.os_family.to_string()),
-                                fp_verified,
-                                log_ctx.meta("cache_hit", Some("HIT"), None, None),
-                            )
-                            .await;
+                                bytes_in: Arc::new(AtomicU64::new(0)),
+                                rate_limited: false,
+                                challenged: false,
+                                challenge_passed: false,
+                                error: None,
+                                device_type: Some(client_fp.device_type.to_string()),
+                                browser_family: Some(client_fp.browser_family.to_string()),
+                                os_family: Some(client_fp.os_family.to_string()),
+                                client_fp_verified: fp_verified,
+                                meta,
+                            },
+                        );
+                        let mut resp = Response::from_parts(resp_parts, logged_body);
                         self.logger
                             .record_fingerprint_with_extras(
                                 &rule.service_tag,
@@ -3772,11 +3803,13 @@ impl IngressServer {
                         if let Some(ref etag) = entry.etag {
                             if let Ok(hv) = HeaderValue::from_str(etag) {
                                 req.headers_mut().insert(header::IF_NONE_MATCH, hv);
+                                ingress_injected_conditional = true;
                             }
                         }
                         if let Some(ref lm) = entry.last_modified {
                             if let Ok(hv) = HeaderValue::from_str(lm) {
                                 req.headers_mut().insert(header::IF_MODIFIED_SINCE, hv);
+                                ingress_injected_conditional = true;
                             }
                         }
                     }
@@ -3866,12 +3899,9 @@ impl IngressServer {
             }
         }
 
-        let req_bytes_in = req
-            .headers()
-            .get(header::CONTENT_LENGTH)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or_else(|| req.body().size_hint().lower());
+        let (req_parts, req_body) = req.into_parts();
+        let (counted_req_body, req_bytes_in) = CountingBody::new(req_body);
+        let req = Request::from_parts(req_parts, counted_req_body.boxed());
 
         let mesh_key = MeshPoolKey {
             next_peer: rule.next_peer.clone(),
@@ -3927,7 +3957,7 @@ impl IngressServer {
         // Cold-start single-flight: serialize mesh H2 connection creation per key, then re-check.
         // Without this, N concurrent requests all miss the empty pool and each open its own Yamux
         // stream + H2 handshake before the first sender is inserted.
-        let mesh_dial_guard = if use_h2_mesh && pooled_mesh_res.is_none() {
+        let mut mesh_dial_guard = if use_h2_mesh && pooled_mesh_res.is_none() {
             let lock = self
                 .mesh_h2_locks
                 .entry(mesh_key.clone())
@@ -3940,6 +3970,9 @@ impl IngressServer {
                 .filter(|s| !s.is_closed())
                 .map(|s| s.clone());
             if let Some(mut sender) = pooled_sender {
+                // Release the single-flight dial lock before awaiting ready()/send_request()
+                // so concurrent requests multiplex onto this mesh H2 connection immediately.
+                drop(guard);
                 match tokio::time::timeout(MESH_PROXY_TIMEOUT, sender.ready()).await {
                     Ok(Ok(())) => {
                         let req = req_opt.take().unwrap();
@@ -3969,8 +4002,10 @@ impl IngressServer {
                         // Still saturated; the leader below will open another connection.
                     }
                 }
+                None
+            } else {
+                Some(guard)
             }
-            Some(guard)
         } else {
             None
         };
@@ -4032,34 +4067,37 @@ impl IngressServer {
                         let lookup_h = orig_req_headers.as_ref().unwrap();
                         let mut stale_resp =
                             build_response_from_cache(stale_entry, &orig_method, lookup_h, "STALE");
-                        let stale_bytes_out = stale_resp
-                            .headers()
-                            .get(header::CONTENT_LENGTH)
-                            .and_then(|v| v.to_str().ok())
-                            .and_then(|s| s.parse::<u64>().ok())
-                            .unwrap_or_else(|| stale_resp.body().size_hint().lower());
-                        self.logger
-                            .record_access_log(
-                                "ingress",
-                                &rule.service_tag,
-                                &client_ip.to_string(),
-                                stale_resp.status().as_u16(),
-                                start.elapsed().as_secs_f64() * 1000.0,
-                                req_bytes_in,
-                                stale_bytes_out,
-                                false,
-                                false,
-                                false,
-                                None,
-                                Some(client_fp.device_type.to_string()),
-                                Some(client_fp.browser_family.to_string()),
-                                Some(client_fp.os_family.to_string()),
-                                fp_verified,
-                                log_ctx.meta("cache_stale", Some("STALE"), None, None),
-                            )
-                            .await;
                         attach_ray_id_header(&mut stale_resp, &ray_id);
-                        return stale_resp;
+                        let status = stale_resp.status().as_u16();
+                        let meta = OwnedAccessLogMeta::from_meta(log_ctx.meta(
+                            "cache_stale",
+                            Some("STALE"),
+                            None,
+                            None,
+                        ));
+                        let (resp_parts, resp_body) = stale_resp.into_parts();
+                        let logged_body = LoggedResponseBody::wrap(
+                            resp_body,
+                            DeferredAccessLog {
+                                logger: Arc::clone(&self.logger),
+                                role: "ingress",
+                                service_tag: rule.service_tag.clone(),
+                                client_ip: client_ip.to_string(),
+                                status,
+                                latency_ms: start.elapsed().as_secs_f64() * 1000.0,
+                                bytes_in: Arc::clone(&req_bytes_in),
+                                rate_limited: false,
+                                challenged: false,
+                                challenge_passed: false,
+                                error: None,
+                                device_type: Some(client_fp.device_type.to_string()),
+                                browser_family: Some(client_fp.browser_family.to_string()),
+                                os_family: Some(client_fp.os_family.to_string()),
+                                client_fp_verified: fp_verified,
+                                meta,
+                            },
+                        );
+                        return Response::from_parts(resp_parts, logged_body);
                     }
                 }
                 let msg = format!(
@@ -4079,7 +4117,7 @@ impl IngressServer {
                         &client_ip.to_string(),
                         502,
                         start.elapsed().as_secs_f64() * 1000.0,
-                        req_bytes_in,
+                        req_bytes_in.load(Ordering::Relaxed),
                         0,
                         false,
                         false,
@@ -4107,34 +4145,37 @@ impl IngressServer {
                         let lookup_h = orig_req_headers.as_ref().unwrap();
                         let mut stale_resp =
                             build_response_from_cache(stale_entry, &orig_method, lookup_h, "STALE");
-                        let stale_bytes_out = stale_resp
-                            .headers()
-                            .get(header::CONTENT_LENGTH)
-                            .and_then(|v| v.to_str().ok())
-                            .and_then(|s| s.parse::<u64>().ok())
-                            .unwrap_or_else(|| stale_resp.body().size_hint().lower());
-                        self.logger
-                            .record_access_log(
-                                "ingress",
-                                &rule.service_tag,
-                                &client_ip.to_string(),
-                                stale_resp.status().as_u16(),
-                                start.elapsed().as_secs_f64() * 1000.0,
-                                req_bytes_in,
-                                stale_bytes_out,
-                                false,
-                                false,
-                                false,
-                                None,
-                                Some(client_fp.device_type.to_string()),
-                                Some(client_fp.browser_family.to_string()),
-                                Some(client_fp.os_family.to_string()),
-                                fp_verified,
-                                log_ctx.meta("cache_stale", Some("STALE"), None, None),
-                            )
-                            .await;
                         attach_ray_id_header(&mut stale_resp, &ray_id);
-                        return stale_resp;
+                        let status = stale_resp.status().as_u16();
+                        let meta = OwnedAccessLogMeta::from_meta(log_ctx.meta(
+                            "cache_stale",
+                            Some("STALE"),
+                            None,
+                            None,
+                        ));
+                        let (resp_parts, resp_body) = stale_resp.into_parts();
+                        let logged_body = LoggedResponseBody::wrap(
+                            resp_body,
+                            DeferredAccessLog {
+                                logger: Arc::clone(&self.logger),
+                                role: "ingress",
+                                service_tag: rule.service_tag.clone(),
+                                client_ip: client_ip.to_string(),
+                                status,
+                                latency_ms: start.elapsed().as_secs_f64() * 1000.0,
+                                bytes_in: Arc::clone(&req_bytes_in),
+                                rate_limited: false,
+                                challenged: false,
+                                challenge_passed: false,
+                                error: None,
+                                device_type: Some(client_fp.device_type.to_string()),
+                                browser_family: Some(client_fp.browser_family.to_string()),
+                                os_family: Some(client_fp.os_family.to_string()),
+                                client_fp_verified: fp_verified,
+                                meta,
+                            },
+                        );
+                        return Response::from_parts(resp_parts, logged_body);
                     }
                 }
                 self.logger
@@ -4144,7 +4185,7 @@ impl IngressServer {
                         &client_ip.to_string(),
                         504,
                         start.elapsed().as_secs_f64() * 1000.0,
-                        req_bytes_in,
+                        req_bytes_in.load(Ordering::Relaxed),
                         0,
                         false,
                         false,
@@ -4172,9 +4213,12 @@ impl IngressServer {
                 match tokio::time::timeout(
                     MESH_PROXY_TIMEOUT,
                     hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+                        .timer(TokioTimer::new())
                         .initial_stream_window_size(H2_INITIAL_STREAM_WINDOW)
                         .initial_connection_window_size(H2_INITIAL_CONN_WINDOW)
                         .adaptive_window(true)
+                        .keep_alive_interval(Duration::from_secs(30))
+                        .keep_alive_timeout(Duration::from_secs(15))
                         .handshake(TokioIo::new(mesh_stream)),
                 )
                 .await
@@ -4184,6 +4228,9 @@ impl IngressServer {
                             let _ = conn.await;
                         });
                         self.mesh_h2_pool.insert(mesh_key.clone(), sender.clone());
+                        // Drop single-flight dial guard immediately after publishing the sender
+                        // so waiting requests multiplex onto it without waiting for upstream headers.
+                        drop(mesh_dial_guard.take());
                         match tokio::time::timeout(MESH_PROXY_TIMEOUT, sender.send_request(req))
                             .await
                         {
@@ -4299,44 +4346,60 @@ impl IngressServer {
                     // made every subsequent request revalidate the origin again.
                     if resp.status() == StatusCode::NOT_MODIFIED {
                         if let Some((ref base_key, ref stale_entry)) = stale_fallback {
-                            match self.cache.revalidate_304(
-                                &cache_policy,
-                                base_key,
+                            if crate::cache::can_revalidate_304(
                                 stale_entry,
+                                lookup_h,
                                 resp.headers(),
+                                ingress_injected_conditional,
                             ) {
-                                Some(refreshed) => {
-                                    self.cache.record_revalidated();
-                                    resp = build_response_from_cache(
-                                        &refreshed,
-                                        &orig_method,
-                                        lookup_h,
-                                        "REVALIDATED",
-                                    );
-                                }
-                                None => {
-                                    self.cache.record_bypass();
-                                    if resp.headers().contains_key(header::SET_COOKIE)
-                                        || lookup_h.contains_key(header::IF_NONE_MATCH)
-                                        || lookup_h.contains_key(header::IF_MODIFIED_SINCE)
-                                    {
-                                        resp.headers_mut().insert(
-                                            CACHE_STATUS_HEADER,
-                                            HeaderValue::from_static("BYPASS"),
-                                        );
-                                    } else {
+                                match self.cache.revalidate_304(
+                                    &cache_policy,
+                                    base_key,
+                                    stale_entry,
+                                    resp.headers(),
+                                ) {
+                                    Some(refreshed) => {
+                                        self.cache.record_revalidated();
                                         resp = build_response_from_cache(
-                                            stale_entry,
+                                            &refreshed,
                                             &orig_method,
                                             lookup_h,
-                                            "BYPASS",
-                                        );
-                                        resp.headers_mut().insert(
-                                            header::CACHE_CONTROL,
-                                            HeaderValue::from_static("no-store"),
+                                            "REVALIDATED",
                                         );
                                     }
+                                    None => {
+                                        self.cache.record_bypass();
+                                        if resp.headers().contains_key(header::SET_COOKIE)
+                                            || lookup_h.contains_key(header::IF_NONE_MATCH)
+                                            || lookup_h.contains_key(header::IF_MODIFIED_SINCE)
+                                        {
+                                            resp.headers_mut().insert(
+                                                CACHE_STATUS_HEADER,
+                                                HeaderValue::from_static("BYPASS"),
+                                            );
+                                        } else {
+                                            resp = build_response_from_cache(
+                                                stale_entry,
+                                                &orig_method,
+                                                lookup_h,
+                                                "BYPASS",
+                                            );
+                                            resp.headers_mut().insert(
+                                                header::CACHE_CONTROL,
+                                                HeaderValue::from_static("no-store"),
+                                            );
+                                        }
+                                    }
                                 }
+                            } else {
+                                // Client supplied a conditional validator for a different entity
+                                // than our stale cached entry: pass the 304 through without
+                                // mutating or poisoning the cached body/ETag.
+                                self.cache.record_bypass();
+                                resp.headers_mut().insert(
+                                    CACHE_STATUS_HEADER,
+                                    HeaderValue::from_static("BYPASS"),
+                                );
                             }
                         }
                     } else if resp.status().is_server_error() {
@@ -4403,7 +4466,12 @@ impl IngressServer {
                 if let Some(ref fp_token) = fp_inject_token {
                     resp = maybe_inject_fp_beacon(resp, fp_token, &self.buffer_sem).await;
                 }
-                if !client_fp.is_scanner && suspicion_score < 50 && resp.status().as_u16() < 400 {
+                if !is_exempt
+                    && !abuse_lookup_pending
+                    && !client_fp.is_scanner
+                    && suspicion_score < 50
+                    && resp.status().as_u16() < 400
+                {
                     self.auto_ban.record_benign_request_with_js_fp(
                         client_ip,
                         tls_ja3,
@@ -4448,12 +4516,6 @@ impl IngressServer {
                 if resp.status() != StatusCode::SWITCHING_PROTOCOLS {
                     attach_ray_id_header(&mut resp, &ray_id);
                 }
-                let resp_bytes_out = resp
-                    .headers()
-                    .get(header::CONTENT_LENGTH)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .unwrap_or_else(|| resp.body().size_hint().lower());
                 let (log_action, w_rule_id, w_category) = match waf_monitor_hit {
                     Some((rid, cat)) => ("waf_monitor", rid, Some(cat)),
                     None if cache_hdr.as_deref() == Some("STALE") => ("cache_stale", None, None),
@@ -4463,26 +4525,36 @@ impl IngressServer {
                     None if is_exempt => ("exempt", None, None),
                     None => ("allow", None, None),
                 };
-                self.logger
-                    .record_access_log(
-                        "ingress",
-                        &rule.service_tag,
-                        &client_ip.to_string(),
-                        resp.status().as_u16(),
+                let status = resp.status().as_u16();
+                let meta = OwnedAccessLogMeta::from_meta(log_ctx.meta(
+                    log_action,
+                    cache_log.as_deref(),
+                    w_rule_id,
+                    w_category,
+                ));
+                let (resp_parts, resp_body) = resp.into_parts();
+                let logged_body = LoggedResponseBody::wrap(
+                    resp_body,
+                    DeferredAccessLog {
+                        logger: Arc::clone(&self.logger),
+                        role: "ingress",
+                        service_tag: rule.service_tag.clone(),
+                        client_ip: client_ip.to_string(),
+                        status,
                         latency_ms,
-                        req_bytes_in,
-                        resp_bytes_out,
-                        false,
-                        false,
-                        false,
-                        logged_err,
-                        Some(client_fp.device_type.to_string()),
-                        Some(client_fp.browser_family.to_string()),
-                        Some(client_fp.os_family.to_string()),
-                        fp_verified,
-                        log_ctx.meta(log_action, cache_log.as_deref(), w_rule_id, w_category),
-                    )
-                    .await;
+                        bytes_in: Arc::clone(&req_bytes_in),
+                        rate_limited: false,
+                        challenged: false,
+                        challenge_passed: false,
+                        error: logged_err,
+                        device_type: Some(client_fp.device_type.to_string()),
+                        browser_family: Some(client_fp.browser_family.to_string()),
+                        os_family: Some(client_fp.os_family.to_string()),
+                        client_fp_verified: fp_verified,
+                        meta,
+                    },
+                );
+                let resp = Response::from_parts(resp_parts, logged_body);
                 self.logger
                     .record_fingerprint_with_extras(
                         &rule.service_tag,
@@ -4517,34 +4589,37 @@ impl IngressServer {
                         let lookup_h = orig_req_headers.as_ref().unwrap();
                         let mut stale_resp =
                             build_response_from_cache(stale_entry, &orig_method, lookup_h, "STALE");
-                        let stale_bytes_out = stale_resp
-                            .headers()
-                            .get(header::CONTENT_LENGTH)
-                            .and_then(|v| v.to_str().ok())
-                            .and_then(|s| s.parse::<u64>().ok())
-                            .unwrap_or_else(|| stale_resp.body().size_hint().lower());
-                        self.logger
-                            .record_access_log(
-                                "ingress",
-                                &rule.service_tag,
-                                &client_ip.to_string(),
-                                stale_resp.status().as_u16(),
-                                latency_ms,
-                                req_bytes_in,
-                                stale_bytes_out,
-                                false,
-                                false,
-                                false,
-                                None,
-                                Some(client_fp.device_type.to_string()),
-                                Some(client_fp.browser_family.to_string()),
-                                Some(client_fp.os_family.to_string()),
-                                fp_verified,
-                                log_ctx.meta("cache_stale", Some("STALE"), None, None),
-                            )
-                            .await;
                         attach_ray_id_header(&mut stale_resp, &ray_id);
-                        return stale_resp;
+                        let status = stale_resp.status().as_u16();
+                        let meta = OwnedAccessLogMeta::from_meta(log_ctx.meta(
+                            "cache_stale",
+                            Some("STALE"),
+                            None,
+                            None,
+                        ));
+                        let (resp_parts, resp_body) = stale_resp.into_parts();
+                        let logged_body = LoggedResponseBody::wrap(
+                            resp_body,
+                            DeferredAccessLog {
+                                logger: Arc::clone(&self.logger),
+                                role: "ingress",
+                                service_tag: rule.service_tag.clone(),
+                                client_ip: client_ip.to_string(),
+                                status,
+                                latency_ms,
+                                bytes_in: Arc::clone(&req_bytes_in),
+                                rate_limited: false,
+                                challenged: false,
+                                challenge_passed: false,
+                                error: None,
+                                device_type: Some(client_fp.device_type.to_string()),
+                                browser_family: Some(client_fp.browser_family.to_string()),
+                                os_family: Some(client_fp.os_family.to_string()),
+                                client_fp_verified: fp_verified,
+                                meta,
+                            },
+                        );
+                        return Response::from_parts(resp_parts, logged_body);
                     }
                 }
                 if let Some(suppressed) = self
@@ -4560,7 +4635,7 @@ impl IngressServer {
                         &client_ip.to_string(),
                         err_status.as_u16(),
                         latency_ms,
-                        req_bytes_in,
+                        req_bytes_in.load(Ordering::Relaxed),
                         0,
                         false,
                         false,
@@ -4741,6 +4816,7 @@ async fn maybe_inject_fp_beacon(
     if !resp.status().is_success()
         || resp.status() == StatusCode::NO_CONTENT
         || resp.status() == StatusCode::RESET_CONTENT
+        || resp.status() == StatusCode::PARTIAL_CONTENT
     {
         return resp;
     }

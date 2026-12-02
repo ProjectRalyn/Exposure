@@ -1337,14 +1337,16 @@ impl GuardEngine {
         }
 
         if method == Method::POST && sub == "/verify" {
-            if let Err(retry_after) = Self::consume_per_ip_limiter(
-                &self.cdn_cgi_challenge_limiter,
-                client_ip,
-                30.0,
-                1.0,
-                MAX_RATE_LIMIT_BUCKETS,
-            ) {
-                return rate_limit_resp(retry_after, b"verify rate limited");
+            if !exempt {
+                if let Err(retry_after) = Self::consume_per_ip_limiter(
+                    &self.cdn_cgi_challenge_limiter,
+                    client_ip,
+                    30.0,
+                    1.0,
+                    MAX_RATE_LIMIT_BUCKETS,
+                ) {
+                    return rate_limit_resp(retry_after, b"verify rate limited");
+                }
             }
             // Enforce CSRF & Content-Type checks BEFORE JSON parsing or failure-counter accounting
             // so cross-site attackers cannot trigger victim verify failures or AutoBan DoS.
@@ -1386,7 +1388,9 @@ impl GuardEngine {
             let mut req: VerifyReq = match serde_json::from_slice(body) {
                 Ok(r) => r,
                 Err(_) => {
-                    self.record_verify_failure(client_ip);
+                    if !exempt {
+                        self.record_verify_failure(client_ip);
+                    }
                     return (
                         GuardHttpResponse {
                             status: StatusCode::BAD_REQUEST,
@@ -1415,42 +1419,48 @@ impl GuardEngine {
                     &req.signature,
                 )
             {
-                self.record_verify_failure(client_ip);
+                if !exempt {
+                    self.record_verify_failure(client_ip);
+                }
                 return (
                     GuardHttpResponse {
                         status: StatusCode::FORBIDDEN,
                         content_type: "text/plain; charset=utf-8",
                         body: b"challenge expired, downgraded, or invalid signature".to_vec(),
                         extra_headers: sec_headers(),
-                        record_verify_offense: true,
+                        record_verify_offense: !exempt,
                     },
                     None,
                 );
             }
 
             if !verify_pow_solution(&req.token, req.nonce, req.difficulty) {
-                self.record_verify_failure(client_ip);
+                if !exempt {
+                    self.record_verify_failure(client_ip);
+                }
                 return (
                     GuardHttpResponse {
                         status: StatusCode::FORBIDDEN,
                         content_type: "text/plain; charset=utf-8",
                         body: b"invalid proof-of-work solution".to_vec(),
                         extra_headers: sec_headers(),
-                        record_verify_offense: true,
+                        record_verify_offense: !exempt,
                     },
                     None,
                 );
             }
 
             if !self.consume_challenge_token(&req.token, req.expires_at, now) {
-                self.record_verify_failure(client_ip);
+                if !exempt {
+                    self.record_verify_failure(client_ip);
+                }
                 return (
                     GuardHttpResponse {
                         status: StatusCode::FORBIDDEN,
                         content_type: "text/plain; charset=utf-8",
                         body: b"challenge token already used".to_vec(),
                         extra_headers: sec_headers(),
-                        record_verify_offense: true,
+                        record_verify_offense: !exempt,
                     },
                     None,
                 );
@@ -1479,14 +1489,16 @@ impl GuardEngine {
                 cfp.evaluate_transport_consistency(is_tls, h3_enabled, behind_proxy);
                 let is_headless = cfp.detect_headless(ua);
                 if block_headless && is_headless {
-                    self.record_verify_failure(client_ip);
+                    if !exempt {
+                        self.record_verify_failure(client_ip);
+                    }
                     return (
                         GuardHttpResponse {
                             status: StatusCode::FORBIDDEN,
                             content_type: "text/plain; charset=utf-8",
                             body: b"headless or tampered browser fingerprint rejected".to_vec(),
                             extra_headers: sec_headers(),
-                            record_verify_offense: true,
+                            record_verify_offense: !exempt,
                         },
                         None,
                     );
@@ -1501,14 +1513,16 @@ impl GuardEngine {
                 });
                 Some(h)
             } else if block_headless {
-                self.record_verify_failure(client_ip);
+                if !exempt {
+                    self.record_verify_failure(client_ip);
+                }
                 return (
                     GuardHttpResponse {
                         status: StatusCode::FORBIDDEN,
                         content_type: "text/plain; charset=utf-8",
                         body: b"client browser fingerprint required".to_vec(),
                         extra_headers: sec_headers(),
-                        record_verify_offense: true,
+                        record_verify_offense: !exempt,
                     },
                     None,
                 );

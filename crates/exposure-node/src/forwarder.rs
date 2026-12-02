@@ -1,5 +1,7 @@
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
@@ -20,7 +22,7 @@ use crate::logger::NodeLogger;
 
 const FRAME_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_BOOTSTRAP_FRAME_BYTES: usize = 64 * 1024;
-const RELAY_COPY_TIMEOUT: Duration = Duration::from_secs(3600);
+const RELAY_IDLE_TIMEOUT: Duration = Duration::from_secs(3600);
 const MAX_CONCURRENT_SERVICE_STREAMS: usize = 2048;
 const MAX_CONCURRENT_SPECIAL_STREAMS: usize = 256;
 const MAX_CONCURRENT_BOOTSTRAP_STREAMS: usize = 64;
@@ -490,9 +492,10 @@ impl Forwarder {
                 let mut outbound = self
                     .open_service_stream_with_fallbacks(&peer, &fallbacks, header)
                     .await?;
-                let _ = tokio::time::timeout(
-                    RELAY_COPY_TIMEOUT,
-                    tokio::io::copy_bidirectional(&mut stream, &mut outbound),
+                let _ = copy_bidirectional_with_idle_timeout(
+                    &mut stream,
+                    &mut outbound,
+                    RELAY_IDLE_TIMEOUT,
                 )
                 .await;
                 return Ok(());
@@ -624,5 +627,97 @@ impl Forwarder {
             .await?;
         write_json_frame(&mut next_stream, &frame).await?;
         Ok(())
+    }
+}
+
+/// Transparent I/O wrapper that stamps an atomic activity clock on every non-zero read or write.
+struct ActivityTrackingIo<'a, S: Unpin> {
+    inner: &'a mut S,
+    start: Instant,
+    last_activity_ms: Arc<AtomicU64>,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for ActivityTrackingIo<'_, S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let res = Pin::new(&mut *self.inner).poll_read(cx, buf);
+        if matches!(res, Poll::Ready(Ok(()))) && buf.filled().len() > before {
+            self.last_activity_ms
+                .store(self.start.elapsed().as_millis() as u64, Ordering::Relaxed);
+        }
+        res
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for ActivityTrackingIo<'_, S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let res = Pin::new(&mut *self.inner).poll_write(cx, buf);
+        if let Poll::Ready(Ok(n)) = res {
+            if n > 0 {
+                self.last_activity_ms
+                    .store(self.start.elapsed().as_millis() as u64, Ordering::Relaxed);
+            }
+        }
+        res
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut *self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut *self.inner).poll_shutdown(cx)
+    }
+}
+
+/// Bidirectional stream relay that stays open as long as data flows in either direction and
+/// only terminates after `idle_timeout` of continuous inactivity.
+async fn copy_bidirectional_with_idle_timeout<A, B>(
+    a: &mut A,
+    b: &mut B,
+    idle_timeout: Duration,
+) -> std::io::Result<(u64, u64)>
+where
+    A: AsyncRead + AsyncWrite + Unpin,
+    B: AsyncRead + AsyncWrite + Unpin,
+{
+    let start = Instant::now();
+    let last_activity_ms = Arc::new(AtomicU64::new(0));
+    let mut tracked_a = ActivityTrackingIo {
+        inner: a,
+        start,
+        last_activity_ms: Arc::clone(&last_activity_ms),
+    };
+    let mut tracked_b = ActivityTrackingIo {
+        inner: b,
+        start,
+        last_activity_ms: Arc::clone(&last_activity_ms),
+    };
+    let idle_ms = idle_timeout.as_millis().max(1) as u64;
+
+    tokio::select! {
+        res = tokio::io::copy_bidirectional(&mut tracked_a, &mut tracked_b) => res,
+        _ = async {
+            loop {
+                let now_ms = start.elapsed().as_millis() as u64;
+                let last_ms = last_activity_ms.load(Ordering::Relaxed);
+                let since_last = now_ms.saturating_sub(last_ms);
+                if since_last >= idle_ms {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(idle_ms - since_last)).await;
+            }
+        } => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "relay stream idle timeout",
+        )),
     }
 }

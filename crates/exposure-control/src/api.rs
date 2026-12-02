@@ -592,9 +592,6 @@ fn redact_topology_spec(mut spec: TopologySpec) -> TopologySpec {
     if !spec.defaults.ingress.abuseipdb.api_key.is_empty() {
         spec.defaults.ingress.abuseipdb.api_key = REDACTED_SECRET.into();
     }
-    for g in spec.guard_templates.values_mut() {
-        redact_api_bypass_headers(&mut g.api_bypass_headers);
-    }
     for ab in spec.antibot_templates.values_mut() {
         redact_api_bypass_headers(&mut ab.api_bypass_headers);
     }
@@ -661,15 +658,6 @@ fn restore_redacted_secrets(
         }
         incoming.defaults.ingress.abuseipdb.api_key =
             existing.defaults.ingress.abuseipdb.api_key.clone();
-    }
-    for (g_name, new_g) in &mut incoming.guard_templates {
-        let old = existing
-            .guard_templates
-            .get(g_name)
-            .map(|g| g.api_bypass_headers.as_slice())
-            .unwrap_or(&[]);
-        restore_api_bypass_headers(&mut new_g.api_bypass_headers, old)
-            .map_err(bad_redacted_secret)?;
     }
     for (ab_name, new_ab) in &mut incoming.antibot_templates {
         let old = existing
@@ -1374,17 +1362,12 @@ async fn overview(
         .count();
     let certs_degraded = tel.certificates.len().saturating_sub(certs_valid);
 
-    let yaml = state
+    let spec: TopologySpec = state
         .client
-        .db()
-        .get_topology_yaml()
+        .cached_topology_spec()
         .await
+        .map(|s| redact_topology_spec((*s).clone()))
         .unwrap_or_default();
-    let spec: TopologySpec = if yaml.trim().is_empty() {
-        TopologySpec::default()
-    } else {
-        redact_topology_spec(serde_yaml::from_str(&yaml).unwrap_or_default())
-    };
 
     Json(serde_json::json!({
         "control_id": state.cfg.control_id,
@@ -2732,11 +2715,23 @@ async fn get_evilpot(
     }
 
     // Fallback: Cached live reports
+    let node_f = clean_filter_opt(q.node.as_deref());
+    let status_f = clean_filter_opt(q.status.as_deref()).map(|s| s.to_ascii_lowercase());
+    let ip_f = clean_filter_opt(q.ip.as_deref()).map(|s| s.to_ascii_lowercase());
+    let q_f = clean_filter_opt(q.q.as_deref()).map(|s| s.to_ascii_lowercase());
     let mut sessions: Vec<serde_json::Value> = Vec::new();
     let mut recent_events: Vec<serde_json::Value> = Vec::new();
+    let mut fallback_verified_cnt = 0u64;
+    let mut fallback_multi_cnt = 0u64;
+    let mut fallback_probing_cnt = 0u64;
     let from_sec = from_ms.map(|ms| ms.div_euclid(1000).max(0) as u64);
     let to_sec = to_ms.map(|ms| ms.div_euclid(1000).max(0) as u64);
     for rep in &tel.evilpot_reports {
+        if let Some(ref nf) = node_f {
+            if &rep.node_tag != nf {
+                continue;
+            }
+        }
         for s in &rep.sessions {
             if let Some(f) = from_sec {
                 if s.last_seen_unix < f {
@@ -2747,6 +2742,43 @@ async fn get_evilpot(
                 if s.first_seen_unix > t {
                     continue;
                 }
+            }
+            if let Some(ref sf) = status_f {
+                if !s.status.eq_ignore_ascii_case(sf) {
+                    continue;
+                }
+            }
+            if let Some(ref ipq) = ip_f {
+                if !s.client_ip.to_ascii_lowercase().contains(ipq) {
+                    continue;
+                }
+            }
+            if let Some(ref qstr) = q_f {
+                let hit = s.client_ip.to_ascii_lowercase().contains(qstr)
+                    || s.status.to_ascii_lowercase().contains(qstr)
+                    || rep.node_tag.to_ascii_lowercase().contains(qstr)
+                    || s.persona_hostname.to_ascii_lowercase().contains(qstr)
+                    || s.distinct_paths
+                        .iter()
+                        .any(|p| p.to_ascii_lowercase().contains(qstr))
+                    || s.rce_commands_executed
+                        .iter()
+                        .any(|c| c.to_ascii_lowercase().contains(qstr))
+                    || s.captured_iocs
+                        .iter()
+                        .any(|i| i.to_ascii_lowercase().contains(qstr))
+                    || s.evidence
+                        .iter()
+                        .any(|e| e.to_ascii_lowercase().contains(qstr));
+                if !hit {
+                    continue;
+                }
+            }
+            match s.status.as_str() {
+                "verified_exploit" => fallback_verified_cnt += 1,
+                "multi_step_exploitation" => fallback_multi_cnt += 1,
+                "probing" => fallback_probing_cnt += 1,
+                _ => {}
             }
             let mut val = serde_json::to_value(s).unwrap_or_default();
             if let Some(obj) = val.as_object_mut() {
@@ -2765,6 +2797,25 @@ async fn get_evilpot(
             }
             if let Some(t) = to_sec {
                 if ev.timestamp_unix > t {
+                    continue;
+                }
+            }
+            if let Some(ref ipq) = ip_f {
+                if !ev.client_ip.to_ascii_lowercase().contains(ipq) {
+                    continue;
+                }
+            }
+            if let Some(ref qstr) = q_f {
+                let hit = ev.client_ip.to_ascii_lowercase().contains(qstr)
+                    || ev.trap_kind.to_ascii_lowercase().contains(qstr)
+                    || ev.detail.to_ascii_lowercase().contains(qstr)
+                    || ev.persona_hostname.to_ascii_lowercase().contains(qstr)
+                    || ev.verification_status.to_ascii_lowercase().contains(qstr)
+                    || rep.node_tag.to_ascii_lowercase().contains(qstr)
+                    || ev.evidence
+                        .iter()
+                        .any(|e| e.to_ascii_lowercase().contains(qstr));
+                if !hit {
                     continue;
                 }
             }
@@ -2817,7 +2868,9 @@ async fn get_evilpot(
             "requests_handled": live_requests_handled,
             "traps_triggered": live_traps_triggered,
             "canary_verifications": live_canary_verifications,
-            "verified_attack_sessions": live_verified_sessions,
+            "verified_attack_sessions": fallback_verified_cnt.max(live_verified_sessions),
+            "multi_step_sessions": fallback_multi_cnt,
+            "probing_sessions": fallback_probing_cnt,
             "tracked_sessions": sess_total,
             "tarpit_bytes_dripped": live_tarpit_bytes,
             "active_tarpit_connections": live_active_tarpit,
@@ -3017,6 +3070,8 @@ async fn list_bans(
     }
 
     // Fallback: synthesize from live active_bans in CachedTelemetry
+    let from_sec = from_ms.map(|ms| ms.div_euclid(1000).max(0) as u64);
+    let to_sec = to_ms.map(|ms| ms.div_euclid(1000).max(0) as u64);
     let node_f = clean_filter_opt(q.node.as_deref());
     let status_f = clean_filter_opt(q.status.as_deref()).map(|s| s.to_ascii_lowercase());
     let kind_f = clean_filter_opt(q.kind.as_deref()).map(|s| s.to_ascii_lowercase());
@@ -3035,6 +3090,16 @@ async fn list_bans(
             }
         }
         for b in &rep.active_bans {
+            if let Some(f) = from_sec {
+                if b.banned_at_unix < f {
+                    continue;
+                }
+            }
+            if let Some(t) = to_sec {
+                if b.banned_at_unix > t {
+                    continue;
+                }
+            }
             if status_f.as_deref().map(|s| s != "active").unwrap_or(false) {
                 continue;
             }
@@ -3074,6 +3139,7 @@ async fn list_bans(
             });
         }
     }
+    rows.sort_by(|a, b| b.banned_at_unix.cmp(&a.banned_at_unix));
     let active_ip_bans = rows.iter().filter(|b| b.kind == "ip").count();
     let active_fp_bans = rows.iter().filter(|b| b.kind != "ip").count();
     let hits_blocked: u64 = rows.iter().map(|b| b.hits_blocked).sum();
@@ -3659,7 +3725,36 @@ async fn list_fingerprints(
             }
         }
         let mut all_obs: Vec<FingerprintObservation> = fp_map.into_values().collect();
-        all_obs.sort_by(|a, b| b.last_seen_ts.cmp(&a.last_seen_ts));
+        let sort_f = q
+            .sort
+            .as_deref()
+            .unwrap_or("last_seen")
+            .trim()
+            .to_ascii_lowercase();
+        match sort_f.as_str() {
+            "suspicion" => all_obs.sort_by(|a, b| {
+                b.suspicion_score
+                    .cmp(&a.suspicion_score)
+                    .then_with(|| b.last_seen_ts.cmp(&a.last_seen_ts))
+            }),
+            "abuse" => all_obs.sort_by(|a, b| {
+                b.abuse_score
+                    .unwrap_or(0)
+                    .cmp(&a.abuse_score.unwrap_or(0))
+                    .then_with(|| b.last_seen_ts.cmp(&a.last_seen_ts))
+            }),
+            "requests" => all_obs.sort_by(|a, b| {
+                b.request_count
+                    .cmp(&a.request_count)
+                    .then_with(|| b.last_seen_ts.cmp(&a.last_seen_ts))
+            }),
+            "anomalies" => all_obs.sort_by(|a, b| {
+                (b.rate_limited_count + b.challenge_count)
+                    .cmp(&(a.rate_limited_count + a.challenge_count))
+                    .then_with(|| b.last_seen_ts.cmp(&a.last_seen_ts))
+            }),
+            _ => all_obs.sort_by(|a, b| b.last_seen_ts.cmp(&a.last_seen_ts)),
+        }
         let unique_ips: HashSet<&str> = all_obs.iter().map(|o| o.ip_hmac.as_str()).collect();
         let unique_fps: HashSet<&str> = all_obs.iter().map(|o| o.fp_hash.as_str()).collect();
         let js_verified = all_obs.iter().filter(|o| o.js_verified).count();
@@ -3667,6 +3762,11 @@ async fn list_fingerprints(
         let pow_count = all_obs.iter().filter(|o| o.fp_source == "pow").count();
         let bots = all_obs.iter().filter(|o| o.is_bot).count();
         let headless = all_obs.iter().filter(|o| o.is_headless).count();
+        let high_abuse = all_obs
+            .iter()
+            .filter(|o| o.abuse_score.unwrap_or(0) >= 75)
+            .count();
+        let tor_count = all_obs.iter().filter(|o| o.abuse_is_tor).count();
         let webrtc_leaks = all_obs
             .iter()
             .filter(|o| {
@@ -3716,6 +3816,8 @@ async fn list_fingerprints(
                 "pow_count": pow_count,
                 "bots": bots,
                 "headless": headless,
+                "high_abuse": high_abuse,
+                "tor_count": tor_count,
                 "webrtc_leaks": webrtc_leaks,
                 "webrtc_lan_leaks": webrtc_lan_leaks,
             },
@@ -3806,6 +3908,8 @@ async fn list_fingerprints(
     let mut pow_count: usize = 0;
     let mut bot_count: usize = 0;
     let mut headless_count: usize = 0;
+    let mut high_abuse_count: usize = 0;
+    let mut tor_count: usize = 0;
     let mut webrtc_leak_count: usize = 0;
     let mut webrtc_lan_leak_count: usize = 0;
     let mut device_counts: std::collections::BTreeMap<String, u64> =
@@ -3858,6 +3962,8 @@ async fn list_fingerprints(
         match risk_f.as_str() {
             "bot" if !obs.is_bot => continue,
             "headless" if !obs.is_headless => continue,
+            "high_abuse" if obs.abuse_score.unwrap_or(0) < 75 => continue,
+            "tor" if !obs.abuse_is_tor => continue,
             "webrtc_leak"
                 if !obs
                     .js_fp
@@ -4018,6 +4124,12 @@ async fn list_fingerprints(
         if obs.is_headless {
             headless_count += 1;
         }
+        if obs.abuse_score.unwrap_or(0) >= 75 {
+            high_abuse_count += 1;
+        }
+        if obs.abuse_is_tor {
+            tor_count += 1;
+        }
         if let Some(ref js) = obs.js_fp {
             if js.webrtc_ip_mismatch {
                 webrtc_leak_count += 1;
@@ -4038,6 +4150,37 @@ async fn list_fingerprints(
             *os_counts.entry(obs.os_family.clone()).or_insert(0) += 1;
         }
         matched.push(obs);
+    }
+
+    let sort_f = q
+        .sort
+        .as_deref()
+        .unwrap_or("last_seen")
+        .trim()
+        .to_ascii_lowercase();
+    match sort_f.as_str() {
+        "suspicion" => matched.sort_by(|a, b| {
+            b.suspicion_score
+                .cmp(&a.suspicion_score)
+                .then_with(|| b.last_seen_ts.cmp(&a.last_seen_ts))
+        }),
+        "abuse" => matched.sort_by(|a, b| {
+            b.abuse_score
+                .unwrap_or(0)
+                .cmp(&a.abuse_score.unwrap_or(0))
+                .then_with(|| b.last_seen_ts.cmp(&a.last_seen_ts))
+        }),
+        "requests" => matched.sort_by(|a, b| {
+            b.request_count
+                .cmp(&a.request_count)
+                .then_with(|| b.last_seen_ts.cmp(&a.last_seen_ts))
+        }),
+        "anomalies" => matched.sort_by(|a, b| {
+            (b.rate_limited_count + b.challenge_count)
+                .cmp(&(a.rate_limited_count + a.challenge_count))
+                .then_with(|| b.last_seen_ts.cmp(&a.last_seen_ts))
+        }),
+        _ => matched.sort_by(|a, b| b.last_seen_ts.cmp(&a.last_seen_ts)),
     }
 
     let (matched, total_matched, offset, limit, has_more) =
@@ -4061,6 +4204,8 @@ async fn list_fingerprints(
             "pow_count": pow_count,
             "bots": bot_count,
             "headless": headless_count,
+            "high_abuse": high_abuse_count,
+            "tor_count": tor_count,
             "webrtc_leaks": webrtc_leak_count,
             "webrtc_lan_leaks": webrtc_lan_leak_count,
         },

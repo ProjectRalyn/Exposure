@@ -21,11 +21,8 @@ pub struct NoiseStream<S> {
     state: TransportState,
     handshake_hash: Vec<u8>,
     // Read side
-    read_len_buf: [u8; 2],
-    read_len_pos: usize,
-    read_cipher_buf: Vec<u8>,
-    read_cipher_pos: usize,
-    read_cipher_target: usize,
+    read_raw: BytesMut,
+    read_io_scratch: Vec<u8>,
     read_plain_scratch: Vec<u8>,
     read_plain: BytesMut,
     // Write side
@@ -110,11 +107,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> NoiseStream<S> {
             inner,
             state,
             handshake_hash,
-            read_len_buf: [0u8; 2],
-            read_len_pos: 0,
-            read_cipher_buf: vec![0u8; MAX_NOISE_FRAME],
-            read_cipher_pos: 0,
-            read_cipher_target: 0,
+            read_raw: BytesMut::with_capacity(64 * 1024),
+            read_io_scratch: vec![0u8; 64 * 1024],
             read_plain_scratch: vec![0u8; MAX_NOISE_FRAME],
             read_plain: BytesMut::new(),
             write_scratch: vec![0u8; MAX_NOISE_FRAME],
@@ -161,89 +155,65 @@ impl<S: AsyncRead + Unpin> AsyncRead for NoiseStream<S> {
             return Poll::Ready(Ok(()));
         }
 
-        if this.read_cipher_target == 0 {
-            while this.read_len_pos < 2 {
-                let mut rb = ReadBuf::new(&mut this.read_len_buf[this.read_len_pos..]);
-                match Pin::new(&mut this.inner).poll_read(cx, &mut rb) {
-                    Poll::Pending => return Poll::Pending,
-                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                    Poll::Ready(Ok(())) => {
-                        let n = rb.filled().len();
-                        if n == 0 {
-                            if this.read_len_pos == 0 {
-                                return Poll::Ready(Ok(())); // clean EOF
-                            }
-                            return Poll::Ready(Err(io::Error::new(
-                                io::ErrorKind::UnexpectedEof,
-                                "truncated noise frame length",
-                            )));
-                        }
-                        this.read_len_pos += n;
+        loop {
+            if this.read_raw.len() >= 2 {
+                let frame_len = u16::from_be_bytes([this.read_raw[0], this.read_raw[1]]) as usize;
+                if frame_len == 0 || frame_len > MAX_NOISE_FRAME {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("invalid noise frame length: {frame_len}"),
+                    )));
+                }
+                if this.read_raw.len() >= 2 + frame_len {
+                    this.read_raw.advance(2);
+                    let plain_len = this
+                        .state
+                        .read_message(
+                            &this.read_raw[..frame_len],
+                            &mut this.read_plain_scratch[..frame_len],
+                        )
+                        .map_err(|e| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("noise decrypt failed: {e}"),
+                            )
+                        })?;
+                    this.read_raw.advance(frame_len);
+                    if plain_len == 0 {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "empty noise transport frame rejected",
+                        )));
                     }
+                    let take = plain_len.min(buf.remaining());
+                    buf.put_slice(&this.read_plain_scratch[..take]);
+                    if take < plain_len {
+                        this.read_plain
+                            .extend_from_slice(&this.read_plain_scratch[take..plain_len]);
+                    }
+                    return Poll::Ready(Ok(()));
                 }
             }
-            let frame_len = u16::from_be_bytes(this.read_len_buf) as usize;
-            this.read_len_pos = 0;
-            if frame_len == 0 || frame_len > MAX_NOISE_FRAME {
-                return Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("invalid noise frame length: {frame_len}"),
-                )));
-            }
-            this.read_cipher_target = frame_len;
-            this.read_cipher_pos = 0;
-        }
 
-        while this.read_cipher_pos < this.read_cipher_target {
-            let target = this.read_cipher_target;
-            let mut rb = ReadBuf::new(&mut this.read_cipher_buf[this.read_cipher_pos..target]);
+            let mut rb = ReadBuf::new(&mut this.read_io_scratch[..]);
             match Pin::new(&mut this.inner).poll_read(cx, &mut rb) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                 Poll::Ready(Ok(())) => {
-                    let n = rb.filled().len();
-                    if n == 0 {
+                    let filled = rb.filled();
+                    if filled.is_empty() {
+                        if this.read_raw.is_empty() {
+                            return Poll::Ready(Ok(())); // clean EOF
+                        }
                         return Poll::Ready(Err(io::Error::new(
                             io::ErrorKind::UnexpectedEof,
-                            "truncated noise frame payload",
+                            "truncated noise frame",
                         )));
                     }
-                    this.read_cipher_pos += n;
+                    this.read_raw.extend_from_slice(filled);
                 }
             }
         }
-
-        let cipher_len = this.read_cipher_target;
-        this.read_cipher_target = 0;
-        this.read_cipher_pos = 0;
-
-        let plain_len = this
-            .state
-            .read_message(
-                &this.read_cipher_buf[..cipher_len],
-                &mut this.read_plain_scratch[..cipher_len],
-            )
-            .map_err(|e| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("noise decrypt failed: {e}"),
-                )
-            })?;
-
-        if plain_len == 0 {
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "empty noise transport frame rejected",
-            )));
-        }
-
-        let take = plain_len.min(buf.remaining());
-        buf.put_slice(&this.read_plain_scratch[..take]);
-        if take < plain_len {
-            this.read_plain
-                .extend_from_slice(&this.read_plain_scratch[take..plain_len]);
-        }
-        Poll::Ready(Ok(()))
     }
 }
 

@@ -397,7 +397,6 @@ export function defaultTopologyDefaults() {
       server_header: "nginx",
       clearance_secret: "",
       cert_store_dir: null,
-      default_guard: null,
       default_bucket: null,
       default_antibot: null,
       default_waf: null,
@@ -496,23 +495,6 @@ export function normalizeAntibotProfile(raw) {
   };
 }
 
-export function defaultGuardProfile(defs = null) {
-  return {
-    ...defaultAntibotProfile(defs),
-    rate_limit_bucket: null,
-    waf: null,
-  };
-}
-
-export function normalizeGuardProfile(g) {
-  const src = g && typeof g === "object" ? g : {};
-  return {
-    ...normalizeAntibotProfile(src),
-    rate_limit_bucket: src.rate_limit_bucket || null,
-    waf: src.waf && typeof src.waf === "object" ? normalizeWafConfig(src.waf) : null,
-  };
-}
-
 export function normalizeBucket(b) {
   const src = b && typeof b === "object" ? b : {};
   return {
@@ -576,7 +558,6 @@ export function normalizeServiceSpec(raw) {
   const overrides = {};
   for (const [k, ov] of Object.entries(rawOverrides)) {
     overrides[k] = {
-      guard: ov?.guard || null,
       bucket: ov?.bucket || null,
       antibot: ov?.antibot || null,
       waf: ov?.waf || null,
@@ -602,7 +583,6 @@ export function normalizeServiceSpec(raw) {
       nodes: Array.isArray(src.ingress?.nodes) ? src.ingress.nodes.map(String).filter(Boolean) : [],
       overrides,
     },
-    guard: src.guard || null,
     bucket: src.bucket || null,
     antibot: src.antibot || null,
     waf: src.waf || null,
@@ -652,14 +632,13 @@ export function defaultNodeSpec() {
       tls_certs: [],
       clearance_secret: "",
       cert_store_dir: null,
-      default_guard: null,
       default_bucket: null,
       default_antibot: null,
       default_waf: null,
       server_header: "",
       js_fp_beacon: null,
       js_fp_ttl_secs: null,
-      geoip: null,
+      geoip: defaultGeoIpConfig(),
       pages: { error: null, pow: null },
     },
     egress: { services: {}, pages: { error: null, pow: null } },
@@ -703,7 +682,6 @@ export function normalizeNode(n) {
   }
   out.ingress = { ...base.ingress, ...(n?.ingress || {}) };
   out.ingress.clearance_secret = n?.ingress?.clearance_secret || "";
-  out.ingress.default_guard = n?.ingress?.default_guard || null;
   out.ingress.default_bucket = n?.ingress?.default_bucket || null;
   out.ingress.default_antibot = n?.ingress?.default_antibot || null;
   out.ingress.default_waf = n?.ingress?.default_waf || null;
@@ -713,10 +691,7 @@ export function normalizeNode(n) {
     n?.ingress?.js_fp_ttl_secs != null && n?.ingress?.js_fp_ttl_secs !== ""
       ? Number(n.ingress.js_fp_ttl_secs)
       : null;
-  out.ingress.geoip =
-    n?.ingress?.geoip && typeof n.ingress.geoip === "object"
-      ? normalizeGeoIpConfig(n.ingress.geoip)
-      : null;
+  out.ingress.geoip = normalizeGeoIpConfig(n?.ingress?.geoip);
   out.ingress.listeners = Array.isArray(out.ingress.listeners)
     ? out.ingress.listeners.map((l) => ({
         listen_addr: l.listen_addr || "",
@@ -731,8 +706,8 @@ export function normalizeNode(n) {
         match: r.match || {},
         service_tag: r.service_tag || "",
         next_peer: r.next_peer || "",
+        fallback_peers: Array.isArray(r.fallback_peers) ? r.fallback_peers.map(String).filter(Boolean) : [],
         qos: ["low", "normal", "high", "critical"].includes(r.qos) ? r.qos : "normal",
-        guard: r.guard || null,
         bucket: r.bucket || null,
         antibot: r.antibot || null,
         waf: r.waf || null,
@@ -741,9 +716,7 @@ export function normalizeNode(n) {
         cache: normalizeRuleCacheConfig(r.cache),
       }))
     : [];
-  const rawGuards = sanitizeRecord(out.ingress.guards);
   out.ingress.guards = {};
-  for (const [k, v] of Object.entries(rawGuards)) out.ingress.guards[k] = normalizeGuardProfile(v);
   const rawAntibots = sanitizeRecord(out.ingress.antibot_sets);
   out.ingress.antibot_sets = {};
   for (const [k, v] of Object.entries(rawAntibots)) out.ingress.antibot_sets[k] = normalizeAntibotProfile(v);
@@ -792,7 +765,6 @@ export function normalizeDefaults(raw) {
       ...base.ingress,
       ...(src.ingress || {}),
       cert_store_dir: src.ingress?.cert_store_dir || null,
-      default_guard: src.ingress?.default_guard || null,
       default_bucket: src.ingress?.default_bucket || null,
       default_antibot: src.ingress?.default_antibot || null,
       default_waf: src.ingress?.default_waf || null,
@@ -846,11 +818,6 @@ export function normalizeDefaults(raw) {
 
 export function normalizeSpec(raw) {
   const defaults = normalizeDefaults(raw?.defaults);
-  const rawGuardTpls = sanitizeRecord(raw?.guard_templates);
-  const guard_templates = {};
-  for (const [k, v] of Object.entries(rawGuardTpls)) {
-    guard_templates[k] = normalizeGuardProfile(v);
-  }
   const rawBucketTpls = sanitizeRecord(raw?.bucket_templates);
   const bucket_templates = {};
   for (const [k, v] of Object.entries(rawBucketTpls)) {
@@ -933,7 +900,6 @@ export function normalizeSpec(raw) {
   }
   return {
     defaults,
-    guard_templates,
     bucket_templates,
     antibot_templates,
     waf_templates,
@@ -1040,6 +1006,7 @@ export function certCoversHost(certDomain, host) {
 
 export function createControlStore({ api }) {
   const listeners = new Set();
+  const localDrafts = new Set();
   const store = {
     loaded: false,
     spec: normalizeSpec({}),
@@ -1058,21 +1025,55 @@ export function createControlStore({ api }) {
     undoStack: [],
     redoStack: [],
     dirty: false,
+    liveRevision: 0,
 
     subscribe(fn) {
       listeners.add(fn);
       return () => listeners.delete(fn);
     },
 
+    onLiveUpdate(fn) {
+      return store.subscribe((reason) => {
+        if (reason === "live" || reason === "server") fn(reason);
+      });
+    },
+
     notify(reason = "update") {
       for (const fn of listeners) fn(reason);
     },
 
+    /** Register an active local form/draft (outside store.spec) so background syncs never clobber it. */
+    beginLocalDraft(key) {
+      if (!key) return;
+      localDrafts.add(String(key));
+    },
+
+    endLocalDraft(key) {
+      if (!key) return;
+      localDrafts.delete(String(key));
+    },
+
+    hasLocalDraft(key = null) {
+      if (key != null) return localDrafts.has(String(key));
+      return localDrafts.size > 0;
+    },
+
+    /** Update only runtime telemetry/node/link overlays without touching config spec or form drafts. */
+    updateLiveData(patch = {}) {
+      if (Array.isArray(patch.liveNodes)) store.liveNodes = patch.liveNodes;
+      if (Array.isArray(patch.liveLinks)) store.liveLinks = patch.liveLinks;
+      if (patch.overview !== undefined) store.overview = patch.overview;
+      if (patch.telemetry !== undefined) store.telemetry = patch.telemetry;
+      store.liveRevision += 1;
+      store.notify("live");
+    },
+
     setFromServer(data, force = false) {
-      if (store.dirty && !force) {
-        // Only update live runtime overlays without clobbering unsaved draft
+      if ((store.dirty || localDrafts.size > 0) && !force) {
+        // Only update live runtime overlays without clobbering unsaved draft or active local form
         if (Array.isArray(data.live_nodes)) store.liveNodes = data.live_nodes;
         if (Array.isArray(data.live_links)) store.liveLinks = data.live_links;
+        store.liveRevision += 1;
         store.notify("live");
         return;
       }
@@ -1088,6 +1089,7 @@ export function createControlStore({ api }) {
       store.redoStack = [];
       store.dirty = false;
       store.loaded = true;
+      store.liveRevision += 1;
       store.notify("server");
     },
 
@@ -1154,7 +1156,6 @@ export function createControlStore({ api }) {
       compareMap("services", "Service", store.savedSpec.services, store.spec.services);
       compareMap("domains", "Domain", store.savedSpec.domains, store.spec.domains);
       compareMap("dns_providers", "DNS Provider", store.savedSpec.dns_providers, store.spec.dns_providers);
-      compareMap("guards", "Guard (Legacy)", store.savedSpec.guard_templates, store.spec.guard_templates);
       compareMap("buckets", "Bucket Set", store.savedSpec.bucket_templates, store.spec.bucket_templates);
       compareMap("antibot", "Antibot Set", store.savedSpec.antibot_templates, store.spec.antibot_templates);
       compareMap("waf", "WAF Set", store.savedSpec.waf_templates, store.spec.waf_templates);
