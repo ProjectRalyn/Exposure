@@ -238,7 +238,7 @@ export function defaultEvilpotConfig() {
     sqli_time_delay_ms: 2500,
     canary_webhook_url: "https://canary.internal.example.com/t",
     max_tracked_sessions: 2048,
-    identical_payload_decoy_hits: 1,
+    identical_payload_decoy_hits: 3,
     multi_step_min_distinct_requests: 2,
   };
 }

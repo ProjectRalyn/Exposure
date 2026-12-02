@@ -59,8 +59,9 @@ use crate::guard::{
 };
 use crate::honeypot::{
     EVILPOT_HANDLE_TIMEOUT, EvilpotManager, MAX_EVILPOT_PATH_CHARS, MAX_EVILPOT_QUERY_CHARS,
-    TarpitBanHook, build_attack_signal, clamp_input_slice, into_proxy_response_with_ban_hook,
-    session_report_to_info, trap_outcome_to_event_info, verification_status_label,
+    PayloadRepeatVerdict, TarpitBanHook, build_attack_signal, clamp_input_slice,
+    into_proxy_response_with_ban_hook, session_report_to_info, trap_outcome_to_event_info,
+    verification_status_label,
 };
 use crate::logger::{AccessLogMeta, FpServerExtras, NodeLogger};
 use crate::quic_fp::{QuicInitialFpCache, QuicSniffUdpSocket};
@@ -1475,60 +1476,104 @@ impl IngressServer {
         intercept_errors: bool,
         browser_nav: bool,
     ) -> Response<ProxyBody> {
-        let payload_sig = waf_request_signature(method_str, path, query, &finding);
-        if action == "evilpot"
-            && finding.location != "abuseipdb"
-            && self.evilpot.should_return_ray_403(
+        let payload_sig = waf_payload_signature(&finding);
+        if action == "evilpot" && finding.location != "abuseipdb" {
+            let verdict = self.evilpot.classify_payload_repeat(
                 client_ip,
                 payload_sig,
                 cfg.evilpot.identical_payload_decoy_hits,
-            )
-        {
-            let reason = format!("evilpot:repeat_ray_403:{}", finding.category);
-            if let Some(suppressed) = self
-                .logger
-                .should_log_warn(&format!("ep:ray403:{}:{}", client_ip, finding.category))
-            {
-                warn!(
-                    node = %self.node_tag,
-                    service = %service_tag,
-                    host = %host,
-                    client = %client_ip,
-                    ray_id = %ray_id,
-                    category = finding.category,
-                    location = finding.location,
-                    suppressed,
-                    "repeated identical blocked payload in evilpot mode — returning 403 with ray_id instead of the decoy"
-                );
-            }
-            self.logger
-                .record_access_log(
-                    "ingress",
+                cfg.evilpot.multi_step_min_distinct_requests,
+            );
+            // A client that was already told "blocked, here is your Ray ID" and came back with a
+            // different payload read the decoy: ban it before answering.
+            if let PayloadRepeatVerdict::PayloadSwitched { switches } = verdict {
+                let reason = format!("evilpot:payload_switch:{}", finding.category);
+                if let Some(suppressed) = self
+                    .logger
+                    .should_log_warn(&format!("ep:switch:{}:{}", client_ip, finding.category))
+                {
+                    warn!(
+                        node = %self.node_tag,
+                        service = %service_tag,
+                        host = %host,
+                        client = %client_ip,
+                        ray_id = %ray_id,
+                        category = finding.category,
+                        location = finding.location,
+                        switches,
+                        suppressed,
+                        "client switched payload after a Ray-ID 403 in evilpot mode — banning"
+                    );
+                }
+                self.record_offense_and_maybe_alert(
                     service_tag,
-                    &client_ip.to_string(),
-                    403,
-                    start.elapsed().as_secs_f64() * 1000.0,
-                    0,
-                    0,
-                    false,
-                    false,
-                    false,
-                    Some(reason),
-                    Some(client_fp.device_type.to_string()),
-                    Some(client_fp.browser_family.to_string()),
-                    Some(client_fp.os_family.to_string()),
-                    false,
-                    log_ctx.meta("waf_block", None, finding.rule_id, Some(finding.category)),
+                    host,
+                    client_ip,
+                    log_ctx.tls_ja3,
+                    ua_str,
+                    req_js_fp_hash,
+                    OffenseKind::PayloadSwitchAfterDecoy { switches },
+                    &reason,
+                    Some(payload_sig),
                 )
                 .await;
-            return build_waf_block_response(
-                &finding,
-                intercept_errors,
-                browser_nav,
-                ray_id,
-                cfg.resolved_pages.error.as_deref(),
-                accept_encoding(headers),
-            );
+            }
+            if verdict != PayloadRepeatVerdict::ServeDecoy {
+                // Same payload over and over, or too many distinct payloads: stop feeding the
+                // decoy and answer 403 + Ray ID so a user who tripped a false positive can quote
+                // it to an administrator.
+                let reason = match verdict {
+                    PayloadRepeatVerdict::PayloadSwitched { .. } => {
+                        format!("evilpot:payload_switch:{}", finding.category)
+                    }
+                    _ => format!("evilpot:repeat_ray_403:{}", finding.category),
+                };
+                if let Some(suppressed) = self
+                    .logger
+                    .should_log_warn(&format!("ep:ray403:{}:{}", client_ip, finding.category))
+                {
+                    warn!(
+                        node = %self.node_tag,
+                        service = %service_tag,
+                        host = %host,
+                        client = %client_ip,
+                        ray_id = %ray_id,
+                        category = finding.category,
+                        location = finding.location,
+                        verdict = ?verdict,
+                        suppressed,
+                        "blocked payload repeat in evilpot mode — returning 403 with ray_id instead of the decoy"
+                    );
+                }
+                self.logger
+                    .record_access_log(
+                        "ingress",
+                        service_tag,
+                        &client_ip.to_string(),
+                        403,
+                        start.elapsed().as_secs_f64() * 1000.0,
+                        0,
+                        0,
+                        false,
+                        false,
+                        false,
+                        Some(reason),
+                        Some(client_fp.device_type.to_string()),
+                        Some(client_fp.browser_family.to_string()),
+                        Some(client_fp.os_family.to_string()),
+                        false,
+                        log_ctx.meta("waf_block", None, finding.rule_id, Some(finding.category)),
+                    )
+                    .await;
+                return build_waf_block_response(
+                    &finding,
+                    intercept_errors,
+                    browser_nav,
+                    ray_id,
+                    cfg.resolved_pages.error.as_deref(),
+                    accept_encoding(headers),
+                );
+            }
         }
         let Some(permit) = self.evilpot.try_admit(client_ip) else {
             let reason = format!("evilpot:flood:{}", finding.category);
@@ -5076,6 +5121,47 @@ fn waf_request_signature(
     h.finish()
 }
 
+/// Fingerprint of the *offending payload itself*, deliberately ignoring the request form
+/// (method, path, query, field name, header name). The same payload resent under a different URL
+/// or encoding must still count as a repeat, while a genuinely different payload gets its own
+/// budget. The WAF matcher hands us already-decoded field values, so only case folding and
+/// whitespace collapsing are applied before hashing.
+fn waf_payload_signature(finding: &WafFinding) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    match finding
+        .matched_payload
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(payload) => {
+            1u8.hash(&mut h);
+            let mut last_space = false;
+            for ch in payload.chars() {
+                for lc in ch.to_lowercase() {
+                    if lc.is_whitespace() {
+                        if !last_space {
+                            ' '.hash(&mut h);
+                            last_space = true;
+                        }
+                    } else {
+                        lc.hash(&mut h);
+                        last_space = false;
+                    }
+                }
+            }
+        }
+        // No sampled payload (e.g. scanner UA rules): fall back to the rule that fired.
+        None => {
+            0u8.hash(&mut h);
+            finding.category.hash(&mut h);
+            finding.rule_id.hash(&mut h);
+        }
+    }
+    h.finish()
+}
+
 fn build_waf_block_response(
     finding: &WafFinding,
     intercept_errors: bool,
@@ -5734,7 +5820,9 @@ mod tests {
             guards,
             server_header: "nginx".into(),
             // Disable auto-ban in this multi-payload rule-coverage test so one loopback client
-            // can exercise all 6 sequential SQLi/CMDi/XSS/canary traps in a row.
+            // can exercise all 6 sequential SQLi/CMDi/XSS/canary traps in a row. The whole point
+            // is that distinct payloads keep reaching the honeypot, so the decoy/403 cycle must
+            // stay enabled here.
             auto_ban: exposure_core::config::AutoBanConfig {
                 inherit: true,
                 enabled: false,

@@ -64,10 +64,53 @@ const MAX_ALERT_COOLDOWN_ENTRIES: usize = 4096;
 /// once it keeps resubmitting the exact same blocked payload in Evilpot mode.
 const REPEAT_RAY_403_WINDOW: Duration = Duration::from_secs(300);
 const MAX_REPEAT_RAY_403_ENTRIES: usize = 8192;
+const MAX_PROBE_MARK_ENTRIES: usize = 8192;
 
 struct RepeatPayloadState {
     last_seen: Instant,
     count: u32,
+}
+
+/// Per-client repeat / switch state inside the probe window.
+///
+/// `armed` means this client has already been told "blocked, here is your Ray ID". From that point
+/// on the decoy is never served again for this client until the window resets, and a payload
+/// switch is an escalation signal: a user retrying a request keeps the same payload, only a client
+/// that inspected the decoy comes back with a different one.
+///
+/// Payloads are *not* counted across the whole client: a genuinely different payload still gets
+/// its own decoy budget, exactly like before, and Evilpot escalates multi-vector sessions itself.
+struct ProbeState {
+    /// Payload submitted most recently.
+    payload_sig: u64,
+    last_seen: Instant,
+    armed: bool,
+    /// Payload switches observed while armed.
+    switches: u32,
+}
+
+impl ProbeState {
+    fn fresh(payload_sig: u64, now: Instant) -> Self {
+        Self {
+            payload_sig,
+            last_seen: now,
+            armed: false,
+            switches: 0,
+        }
+    }
+}
+
+/// Decision for a WAF-flagged request that arrived in Evilpot mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PayloadRepeatVerdict {
+    /// Still inside this payload's decoy budget: serve the honeypot decoy.
+    ServeDecoy,
+    /// The client keeps resubmitting the *same* payload: answer `403` + Ray ID so a real user who
+    /// tripped a false positive can quote it, while an attacker learns nothing new.
+    Ray403,
+    /// The client was already answered with a Ray-ID `403` and came back with a *different*
+    /// payload: a decoy-aware attacker probing a new vector. Caller should ban.
+    PayloadSwitched { switches: u32 },
 }
 
 /// Optional post-stream verification hook attached to `BoundedEvilpotBody`.
@@ -267,6 +310,7 @@ pub struct EvilpotManager {
     per_ip_rate: DashMap<IpAddr, (Instant, u32)>,
     alert_cooldowns: DashMap<(IpAddr, u8), Instant>,
     repeat_payloads: DashMap<(IpAddr, u64), RepeatPayloadState>,
+    probe_marks: DashMap<IpAddr, ProbeState>,
 }
 
 impl EvilpotManager {
@@ -279,6 +323,7 @@ impl EvilpotManager {
             per_ip_rate: DashMap::new(),
             alert_cooldowns: DashMap::new(),
             repeat_payloads: DashMap::new(),
+            probe_marks: DashMap::new(),
         }
     }
 
@@ -292,6 +337,7 @@ impl EvilpotManager {
             self.per_ip_rate.clear();
             self.alert_cooldowns.clear();
             self.repeat_payloads.clear();
+            self.probe_marks.clear();
             return;
         }
         if let Some(ref existing) = *guard {
@@ -440,27 +486,87 @@ impl EvilpotManager {
         true
     }
 
-    /// Decides whether this identical blocked-payload submission should be answered with a plain
-    /// `403` (whose Ray ID the user can quote to an administrator) instead of the Evilpot decoy.
+    /// Decides how a WAF-flagged request should be answered in Evilpot mode.
     ///
-    /// Every `(client_ip, payload_sig)` pair owns its own counter: the first `decoy_hits`
-    /// identical submissions still receive the decoy, and every further identical submission gets
-    /// a 403 until the client has been idle for a whole `REPEAT_RAY_403_WINDOW`. `None` disables the
-    /// switch-over entirely (the decoy is always served). `Some(0)` answers even the very first
-    /// submission with a 403.
+    /// The key is the *payload itself* (see `waf_payload_signature`), not the request form: the
+    /// same offending payload resubmitted with a different method, path, query or field name still
+    /// counts as a repeat, while a genuinely different payload is tracked separately.
     ///
-    /// Distinct payloads never share a counter, so a deliberate multi-vector attack (a different
-    /// payload each time) is unaffected and still reaches the honeypot / auto-ban path.
-    pub fn should_return_ray_403(
+    /// Policy, per client and per `REPEAT_RAY_403_WINDOW`:
+    /// 1. the first `decoy_hits` submissions of one payload are answered with the decoy;
+    /// 2. once that budget is spent, decoy service stops for this client and every further flagged
+    ///    request gets a plain `403` carrying the Ray ID — a user who hit a WAF false positive can
+    ///    quote it to an administrator instead of being fed fake content;
+    /// 3. from that point on, coming back with a *different* payload is a decoy-aware attacker
+    ///    probing a new vector: `PayloadSwitched` is returned after `min_distinct_attacks - 1`
+    ///    switches (default `2` → the first switch bans) and the caller bans immediately.
+    ///
+    /// A different payload that arrives *before* the client has been blocked keeps its own decoy
+    /// budget, so multi-vector attacks are still diverted into the honeypot and escalated by
+    /// Evilpot itself (`multi_step_min_distinct_requests`).
+    ///
+    /// `decoy_hits = None` disables the whole switch-over: the decoy is always served and payload
+    /// switches are never reported. `Some(0)` answers even the first submission with a `403`.
+    pub fn classify_payload_repeat(
         &self,
         client_ip: IpAddr,
         payload_sig: u64,
         decoy_hits: Option<u32>,
-    ) -> bool {
+        min_distinct_attacks: usize,
+    ) -> PayloadRepeatVerdict {
         let Some(decoy_hits) = decoy_hits else {
-            return false;
+            return PayloadRepeatVerdict::ServeDecoy;
         };
         let now = Instant::now();
+        let min_distinct = min_distinct_attacks.max(2);
+        // `min_distinct` counts payloads; the first one is not a switch.
+        let switch_budget = min_distinct.saturating_sub(1).max(1) as u32;
+
+        if self.probe_marks.len() >= MAX_PROBE_MARK_ENTRIES
+            && !self.probe_marks.contains_key(&client_ip)
+        {
+            self.probe_marks
+                .retain(|_, st| now.duration_since(st.last_seen) < REPEAT_RAY_403_WINDOW);
+            if self.probe_marks.len() >= MAX_PROBE_MARK_ENTRIES {
+                evict_half(&self.probe_marks);
+            }
+        }
+
+        let early = {
+            let mut st = self
+                .probe_marks
+                .entry(client_ip)
+                .or_insert_with(|| ProbeState::fresh(payload_sig, now));
+            if now.duration_since(st.last_seen) >= REPEAT_RAY_403_WINDOW {
+                *st = ProbeState::fresh(payload_sig, now);
+            }
+            st.last_seen = now;
+            if st.payload_sig != payload_sig {
+                // Only a client that already ignored a Ray-ID 403 gets counted as a switcher.
+                if st.armed {
+                    st.switches = st.switches.saturating_add(1);
+                }
+                st.payload_sig = payload_sig;
+            }
+
+            if st.armed {
+                if st.switches >= switch_budget {
+                    Some(PayloadRepeatVerdict::PayloadSwitched {
+                        switches: st.switches,
+                    })
+                } else {
+                    // Armed: never serve the decoy again in this window, even for an old payload.
+                    Some(PayloadRepeatVerdict::Ray403)
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(verdict) = early {
+            return verdict;
+        }
+
+        // Per-payload decoy budget.
         let key = (client_ip, payload_sig);
         if self.repeat_payloads.len() >= MAX_REPEAT_RAY_403_ENTRIES
             && !self.repeat_payloads.contains_key(&key)
@@ -471,16 +577,36 @@ impl EvilpotManager {
                 evict_half(&self.repeat_payloads);
             }
         }
-        let mut entry = self.repeat_payloads.entry(key).or_insert(RepeatPayloadState {
-            last_seen: now,
-            count: 0,
-        });
+        let mut entry = self
+            .repeat_payloads
+            .entry(key)
+            .or_insert(RepeatPayloadState {
+                last_seen: now,
+                count: 0,
+            });
         if now.duration_since(entry.last_seen) >= REPEAT_RAY_403_WINDOW {
             entry.count = 0;
         }
         entry.last_seen = now;
         entry.count = entry.count.saturating_add(1);
-        entry.count > decoy_hits
+        let exhausted = entry.count > decoy_hits;
+        drop(entry);
+        if exhausted {
+            self.arm_payload_403(client_ip, payload_sig, now);
+            PayloadRepeatVerdict::Ray403
+        } else {
+            PayloadRepeatVerdict::ServeDecoy
+        }
+    }
+
+    /// Marks this client as "Ray-ID 403 served": decoy service stops until the window resets and
+    /// payload switches start counting towards an auto-ban.
+    fn arm_payload_403(&self, client_ip: IpAddr, payload_sig: u64, now: Instant) {
+        if let Some(mut st) = self.probe_marks.get_mut(&client_ip) {
+            st.armed = true;
+            st.payload_sig = payload_sig;
+            st.last_seen = now;
+        }
     }
 
     pub async fn build_report(&self) -> Option<EvilpotNodeReport> {
@@ -948,37 +1074,92 @@ mod tests {
     }
 
     #[test]
-    fn repeated_identical_payload_switches_to_permanent_403_after_configurable_decoy_hits() {
+    fn identical_payload_switches_to_ray_403_then_payload_switch_escalates() {
+        use PayloadRepeatVerdict::{PayloadSwitched, Ray403, ServeDecoy};
         let mgr = EvilpotManager::new("ingress-ray");
         let ip: IpAddr = "198.51.100.55".parse().unwrap();
         let sig_a = 0xaaaa_bbbb_cccc_dddd_u64;
         let sig_b = 0x1111_2222_3333_4444_u64;
 
         // Default policy (1 decoy hit): 1st hit is the decoy, every later identical hit is a 403.
-        assert!(!mgr.should_return_ray_403(ip, sig_a, Some(1)));
-        assert!(mgr.should_return_ray_403(ip, sig_a, Some(1)));
-        assert!(mgr.should_return_ray_403(ip, sig_a, Some(1)));
-        assert!(mgr.should_return_ray_403(ip, sig_a, Some(1)));
+        assert_eq!(
+            mgr.classify_payload_repeat(ip, sig_a, Some(1), 2),
+            ServeDecoy
+        );
+        assert_eq!(mgr.classify_payload_repeat(ip, sig_a, Some(1), 2), Ray403);
+        assert_eq!(mgr.classify_payload_repeat(ip, sig_a, Some(1), 2), Ray403);
 
-        // Different payload for the same IP keeps independent state.
-        assert!(!mgr.should_return_ray_403(ip, sig_b, Some(1)));
-        assert!(mgr.should_return_ray_403(ip, sig_b, Some(1)));
+        // Switching payload after the Ray-ID 403 is decoy-aware probing: ban signal.
+        assert_eq!(
+            mgr.classify_payload_repeat(ip, sig_b, Some(1), 2),
+            PayloadSwitched { switches: 1 }
+        );
 
         // A higher decoy budget keeps answering with the decoy for longer.
+        let ip2: IpAddr = "198.51.100.56".parse().unwrap();
         let sig_c = 0x7777_8888_9999_aaaa_u64;
         for _ in 0..3 {
-            assert!(!mgr.should_return_ray_403(ip, sig_c, Some(3)));
+            assert_eq!(
+                mgr.classify_payload_repeat(ip2, sig_c, Some(3), 2),
+                ServeDecoy
+            );
         }
-        assert!(mgr.should_return_ray_403(ip, sig_c, Some(3)));
+        assert_eq!(mgr.classify_payload_repeat(ip2, sig_c, Some(3), 2), Ray403);
 
-        // `Some(0)` answers the very first identical submission with a 403.
+        // `Some(0)` answers the very first submission with a 403 (fresh client, nothing armed).
+        let ip3: IpAddr = "198.51.100.57".parse().unwrap();
         let sig_d = 0xdead_beef_dead_beef_u64;
-        assert!(mgr.should_return_ray_403(ip, sig_d, Some(0)));
+        assert_eq!(mgr.classify_payload_repeat(ip3, sig_d, Some(0), 2), Ray403);
 
-        // `None` disables the switch-over: the decoy is always served.
+        // `None` disables the switch-over: the decoy is always served and switches are ignored,
+        // even for a client that had already been answered with a Ray-403 while the feature was on.
         let sig_e = 0x0123_4567_89ab_cdef_u64;
+        let sig_f = 0x0000_1111_2222_3333_u64;
         for _ in 0..5 {
-            assert!(!mgr.should_return_ray_403(ip, sig_e, None));
+            assert_eq!(mgr.classify_payload_repeat(ip2, sig_e, None, 2), ServeDecoy);
         }
+        assert_eq!(mgr.classify_payload_repeat(ip2, sig_f, None, 2), ServeDecoy);
+    }
+
+    #[test]
+    fn a_different_payload_still_gets_its_own_decoy_budget() {
+        use PayloadRepeatVerdict::{PayloadSwitched, Ray403, ServeDecoy};
+        let mgr = EvilpotManager::new("ingress-ray-edit");
+        let ip: IpAddr = "198.51.100.77".parse().unwrap();
+
+        // Editing the request before any 403 is not a switch signal: every payload keeps its own
+        // decoy budget and reaches the honeypot, so Evilpot keeps seeing the whole session.
+        for sig in [0xaaaa, 0xbbbb, 0xcccc] {
+            assert_eq!(mgr.classify_payload_repeat(ip, sig, Some(2), 2), ServeDecoy);
+        }
+
+        // Repeating one payload exhausts its budget: 403 + Ray ID, and the client stays blocked.
+        assert_eq!(
+            mgr.classify_payload_repeat(ip, 0xcccc, Some(2), 2),
+            ServeDecoy
+        );
+        assert_eq!(mgr.classify_payload_repeat(ip, 0xcccc, Some(2), 2), Ray403);
+        assert_eq!(mgr.classify_payload_repeat(ip, 0xcccc, Some(2), 2), Ray403);
+
+        // A *different* payload after that block page is decoy-aware probing: ban.
+        assert_eq!(
+            mgr.classify_payload_repeat(ip, 0xdddd, Some(2), 2),
+            PayloadSwitched { switches: 1 }
+        );
+    }
+
+    #[test]
+    fn payload_switch_budget_follows_min_distinct_attacks() {
+        use PayloadRepeatVerdict::{PayloadSwitched, Ray403};
+        let mgr = EvilpotManager::new("ingress-ray-budget");
+        let ip: IpAddr = "198.51.100.88".parse().unwrap();
+
+        // `min_distinct_attacks = 3` tolerates one switch and bans on the second.
+        assert_eq!(mgr.classify_payload_repeat(ip, 0xa1, Some(0), 3), Ray403);
+        assert_eq!(mgr.classify_payload_repeat(ip, 0xa2, Some(0), 3), Ray403);
+        assert_eq!(
+            mgr.classify_payload_repeat(ip, 0xa3, Some(0), 3),
+            PayloadSwitched { switches: 2 }
+        );
     }
 }

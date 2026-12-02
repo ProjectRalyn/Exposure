@@ -433,7 +433,7 @@ fn default_evilpot_max_sessions() -> usize {
     2048
 }
 fn default_evilpot_decoy_hits() -> Option<u32> {
-    Some(1)
+    Some(3)
 }
 fn default_evilpot_multi_step_min_distinct_requests() -> usize {
     2
@@ -468,14 +468,18 @@ pub struct EvilpotNodeConfig {
     /// Maximum attacker verification sessions retained in RAM (LRU-bounded, default 2048).
     #[serde(default = "default_evilpot_max_sessions")]
     pub max_tracked_sessions: usize,
-    /// Number of identical blocked-payload submissions (same client IP + same WAF payload
-    /// signature) that are still answered with an Evilpot decoy. From the next identical
-    /// submission on, every request returns a plain `403` carrying the Ray ID instead, so a user
-    /// who tripped a WAF false positive can quote it to an administrator.
+    /// How many identical submissions of the *same offending payload* (independent of method,
+    /// path, query string or field name) are still answered with an Evilpot decoy. From the next
+    /// identical submission on, every request returns a plain `403` carrying the Ray ID instead,
+    /// so a user who tripped a WAF false positive can quote it to an administrator.
     ///
-    /// `Some(0)` answers even the first submission with a `403`; `null` always serves the decoy.
-    /// Distinct payloads keep independent counters, so deliberate multi-vector attacks are still
-    /// diverted into the honeypot and banned as before.
+    /// `Some(0)` answers even the first submission with a `403`; `null` always serves the decoy and
+    /// disables payload-switch escalation. Distinct payloads keep independent counters, so a
+    /// genuine multi-vector attack is still diverted into the honeypot.
+    ///
+    /// Once a client has been answered with that Ray-ID `403`, switching to a *different* payload
+    /// is treated as a decoy-aware attacker and auto-banned (see
+    /// `multi_step_min_distinct_requests` for how many switches are tolerated).
     #[serde(
         default = "default_evilpot_decoy_hits",
         skip_serializing_if = "Option::is_none"
@@ -484,6 +488,12 @@ pub struct EvilpotNodeConfig {
     /// How many *distinct* attack requests (different payload / path / method) one client must
     /// submit before Evilpot escalates its session to multi-step exploitation and Exposure bans it.
     /// Identical retries never count. Minimum 2 (default 2).
+    ///
+    /// The same value also bounds payload-switch escalation in Evilpot mode: once a client has
+    /// been answered with the Ray-ID `403` above, coming back with a *different* payload bans it
+    /// after `multi_step_min_distinct_requests - 1` switches (so the default `2` bans on the first
+    /// switch after the block page, `3` tolerates one and so on). Payloads that arrive before any
+    /// `403` keep their own decoy budget and are still escalated by Evilpot itself.
     #[serde(default = "default_evilpot_multi_step_min_distinct_requests")]
     pub multi_step_min_distinct_requests: usize,
 }

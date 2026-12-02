@@ -135,6 +135,10 @@ pub enum OffenseKind {
     WafAttackProbe,
     /// Repeated PoW verification failures or tampered headless browser rejection.
     HeadlessOrVerifyAbuse,
+    /// The client was served the Evilpot decoy, kept resubmitting the same payload until it was
+    /// dropped to a Ray-ID `403`, then came back with a *different* payload. Only a client that
+    /// read the decoy does that; a confused legitimate user retries the same request.
+    PayloadSwitchAfterDecoy { switches: u32 },
 }
 
 impl OffenseKind {
@@ -698,9 +702,14 @@ impl AutoBanManager {
 
         let confirmed = match ctx.kind {
             OffenseKind::VerifiedExploit | OffenseKind::EvilpotFlood => true,
+            // Decoy served -> identical repeats got a Ray-ID 403 -> payload changed. Nothing but a
+            // client that inspected the honeypot behaves like that, so it is confirmed on the spot.
+            OffenseKind::PayloadSwitchAfterDecoy { .. } => true,
             OffenseKind::MultiStepExploitation { trapped_requests } => {
-                // Confirm after at least 2 multi-step interactions (or earlier if threshold is 1)
-                trapped_requests >= 2.min(confirm_threshold as u64)
+                // Distinct-payload counting already happened inside the Evilpot session before it
+                // was upgraded to multi-step, so any trapped interaction is enough here. A single
+                // request can never be "multi-step".
+                trapped_requests >= 2
             }
             OffenseKind::AttackScannerProbe => {
                 self.add_offense_points(ip, 2, ctx.payload_hash, now) >= confirm_threshold
@@ -1254,6 +1263,38 @@ mod tests {
         assert!(!OffenseKind::WafAttackProbe.is_honeypot_confirmed());
         assert!(!OffenseKind::AttackScannerProbe.is_honeypot_confirmed());
         assert!(!OffenseKind::HeadlessOrVerifyAbuse.is_honeypot_confirmed());
+        // Strong enough to ban, but still behavior-based rather than a verified exploit: no
+        // third-party publication.
+        assert!(!OffenseKind::PayloadSwitchAfterDecoy { switches: 1 }.is_honeypot_confirmed());
+    }
+
+    #[test]
+    fn payload_switch_after_decoy_bans_on_the_spot() {
+        let mgr = AutoBanManager::new(&AutoBanConfig {
+            inherit: true,
+            enabled: true,
+            ban_ttl_secs: 900,
+            max_ban_ttl_secs: 3600,
+            // A large confirm-hits threshold must not delay a payload-switch ban: the decoy +
+            // Ray-403 cycle already proved the client is reading honeypot content.
+            confirm_hits: 20,
+            ban_fingerprints: false,
+            drop_at_tcp: true,
+        });
+        let ip: IpAddr = "203.0.113.66".parse().unwrap();
+        let out = mgr.record_offense(OffenseContext {
+            client_ip: ip,
+            tls_ja3: None,
+            user_agent: "Mozilla/5.0",
+            js_fp_hash: None,
+            service_tag: Some("www"),
+            host: Some("example.test"),
+            kind: OffenseKind::PayloadSwitchAfterDecoy { switches: 1 },
+            reason: "evilpot:payload_switch:sqli",
+            payload_hash: Some(0x1234_5678),
+        });
+        assert!(out.newly_banned_ip);
+        assert!(mgr.is_ip_banned_for_tcp(ip));
     }
 
     #[test]

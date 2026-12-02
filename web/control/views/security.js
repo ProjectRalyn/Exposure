@@ -1536,6 +1536,12 @@ export function createSecurityView({ api, store }) {
               <label><span>${esc(t("Identical-Payload Decoy Hits"))}</span><input id="sd-ep-decoys" type="number" min="0" max="100" /></label>
               <label><span>${esc(t("Distinct Attacks Before Escalation"))}</span><input id="sd-ep-distinct" type="number" min="2" max="64" /></label>
             </div>
+            <p class="muted-sm" style="margin-top:8px;">
+              ${esc(t("How many times the exact same blocked payload still gets the fake decoy. The payload is matched by its content only — resending it with another URL, method or field still counts as a repeat. After that budget, every repeated submission returns a real 403 with the Ray ID, so a user who tripped a false positive can quote it to an administrator (the 5-minute window restarts once the client goes idle). Different payloads are unaffected and still reach the honeypot and auto-ban — but a client that comes back with a different payload after it has already been answered with that 403 is treated as a decoy-aware attacker and banned after (Distinct Attacks − 1) switches."))}
+            </p>
+            <p class="muted-sm" style="margin:6px 0 0;">
+              ${esc(t("How many different attack requests (different payload, path or method) one client must submit before Evilpot escalates its session to multi-step exploitation and Exposure bans it. Identical retries never count; minimum 2. The same value sets the payload-switch tolerance above: 2 bans on the first switch after the Ray-ID 403, 3 tolerates one switch."))}
+            </p>
           </div>
         </div>`,
       onMount: (root) => {
@@ -1589,7 +1595,7 @@ export function createSecurityView({ api, store }) {
         el("sd-ep-sqli")?.addEventListener("input", (ev) => store.mutate((s) => { ensureEp(s).sqli_time_delay_ms = parseNum(ev.target.value, 2500, 100, 5000); }, false));
         el("sd-ep-maxs")?.addEventListener("input", (ev) => store.mutate((s) => { ensureEp(s).max_tracked_sessions = parseNum(ev.target.value, 2048, 16, 4096); }, false));
         el("sd-ep-curl")?.addEventListener("input", (ev) => store.mutate((s) => { ensureEp(s).canary_webhook_url = ev.target.value.trim().slice(0, 256); }, false));
-        el("sd-ep-decoys")?.addEventListener("input", (ev) => store.mutate((s) => { ensureEp(s).identical_payload_decoy_hits = parseNum(ev.target.value, 1, 0, 100); }, false));
+        el("sd-ep-decoys")?.addEventListener("input", (ev) => store.mutate((s) => { ensureEp(s).identical_payload_decoy_hits = parseNum(ev.target.value, 3, 0, 100); }, false));
         el("sd-ep-distinct")?.addEventListener("input", (ev) => store.mutate((s) => { ensureEp(s).multi_step_min_distinct_requests = parseNum(ev.target.value, 2, 2, 64); }, false));
       },
     });
@@ -1642,7 +1648,7 @@ export function createSecurityView({ api, store }) {
     syncInputValue(el("sd-ep-sqli"), ep.sqli_time_delay_ms ?? 2500);
     syncInputValue(el("sd-ep-maxs"), ep.max_tracked_sessions ?? 2048);
     syncInputValue(el("sd-ep-curl"), ep.canary_webhook_url || "");
-    syncInputValue(el("sd-ep-decoys"), ep.identical_payload_decoy_hits ?? 1);
+    syncInputValue(el("sd-ep-decoys"), ep.identical_payload_decoy_hits ?? 3);
     syncInputValue(el("sd-ep-distinct"), ep.multi_step_min_distinct_requests ?? 2);
   }
 
@@ -1821,6 +1827,9 @@ export function createSecurityView({ api, store }) {
                   <input id="ab-policy-hits" type="number" min="1" max="50" step="1" />
                 </label>
               </div>
+              <p class="muted-sm" style="margin-bottom:10px;">
+                ${esc(t("Confirm Hits counts distinct WAF / scanner probe payloads per IP within 5 minutes before auto-banning. It does not gate honeypot-confirmed attacks: Evilpot canary replay, RCE, sustained tarpit, multi-step exploitation and payload switches ban immediately. Repeat handling inside the honeypot is configured in Threat Intel → Evilpot Honeypot Engine Defaults."))}
+              </p>
               <div class="tri-list">
                 ${renderBinSlider({ attrName: "data-ban-policy-bin", attrVal: "enabled", label: t("Enable Automatic Banning"), val: true })}
                 ${renderBinSlider({ attrName: "data-ban-policy-bin", attrVal: "ban_fingerprints", label: t("Ban Attacker Fingerprints (JS / TLS+UA)"), val: true })}
