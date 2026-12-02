@@ -612,7 +612,12 @@ impl EdgeCache {
         let ttl_secs = match resolve_ttl_secs(policy, &merged_headers) {
             Some(ttl) => ttl,
             None => {
-                if before_refresh.no_store || before_refresh.private || before_refresh.no_cache {
+                if before_refresh.no_store
+                    || before_refresh.private
+                    || before_refresh.no_cache
+                    || before_refresh.max_age == Some(0)
+                    || before_refresh.s_maxage == Some(0)
+                {
                     let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
                     st.remove_entry(base_key, &old_entry.vary_signature);
                     return None;
@@ -708,8 +713,8 @@ pub fn build_response_from_cache(
                     header::LAST_MODIFIED,
                     header::VARY,
                 ] {
-                    if let Some(v) = entry.headers.get(&h) {
-                        rb = rb.header(h, v.clone());
+                    for v in entry.headers.get_all(&h) {
+                        rb = rb.header(h.clone(), v.clone());
                     }
                 }
                 return rb
@@ -1585,6 +1590,27 @@ mod tests {
         let mut h304_ns = HeaderMap::new();
         h304_ns.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
         assert!(cache.revalidate_304(&policy, &bk, &hit, &h304_ns).is_none());
+        assert!(matches!(
+            cache.lookup(&policy, "web", "https", &Method::GET, "example.com", "/data", &h),
+            CacheLookup::Miss { .. }
+        ));
+
+        // 304 carrying Cache-Control: max-age=0 must also evict cached entry instead of reusing old TTL
+        assert!(cache.store(
+            &policy,
+            &bk,
+            &h,
+            StatusCode::OK,
+            &resp_h,
+            Bytes::from_static(b"payload")
+        ));
+        let hit2 = match cache.lookup(&policy, "web", "https", &Method::GET, "example.com", "/data", &h) {
+            CacheLookup::Hit { entry, .. } => entry,
+            other => panic!("expected fresh Hit before max-age=0 304, got {other:?}"),
+        };
+        let mut h304_zero = HeaderMap::new();
+        h304_zero.insert(header::CACHE_CONTROL, HeaderValue::from_static("max-age=0"));
+        assert!(cache.revalidate_304(&policy, &bk, &hit2, &h304_zero).is_none());
         assert!(matches!(
             cache.lookup(&policy, "web", "https", &Method::GET, "example.com", "/data", &h),
             CacheLookup::Miss { .. }

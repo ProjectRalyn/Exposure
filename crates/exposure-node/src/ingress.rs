@@ -3837,7 +3837,6 @@ impl IngressServer {
                         attach_ray_id_header(&mut resp, &ray_id);
                         return resp;
                     }
-                    self.cache.record_bypass();
                 }
                 CacheLookup::Stale { base_key, entry } => {
                     // Attach conditional revalidation headers if client didn't send its own
@@ -3864,9 +3863,7 @@ impl IngressServer {
                 CacheLookup::Miss { base_key } => {
                     cache_store_key = Some(base_key);
                 }
-                CacheLookup::Bypass => {
-                    self.cache.record_bypass();
-                }
+                CacheLookup::Bypass => {}
             }
         }
 
@@ -4384,6 +4381,7 @@ impl IngressServer {
                     .map(str::to_string);
                 if cache_policy.enabled {
                     let lookup_h = orig_req_headers.as_ref().unwrap();
+                    let mut cache_handled = false;
                     // Any `304 Not Modified` confirms our stored body is current — refresh the
                     // entry regardless of whether *we* injected the conditional headers or the
                     // client brought its own `If-None-Match`/`If-Modified-Since`. Skipping the
@@ -4391,6 +4389,7 @@ impl IngressServer {
                     // made every subsequent request revalidate the origin again.
                     if resp.status() == StatusCode::NOT_MODIFIED {
                         if let Some((ref base_key, ref stale_entry)) = stale_fallback {
+                            cache_handled = true;
                             if crate::cache::can_revalidate_304(
                                 stale_entry,
                                 lookup_h,
@@ -4457,6 +4456,7 @@ impl IngressServer {
                                     lookup_h,
                                     "STALE",
                                 );
+                                cache_handled = true;
                             }
                         }
                     } else if orig_method == http::Method::GET
@@ -4467,6 +4467,7 @@ impl IngressServer {
                             resp.headers(),
                         )
                     {
+                        cache_handled = true;
                         let base_key = cache_store_key.as_ref().unwrap();
                         match maybe_store_in_cache(
                             &self.cache,
@@ -4502,7 +4503,8 @@ impl IngressServer {
                                 }
                             }
                         }
-                    } else {
+                    }
+                    if !cache_handled {
                         self.cache.record_bypass();
                         resp.headers_mut()
                             .insert(CACHE_STATUS_HEADER, HeaderValue::from_static("BYPASS"));
