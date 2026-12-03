@@ -291,7 +291,7 @@ pub struct PeerConfig {
     pub peer_tag: String,
     /// Target peer's unique Node Tag (used for Hop Table routing).
     pub node_tag: String,
-    /// Expected ed25519 public key (base64) or SHA-256 fingerprint hex.
+    /// Expected ML-DSA-65 public key (base64) or SHA-256 fingerprint hex.
     #[serde(default)]
     pub public_key: Option<String>,
     #[serde(default)]
@@ -1181,6 +1181,22 @@ pub struct IngressListener {
     /// Binds a QUIC UDP listener alongside TCP TLS and advertises `Alt-Svc: h3=":<port>"; ma=86400`.
     #[serde(default)]
     pub http3: bool,
+    /// Enable TLS 1.2 on this listener when `tls: true` (defaults to `false` for post-quantum safety).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls12: Option<bool>,
+    /// Enable TLS 1.3 on this listener when `tls: true` (defaults to `true`, supporting `X25519MLKEM768`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls13: Option<bool>,
+}
+
+impl IngressListener {
+    pub fn effective_tls12(&self) -> bool {
+        self.tls12.unwrap_or(false)
+    }
+
+    pub fn effective_tls13(&self) -> bool {
+        self.tls13.unwrap_or(true)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]

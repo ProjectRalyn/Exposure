@@ -143,6 +143,10 @@ pub fn build_router(state: ApiState) -> Router {
         .route("/api/waf/rules", get(get_waf_rules))
         .route("/api/waf/crs/sync", post(sync_waf_crs))
         .route("/api/security/abuseipdb/test", post(test_abuseipdb_key))
+        .route(
+            "/api/security/abuseipdb/report",
+            post(report_abuse_ip_target),
+        )
         .route("/api/security/ban", post(ban_security_target))
         .route("/api/security/unban", post(unban_security_target))
         .route("/api/security/geoip/status", get(get_geoip_status))
@@ -5402,6 +5406,72 @@ async fn test_abuseipdb_key(
         "total_reports": d["totalReports"].as_u64().unwrap_or(0),
     }))
     .into_response()
+}
+
+#[derive(Deserialize)]
+struct ReportAbuseReq {
+    ip: String,
+    #[serde(default)]
+    reason: Option<String>,
+    /// Attacked host, request method/path and User-Agent copied from the access-log row the
+    /// operator picked. They become the public report's evidence; query strings are stripped
+    /// before the report leaves the node.
+    #[serde(default)]
+    host: Option<String>,
+    #[serde(default)]
+    method: Option<String>,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    user_agent: Option<String>,
+    #[serde(default)]
+    node_tag: Option<String>,
+}
+
+/// `POST /api/security/abuseipdb/report`: file a **manual** AbuseIPDB report for one IP.
+///
+/// The report is executed by the Ingress node that observed the traffic (never by Control), so it
+/// reuses that node's API key, daily report quota and 24h dedupe ledger. The response carries both
+/// `ok` and a machine-readable `outcome` (`sent`, `duplicate`, `disabled`, `quota_exhausted`, …) so
+/// the dashboard can explain exactly why nothing was submitted.
+async fn report_abuse_ip_target(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Json(req): Json<ReportAbuseReq>,
+) -> Response {
+    let actor = match verify_admin_auth(&state, &headers) {
+        Ok(u) => u,
+        Err(r) => return *r,
+    };
+    if let Err(r) = require_active_role(&state) {
+        return *r;
+    }
+    let ip = req.ip.trim();
+    if ip.is_empty() {
+        return json_err(StatusCode::BAD_REQUEST, "ip must not be empty");
+    }
+    let node_tag = req
+        .node_tag
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
+    match state
+        .client
+        .report_abuse_ip(
+            &actor,
+            ip,
+            req.reason.as_deref().unwrap_or(""),
+            req.host.as_deref(),
+            req.method.as_deref(),
+            req.path.as_deref(),
+            req.user_agent.as_deref(),
+            node_tag,
+        )
+        .await
+    {
+        Ok(val) => Json(val).into_response(),
+        Err(e) => json_err(StatusCode::BAD_REQUEST, e.to_string()),
+    }
 }
 
 #[derive(Deserialize)]

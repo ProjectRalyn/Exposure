@@ -41,7 +41,7 @@ fn parse_certified_key_pem(
         .map_err(|e| ExposureError::Crypto(format!("parse private key PEM for {domain}: {e}")))?
         .ok_or_else(|| ExposureError::Crypto(format!("no private key found for {domain}")))?;
 
-    let signing_key = rustls::crypto::ring::sign::any_supported_type(&key)
+    let signing_key = rustls::crypto::aws_lc_rs::sign::any_supported_type(&key)
         .map_err(|e| ExposureError::Crypto(format!("unsupported private key for {domain}: {e}")))?;
 
     let ck = CertifiedKey::new(certs, signing_key);
@@ -98,9 +98,29 @@ impl DynamicCertResolver {
     }
 
     pub fn build_server_config(self: &Arc<Self>) -> Result<Arc<ServerConfig>> {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        self.build_server_config_with_versions(false, true)
+    }
+
+    pub fn build_server_config_with_versions(
+        self: &Arc<Self>,
+        tls12: bool,
+        tls13: bool,
+    ) -> Result<Arc<ServerConfig>> {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let mut versions: Vec<&'static rustls::SupportedProtocolVersion> = Vec::with_capacity(2);
+        if tls13 {
+            versions.push(&rustls::version::TLS13);
+        }
+        if tls12 {
+            versions.push(&rustls::version::TLS12);
+        }
+        if versions.is_empty() {
+            return Err(ExposureError::Config(
+                "at least one TLS version (tls12 or tls13) must be enabled when tls=true".into(),
+            ));
+        }
         let resolver: Arc<dyn ResolvesServerCert> = self.clone();
-        let mut cfg = ServerConfig::builder()
+        let mut cfg = ServerConfig::builder_with_protocol_versions(&versions)
             .with_no_client_auth()
             .with_cert_resolver(resolver);
         cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
@@ -108,7 +128,7 @@ impl DynamicCertResolver {
     }
 
     pub fn build_quic_server_config(self: &Arc<Self>) -> Result<quinn::ServerConfig> {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let resolver: Arc<dyn ResolvesServerCert> = self.clone();
         let mut tls_cfg = ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
             .with_no_client_auth()
@@ -782,5 +802,26 @@ mod tests {
         let sig2 = parse_client_hello_handshake(&ch2, None).unwrap();
         assert_eq!(sig1.extension_count, 3);
         assert_eq!(sig1.fingerprint, sig2.fingerprint);
+    }
+
+    #[test]
+    fn server_config_respects_tls_version_toggles_and_pqc_kx() {
+        let store = DynamicCertResolver::new();
+        let (cert, key) = generate_self_signed_pem("example.com").unwrap();
+        store.load_from_pem("example.com", &cert, &key).unwrap();
+
+        assert!(store.build_server_config_with_versions(false, true).is_ok());
+        assert!(store.build_server_config_with_versions(true, false).is_ok());
+        assert!(store.build_server_config_with_versions(true, true).is_ok());
+        assert!(store.build_server_config_with_versions(false, false).is_err());
+
+        let provider = rustls::crypto::aws_lc_rs::default_provider();
+        assert!(
+            provider
+                .kx_groups
+                .iter()
+                .any(|g| g.name() == rustls::NamedGroup::X25519MLKEM768),
+            "aws-lc-rs provider must include X25519MLKEM768 post-quantum hybrid key exchange"
+        );
     }
 }

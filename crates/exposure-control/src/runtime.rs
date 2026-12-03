@@ -26,7 +26,7 @@ pub struct ControlRuntime {
 }
 
 fn build_control_tls_acceptor(tls: &ControlTlsConfig) -> Result<TlsAcceptor> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let cert_bytes = std::fs::read(&tls.cert_path).map_err(|e| {
         ExposureError::Config(format!("read control TLS cert {}: {e}", tls.cert_path))
     })?;

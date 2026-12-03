@@ -12,9 +12,9 @@ use std::time::{Duration, Instant};
 use dashmap::DashMap;
 use quinn::udp::{RecvMeta, Transmit};
 use quinn::{AsyncUdpSocket, UdpPoller};
-use ring::aead::quic::{AES_128, HeaderProtectionKey};
-use ring::aead::{AES_128_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
-use ring::hkdf::{HKDF_SHA256, KeyType, Prk, Salt};
+use aws_lc_rs::aead::quic::{AES_128, HeaderProtectionKey};
+use aws_lc_rs::aead::{AES_128_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
+use aws_lc_rs::hkdf::{HKDF_SHA256, KeyType, Prk, Salt};
 
 use crate::tls::{ClientHelloSignal, QuicInitialMeta, parse_client_hello_handshake};
 
@@ -549,7 +549,7 @@ impl AsyncUdpSocket for QuicSniffUdpSocket {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ring::aead::LessSafeKey;
+    use aws_lc_rs::aead::LessSafeKey;
 
     fn encode_varint(v: u64, out: &mut Vec<u8>) {
         if v < 64 {

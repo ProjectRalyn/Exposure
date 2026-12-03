@@ -2371,10 +2371,10 @@ fn build_backend_tls_client_config(
     ca_cert_path: Option<&str>,
     offer_h2: bool,
 ) -> std::result::Result<ClientConfig, String> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     let mut cfg = if insecure_skip_verify {
-        let algos = rustls::crypto::ring::default_provider().signature_verification_algorithms;
+        let algos = rustls::crypto::aws_lc_rs::default_provider().signature_verification_algorithms;
         ClientConfig::builder()
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(InsecureBackendCertVerifier { algos }))

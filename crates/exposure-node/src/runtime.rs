@@ -18,9 +18,9 @@ use exposure_core::crypto::{
 use exposure_core::protocol::{
     DiscoveryNeighbor, DnsManageOp, DnsProviderCapabilities, DnsSyncRecordSpec, NodeStatusSnapshot,
     PreflightCheckItem, PreflightReport, SpecialFrame, SpecialPayload, StreamKind,
-    ban_req_signing_bytes, cert_bundle_signing_bytes, dial_enroll_req_signing_bytes,
-    discovery_resp_signing_bytes, dns_manage_req_signing_bytes, dns_sync_req_signing_bytes,
-    geoip_sync_req_signing_bytes, pull_telemetry_req_signing_bytes,
+    abuse_report_req_signing_bytes, ban_req_signing_bytes, cert_bundle_signing_bytes,
+    dial_enroll_req_signing_bytes, discovery_resp_signing_bytes, dns_manage_req_signing_bytes,
+    dns_sync_req_signing_bytes, geoip_sync_req_signing_bytes, pull_telemetry_req_signing_bytes,
     query_maintainer_req_signing_bytes, reconnect_req_signing_bytes, unban_req_signing_bytes,
 };
 use exposure_core::routing::is_public_routable_ip;
@@ -107,6 +107,61 @@ fn load_persisted_certs_from_dir(cert_resolver: &DynamicCertResolver, dir: &Path
                 warn!(domain = %domain, error = %e, "failed reading persisted TLS cert on startup");
             }
         }
+    }
+}
+
+/// Map an AbuseIPDB report outcome onto the wire response: `(ok, outcome token, operator detail)`.
+fn abuse_report_outcome(
+    outcome: crate::abuseipdb::ReportOutcome,
+) -> (bool, String, Option<String>) {
+    use crate::abuseipdb::ReportOutcome as O;
+    match outcome {
+        O::Sent => (true, "sent".to_string(), None),
+        O::Disabled => (
+            false,
+            "disabled".to_string(),
+            Some("AbuseIPDB reporting is not enabled (or has no API key) on this node".into()),
+        ),
+        O::NotPublicIp => (
+            false,
+            "not_public_ip".to_string(),
+            Some("the address is private, loopback or CGNAT and cannot be reported".into()),
+        ),
+        O::BelowOffenseLevel => (
+            false,
+            "below_offense_level".to_string(),
+            Some("offense level is below the configured report threshold".into()),
+        ),
+        O::Duplicate => (
+            false,
+            "duplicate".to_string(),
+            Some("this node already reported the same IP within the last 24h".into()),
+        ),
+        O::QuotaExhausted => (
+            false,
+            "quota_exhausted".to_string(),
+            Some("this node exhausted its daily AbuseIPDB report quota".into()),
+        ),
+        O::Backoff => (
+            false,
+            "backoff".to_string(),
+            Some("AbuseIPDB reporting is cooling down after a recent failure; retry later".into()),
+        ),
+        O::RateLimited => (
+            false,
+            "rate_limited".to_string(),
+            Some("AbuseIPDB returned 429 (daily cap or one report per IP per 15 minutes)".into()),
+        ),
+        O::Rejected(code) => (
+            false,
+            "rejected".to_string(),
+            Some(format!("AbuseIPDB rejected the report (HTTP {code})")),
+        ),
+        O::Failed => (
+            false,
+            "failed".to_string(),
+            Some("transport error or AbuseIPDB 5xx; the report was not filed".into()),
+        ),
     }
 }
 
@@ -940,6 +995,40 @@ impl NodeRuntime {
                     )
                 }
             }
+            SpecialPayload::AbuseReportReq {
+                request_id,
+                issued_at,
+                expires_at,
+                target_node_tag,
+                ip,
+                reason,
+                host,
+                method,
+                path,
+                user_agent,
+                control_signature,
+            } => {
+                if !incoming.authenticated {
+                    None
+                } else {
+                    Some(
+                        self.handle_abuse_report_req(
+                            request_id,
+                            issued_at,
+                            expires_at,
+                            target_node_tag,
+                            ip,
+                            reason,
+                            host,
+                            method,
+                            path,
+                            user_agent,
+                            control_signature,
+                        )
+                        .await,
+                    )
+                }
+            }
             SpecialPayload::ReconnectReq {
                 request_id,
                 issued_at,
@@ -1481,6 +1570,113 @@ impl NodeRuntime {
                 ban: None,
                 error: Some(err),
             },
+        }
+    }
+
+    /// Operator-triggered AbuseIPDB report (`POST /api/security/abuseipdb/report`).
+    ///
+    /// The node — never the Control plane — talks to AbuseIPDB, so a manual report shares the API
+    /// key, daily quota and 24h dedupe ledger of the automatic honeypot path.
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_abuse_report_req(
+        &self,
+        request_id: String,
+        issued_at: i64,
+        expires_at: i64,
+        target_node_tag: String,
+        ip: String,
+        reason: String,
+        host: Option<String>,
+        method: Option<String>,
+        path: Option<String>,
+        user_agent: Option<String>,
+        control_signature: String,
+    ) -> SpecialPayload {
+        let signing = abuse_report_req_signing_bytes(
+            &request_id,
+            issued_at,
+            expires_at,
+            &target_node_tag,
+            &ip,
+            &reason,
+            host.as_deref(),
+            method.as_deref(),
+            path.as_deref(),
+            user_agent.as_deref(),
+        );
+        if let Err(err) = self
+            .verify_control_signed_cmd(
+                "AbuseReportReq",
+                &request_id,
+                issued_at,
+                expires_at,
+                &target_node_tag,
+                &signing,
+                &control_signature,
+            )
+            .await
+        {
+            return SpecialPayload::AbuseReportResp {
+                request_id,
+                node_tag: self.node_tag(),
+                ok: false,
+                outcome: "rejected_cmd".into(),
+                detail: None,
+                error: Some(err),
+            };
+        }
+        let Ok(addr) = ip.trim().parse::<IpAddr>() else {
+            return SpecialPayload::AbuseReportResp {
+                request_id,
+                node_tag: self.node_tag(),
+                ok: false,
+                outcome: "invalid_ip".into(),
+                detail: None,
+                error: Some(format!("invalid IP address '{ip}'")),
+            };
+        };
+        let reason: String = reason
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(160)
+            .collect();
+        let outcome = self
+            .ingress
+            .report_abuse_manual(
+                addr,
+                &reason,
+                host.as_deref(),
+                method.as_deref(),
+                path.as_deref(),
+                user_agent.as_deref(),
+            )
+            .await;
+        let (ok, outcome, detail) = abuse_report_outcome(outcome);
+        if ok {
+            info!(
+                node = %self.node_tag(),
+                ip = %addr,
+                host = host.as_deref().unwrap_or("-"),
+                method = method.as_deref().unwrap_or("-"),
+                path = path.as_deref().unwrap_or("-"),
+                "filed operator-requested AbuseIPDB report"
+            );
+        } else {
+            warn!(
+                node = %self.node_tag(),
+                ip = %addr,
+                outcome = %outcome,
+                detail = detail.as_deref().unwrap_or("-"),
+                "operator-requested AbuseIPDB report was not submitted"
+            );
+        }
+        SpecialPayload::AbuseReportResp {
+            request_id,
+            node_tag: self.node_tag(),
+            ok,
+            outcome,
+            detail,
+            error: None,
         }
     }
 

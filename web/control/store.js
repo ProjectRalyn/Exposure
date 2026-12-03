@@ -698,6 +698,8 @@ export function normalizeNode(n) {
         tls: Boolean(l.tls),
         redirect_https: Boolean(l.redirect_https),
         http3: Boolean(l.http3),
+        tls12: l.tls12 === undefined || l.tls12 === null ? false : Boolean(l.tls12),
+        tls13: l.tls13 === undefined || l.tls13 === null ? true : Boolean(l.tls13),
       }))
     : [];
   out.ingress.rules = Array.isArray(out.ingress.rules)

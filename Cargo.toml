@@ -9,7 +9,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.4"
+version = "0.1.5"
 edition = "2024"
 authors = ["ProjectRalyn <ralyn@d2lib.com>"]
 license = "MIT"
@@ -27,13 +27,13 @@ async-trait = "0.1"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 # Build-script only: pre-compresses embedded web assets into `.br` variants.
 brotli = "7"
+aws-lc-rs = "1"
 axum = { version = "0.8", features = ["macros"] }
 base64 = "0.22"
 bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
 dashmap = "6"
-ed25519-dalek = { version = "2", features = ["rand_core"] }
 futures = "0.3"
 h3 = "0.0.8"
 h3-quinn = "0.0.10"
@@ -44,16 +44,15 @@ http-body-util = "0.1"
 hyper = { version = "1", features = ["full"] }
 hyper-util = { version = "0.1", features = ["full"] }
 ipnet = { version = "2", features = ["serde"] }
-quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
 rand = "0.8"
 rcgen = "0.13"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
-ring = "0.17"
 rusqlite = { version = "0.32", features = ["bundled"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12", "logging"] }
 rustls-pemfile = "2"
-rustls-webpki = { version = "0.103", default-features = false, features = ["ring", "std"] }
+rustls-webpki = { version = "0.103", default-features = false, features = ["aws-lc-rs", "std"] }
 webpki-roots = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

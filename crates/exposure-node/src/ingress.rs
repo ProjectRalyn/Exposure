@@ -297,6 +297,27 @@ struct MeshPoolKey {
     qos_class: u8,
 }
 
+/// Method + path of the request that triggered an offense.
+///
+/// Borrowed into the fire-and-forget AbuseIPDB report so its comment can name the URL that was
+/// attacked. The query string is deliberately not part of it — it routinely carries tokens,
+/// emails or session IDs, and AbuseIPDB reports are public and permanent.
+#[derive(Clone, Copy)]
+pub(crate) struct OffenseRequest<'a> {
+    pub method: &'a str,
+    pub path: &'a str,
+}
+
+/// Trim an evidence field and drop it when empty; length bounds are applied when the comment is
+/// assembled, so this only keeps obviously oversized values (e.g. absurd UA strings) out of the
+/// report task.
+pub(crate) fn clean_evidence(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(|v| v.chars().take(512).collect())
+}
+
 #[inline]
 fn is_local_mesh_peer(next_peer: &str, node_tag: &str) -> bool {
     next_peer == node_tag || next_peer.eq_ignore_ascii_case("local")
@@ -306,6 +327,18 @@ fn is_local_mesh_peer(next_peer: &str, node_tag: &str) -> bool {
 /// Guard antibot scoring, WAF/Geo policies, and auto-ban fingerprint matching. When none of those
 /// are configured (plain reverse proxy / cache node), skip the `MSG_PEEK` poll loop entirely so
 /// every TLS connection avoids an extra syscall and the bounded slow-client poll budget.
+fn listener_key(l: &IngressListener) -> String {
+    format!(
+        "{}|{}|{}|{}|{}|{}",
+        l.listen_addr,
+        l.tls,
+        l.redirect_https,
+        l.http3,
+        l.effective_tls12(),
+        l.effective_tls13()
+    )
+}
+
 fn needs_client_hello_fp(cfg: &IngressConfig) -> bool {
     let guards_need = cfg.guards.values().any(|g| {
         g.antibot != AntibotMode::Off
@@ -556,7 +589,7 @@ impl IngressServer {
         // so quick port re-binds on hot reload do not race into EADDRINUSE.
         let desired_keys: HashSet<String> = desired_listeners
             .iter()
-            .map(|l| format!("{}|{}|{}|{}", l.listen_addr, l.tls, l.redirect_https, l.http3))
+            .map(listener_key)
             .collect();
         let existing_keys: Vec<String> = self
             .started_listeners
@@ -584,7 +617,7 @@ impl IngressServer {
 
         // Start newly added listeners
         for l in desired_listeners {
-            let key = format!("{}|{}|{}|{}", l.listen_addr, l.tls, l.redirect_https, l.http3);
+            let key = listener_key(&l);
             if !self.started_listeners.contains_key(&key) {
                 if let Err(e) = self.start_listener(l.clone()).await {
                     warn!(addr = %l.listen_addr, error = %e, "failed to start newly added ingress listener on hot reload");
@@ -598,16 +631,13 @@ impl IngressServer {
         self: &Arc<Self>,
         listener_cfg: IngressListener,
     ) -> Result<SocketAddr> {
-        let key = format!(
-            "{}|{}|{}|{}",
-            listener_cfg.listen_addr, listener_cfg.tls, listener_cfg.redirect_https, listener_cfg.http3
-        );
+        let key = listener_key(&listener_cfg);
         let tcp_listener = TcpListener::bind(&listener_cfg.listen_addr).await?;
         let bound = tcp_listener.local_addr()?;
 
         let mut alt_svc_hdr: Option<HeaderValue> = None;
         let mut h3_started: Option<(JoinHandle<()>, quinn::Endpoint)> = None;
-        if listener_cfg.tls && listener_cfg.http3 {
+        if listener_cfg.tls && listener_cfg.http3 && listener_cfg.effective_tls13() {
             let quic_cfg = self.cert_resolver.build_quic_server_config()?;
             let fp_cache = QuicInitialFpCache::new_with_flag(Arc::clone(&self.tls_signal_needed));
             let std_udp = std::net::UdpSocket::bind(bound).map_err(|e| {
@@ -645,11 +675,11 @@ impl IngressServer {
                 this_h3.serve_h3_endpoint(ep_loop, fp_cache).await;
             });
             h3_started = Some((h3_handle, endpoint));
-        } else if listener_cfg.http3 && !listener_cfg.tls {
+        } else if listener_cfg.http3 && (!listener_cfg.tls || !listener_cfg.effective_tls13()) {
             warn!(
                 node = %self.node_tag,
                 addr = %bound,
-                "ingress listener configured http3=true without tls=true; HTTP/3 requires TLS 1.3 and was skipped"
+                "ingress listener configured http3=true without tls=true and tls13=true; HTTP/3 requires TLS 1.3 and was skipped"
             );
         }
 
@@ -657,12 +687,17 @@ impl IngressServer {
             node = %self.node_tag,
             addr = %bound,
             tls = listener_cfg.tls,
+            tls12 = listener_cfg.tls && listener_cfg.effective_tls12(),
+            tls13 = listener_cfg.tls && listener_cfg.effective_tls13(),
             http3 = h3_started.is_some(),
             "ingress L7 listener started"
         );
 
         let tls_acceptor = if listener_cfg.tls {
-            let server_cfg = self.cert_resolver.build_server_config()?;
+            let server_cfg = self.cert_resolver.build_server_config_with_versions(
+                listener_cfg.effective_tls12(),
+                listener_cfg.effective_tls13(),
+            )?;
             Some(TlsAcceptor::from(server_cfg))
         } else {
             None
@@ -1138,6 +1173,7 @@ impl IngressServer {
         kind: OffenseKind,
         reason: &str,
         payload_hash: Option<u64>,
+        req: Option<OffenseRequest<'_>>,
     ) {
         let mut out = self.auto_ban.record_offense(OffenseContext {
             client_ip,
@@ -1201,7 +1237,14 @@ impl IngressServer {
             && kind.is_honeypot_confirmed()
             && self.abuseipdb.is_report_active()
         {
-            self.spawn_abuse_report(client_ip, reason, out.offense_level, out.ban_ttl_secs);
+            self.spawn_abuse_report(
+                client_ip,
+                reason,
+                out.offense_level,
+                Some(host),
+                Some(ua_str),
+                req,
+            );
         }
     }
 
@@ -1211,7 +1254,9 @@ impl IngressServer {
         client_ip: IpAddr,
         reason: &str,
         offense_level: u8,
-        ban_ttl_secs: u64,
+        host: Option<&str>,
+        user_agent: Option<&str>,
+        req: Option<OffenseRequest<'_>>,
     ) {
         // Belt-and-braces: exempt clients are never banned, so this should already be
         // unreachable, but never publish an exempt address even if that invariant changes.
@@ -1223,7 +1268,11 @@ impl IngressServer {
             ip: client_ip,
             reason: reason.to_string(),
             offense_level,
-            ban_ttl_secs,
+            host: clean_evidence(host),
+            method: req.map(|r| r.method.to_string()),
+            path: req.map(|r| r.path.to_string()),
+            user_agent: clean_evidence(user_agent),
+            manual: false,
         };
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
@@ -1237,6 +1286,36 @@ impl IngressServer {
                 }
             }
         });
+    }
+
+    /// Operator-initiated AbuseIPDB report (dashboard "Ban + Report").
+    ///
+    /// Runs inside the node so a manual report shares the automatic path's API key, daily quota
+    /// and 24h dedupe ledger. The `manual` flag bypasses `report_min_offense_level` — an explicit
+    /// human decision outranks the heuristic escalation gate — and changes the published comment
+    /// to state that an operator filed it. The evidence arguments carry the request line the
+    /// operator picked from the access log: only host / method / path / UA are published, and
+    /// query strings are stripped by the comment builder.
+    pub(crate) async fn report_abuse_manual(
+        &self,
+        client_ip: IpAddr,
+        reason: &str,
+        host: Option<&str>,
+        method: Option<&str>,
+        path: Option<&str>,
+        user_agent: Option<&str>,
+    ) -> ReportOutcome {
+        let facts = AbuseReportFacts {
+            ip: client_ip,
+            reason: reason.to_string(),
+            offense_level: 1,
+            host: clean_evidence(host),
+            method: clean_evidence(method),
+            path: clean_evidence(path),
+            user_agent: clean_evidence(user_agent),
+            manual: true,
+        };
+        self.abuseipdb.report(facts).await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1286,6 +1365,10 @@ impl IngressServer {
                 OffenseKind::VerifiedExploit,
                 "evilpot:canary_flood",
                 None,
+                Some(OffenseRequest {
+                    method: method_str,
+                    path,
+                }),
             )
             .await;
             return Some(
@@ -1351,6 +1434,10 @@ impl IngressServer {
             OffenseKind::VerifiedExploit,
             "evilpot:verified_exploit:canary",
             None,
+            Some(OffenseRequest {
+                method: method_str,
+                path,
+            }),
         )
         .await;
         let resp_status = outcome.response.status().as_u16();
@@ -1436,6 +1523,8 @@ impl IngressServer {
             node_tag: self.node_tag.clone(),
             service_tag: service_tag.to_string(),
             host: host.to_string(),
+            method: method_str.to_string(),
+            path: path.to_string(),
             ban_file: self.bans_file_path(),
             client_ip,
             tls_ja3: tls_signal.and_then(|s| s.fingerprint.clone()),
@@ -1515,6 +1604,10 @@ impl IngressServer {
                     OffenseKind::PayloadSwitchAfterDecoy { switches },
                     &reason,
                     Some(payload_sig),
+                    Some(OffenseRequest {
+                        method: method_str,
+                        path,
+                    }),
                 )
                 .await;
             }
@@ -1587,6 +1680,10 @@ impl IngressServer {
                 OffenseKind::EvilpotFlood,
                 &reason,
                 None,
+                Some(OffenseRequest {
+                    method: method_str,
+                    path,
+                }),
             )
             .await;
             self.logger
@@ -1753,6 +1850,10 @@ impl IngressServer {
             offense_kind,
             &ban_reason,
             offense_payload_hash,
+            Some(OffenseRequest {
+                method: method_str,
+                path,
+            }),
         )
         .await;
         let resp_status = outcome.response.status().as_u16();
@@ -1822,6 +1923,8 @@ impl IngressServer {
                 node_tag: self.node_tag.clone(),
                 service_tag: service_tag.to_string(),
                 host: host.to_string(),
+                method: method_str.to_string(),
+                path: path.to_string(),
                 ban_file: self.bans_file_path(),
                 client_ip,
                 tls_ja3: log_ctx.tls_ja3.map(str::to_string),
@@ -2254,6 +2357,10 @@ impl IngressServer {
                     OffenseKind::HeadlessOrVerifyAbuse,
                     "guard:pow_verify_rejected",
                     None,
+                    Some(OffenseRequest {
+                        method: &method_str,
+                        path: &path,
+                    }),
                 )
                 .await;
             }
@@ -2275,6 +2382,10 @@ impl IngressServer {
                         OffenseKind::HeadlessOrVerifyAbuse,
                         "guard:headless_fp_detected",
                         None,
+                        Some(OffenseRequest {
+                            method: &method_str,
+                            path: &path,
+                        }),
                     )
                     .await;
                 }
@@ -3160,6 +3271,10 @@ impl IngressServer {
                                 offense_kind,
                                 &reason,
                                 Some(payload_sig),
+                                Some(OffenseRequest {
+                                    method: &method_str,
+                                    path: &path,
+                                }),
                             )
                             .await;
                             self.logger
@@ -3281,6 +3396,10 @@ impl IngressServer {
                             OffenseKind::HeadlessOrVerifyAbuse,
                             "guard:headless_blocked",
                             None,
+                            Some(OffenseRequest {
+                                method: &method_str,
+                                path: &path,
+                            }),
                         )
                         .await;
                     }
@@ -5517,6 +5636,8 @@ mod tests {
                 tls: false,
                 redirect_https: false,
                 http3: false,
+                tls12: None,
+                tls13: None,
             })
             .await
             .unwrap();
@@ -5661,6 +5782,8 @@ mod tests {
                 tls: false,
                 redirect_https: false,
                 http3: false,
+                tls12: None,
+                tls13: None,
             })
             .await
             .unwrap();
@@ -5848,6 +5971,8 @@ mod tests {
                 tls: false,
                 redirect_https: false,
                 http3: false,
+                tls12: None,
+                tls13: None,
             })
             .await
             .unwrap();
@@ -7194,7 +7319,7 @@ mod tests {
             }
         }
 
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
         // 1. Local HTTP/1.1 echo backend
         let backend_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -7343,6 +7468,8 @@ mod tests {
                 tls: true,
                 redirect_https: false,
                 http3: true,
+                tls12: None,
+                tls13: None,
             })
             .await
             .unwrap();
@@ -7536,7 +7663,7 @@ mod tests {
             }
         }
 
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
         let backend_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let backend_addr = backend_listener.local_addr().unwrap();
@@ -7655,6 +7782,8 @@ mod tests {
                 tls: true,
                 redirect_https: false,
                 http3: true,
+                tls12: None,
+                tls13: None,
             })
             .await
             .unwrap();

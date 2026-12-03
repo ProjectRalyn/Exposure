@@ -12,6 +12,7 @@ import {
   themeColors,
 } from "../charts.js";
 import { t } from "../i18n.js";
+import { abuseReportState, defaultBanReason, openBanIpDialog } from "../banip.js";
 import {
   createViewShell,
   el,
@@ -214,6 +215,47 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
       if (range && typeof range.applyTo === "function") range.applyTo(qs);
     }
     return qs;
+  }
+
+  /**
+   * Ingress node that can enforce a ban for this record, or `null` for "every ingress node".
+   * Log rows exist for egress hops too, and those tags are not valid ban targets.
+   */
+  function banNodeTag(record) {
+    const tag = String(record?.node_tag || "").trim();
+    if (!tag) return null;
+    const role = String(record?.role || "").toLowerCase();
+    if (role && role !== "ingress") return null;
+    const roles = store?.spec?.nodes?.[tag]?.roles;
+    if (roles && roles.ingress === false) return null;
+    return tag;
+  }
+
+  /** Open the ban (+ optional AbuseIPDB report) dialog for one access-log record. */
+  function banIpFromRecord(r, extraReason = "") {
+    const ip = String(r?.raw_ip || "").trim();
+    if (!ip) {
+      showToast(t("This record has no client IP (HMAC-only)"), true);
+      return;
+    }
+    openBanIpDialog({
+      api,
+      store,
+      ip,
+      nodeTag: banNodeTag(r),
+      reason: defaultBanReason(r, extraReason),
+      context: `${r.method || "GET"} ${r.path || "/"} → ${r.status || 0}`,
+      // Only these four become the AbuseIPDB comment; `path` never carries the query string.
+      evidence: {
+        host: r.host || "",
+        method: r.method || "",
+        path: r.path || "",
+        user_agent: r.user_agent || "",
+      },
+      onDone: () => {
+        refreshBans().catch(() => {});
+      },
+    });
   }
 
   let loggingSubTab = "access"; // access | evilpot | visitors | alerts | audit
@@ -531,7 +573,7 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
       height: 260,
       unit: active.unit,
       series: active.series,
-      logScale: active.log === true,
+      logScale: true,
     });
 
     const svcsList = data.service_breakdown || [];
@@ -794,6 +836,9 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
     const netMs = modalBackendMs != null && isIngressHop ? Math.max(0, modalTotalMs - modalBackendMs) : isIngressHop ? modalTotalMs : null;
     const backendMs = modalBackendMs;
     const ipKey = r.raw_ip || r.ip_hmac || "";
+    // Banning needs the real address; a record logged with HMAC-only never exposes it.
+    const banIp = String(r.raw_ip || "").trim();
+    const reportReady = abuseReportState(store, banNodeTag(r)).ready;
 
     const drawer = openDrawer({
       title: `${r.method || "HTTP"} ${r.path || "/"} (${r.status || 0})`,
@@ -828,6 +873,7 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
         <div class="fp-ua-box">${esc(r.user_agent || "(empty User-Agent)")}</div>
         ${r.error ? `<div class="fp-ua-box" style="color:${(Number(r.status) || 0) >= 500 ? "var(--danger)" : "var(--warn)"};">${(Number(r.status) || 0) >= 500 ? "Error" : "Reason"}: ${esc(r.error)}</div>` : ""}`,
       footerHtml: `
+        ${banIp ? `<button type="button" id="dr-log-ban" class="btn sm danger">${esc(reportReady ? t("Ban + Report IP…") : t("Ban IP…"))}</button>` : ""}
         ${ipKey ? `<button type="button" id="dr-log-ip" class="btn sm ghost">${esc(t("Filter this IP"))}</button>` : ""}
         ${ipKey ? `<button type="button" id="dr-log-fp" class="btn sm ghost">${esc(t("Inspect Visitor & Fingerprints →"))}</button>` : ""}
         ${r.ray_id ? `<button type="button" id="dr-log-ray" class="btn sm ghost">${esc(t("Filter Ray ID"))}</button>` : ""}
@@ -836,6 +882,10 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
     });
     if (!drawer) return;
     el("dr-log-close")?.addEventListener("click", () => drawer.close());
+    el("dr-log-ban")?.addEventListener("click", () => {
+      drawer.close();
+      banIpFromRecord(r);
+    });
     el("dr-log-ip")?.addEventListener("click", () => {
       logFilters.ip = ipKey;
       logFilters.offset = 0;
@@ -949,6 +999,7 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
                     <th>${esc(t("Client"))}</th>
                     <th>${esc(t("Route"))}</th>
                     <th>${esc(t("Latency / Size"))}</th>
+                    <th class="log-col-actions">${esc(t("Actions"))}</th>
                   </tr>
                 </thead>
                 <tbody id="log-items-tbody"></tbody>
@@ -1091,7 +1142,7 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
     patchText(el("log-items-title"), `${t("HTTP Access & URL Logs")} (${totalMatched})`);
     reconcileList(el("log-items-tbody"), items, {
       getKey: (r, idx) => `${r.ray_id || ""}:${r.timestamp_ms || 0}:${r.node_tag || ""}:${idx}`,
-      emptyHtml: `<tr><td colspan="7" class="muted">${esc(t("No access logs match current filters."))}</td></tr>`,
+      emptyHtml: `<tr><td colspan="8" class="muted">${esc(t("No access logs match current filters."))}</td></tr>`,
       create: () => {
         const tr = document.createElement("tr");
         tr.className = "fp-table-row";
@@ -1121,9 +1172,18 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
             <div><strong data-lg-lat></strong></div>
             <div class="muted-sm" data-lg-lat-sub></div>
             <div class="muted-sm" data-lg-bytes></div>
+          </td>
+          <td class="log-col-actions">
+            <button type="button" class="btn sm ghost icon-only log-ban-btn" data-lg-ban>
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><line x1="5.6" y1="5.6" x2="18.4" y2="18.4"/></svg>
+            </button>
           </td>`;
         tr.addEventListener("click", () => {
           if (tr._logRec) openAccessLogDrawer(tr._logRec);
+        });
+        tr.querySelector("[data-lg-ban]")?.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          if (tr._logRec) banIpFromRecord(tr._logRec);
         });
         return tr;
       },
@@ -1191,6 +1251,18 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
           isIngressHop ? `net ${(netMs ?? 0).toFixed(1)} ms${backendMs != null ? ` · backend ${backendMs.toFixed(1)} ms` : ""}` : "backend only"
         );
         patchText(tr.querySelector("[data-lg-bytes]"), `${formatBytes(r.bytes_in || 0)} / ${formatBytes(r.bytes_out || 0)}`);
+
+        const banBtn = tr.querySelector("[data-lg-ban]");
+        const hasIp = Boolean(String(r.raw_ip || "").trim());
+        patchAttr(banBtn, "disabled", hasIp ? null : "disabled");
+        patchAttr(
+          banBtn,
+          "title",
+          hasIp
+            ? t("Ban this IP (and optionally report it to AbuseIPDB)")
+            : t("No raw client IP on this record (HMAC-only)")
+        );
+        patchAttr(banBtn, "aria-label", hasIp ? t("Ban this IP") : t("No raw client IP"));
       },
     });
     updatePaginationBar("log", { total: totalMatched, offset: logFilters.offset, limit: logFilters.limit });
@@ -1281,11 +1353,26 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
             : ""
         }`,
       footerHtml: `
+        ${obs.client_ip ? `<button type="button" id="dr-fp-ban" class="btn sm danger">${esc(abuseReportState(store, banNodeTag(obs)).ready ? t("Ban + Report IP…") : t("Ban IP…"))}</button>` : ""}
         ${ipKey ? `<button type="button" id="dr-fp-logs" class="btn sm ghost">${esc(t("View Access Logs for this IP →"))}</button>` : ""}
         <button type="button" id="dr-fp-close" class="btn sm primary">${esc(t("Close"))}</button>`,
     });
     if (!drawer) return;
     el("dr-fp-close")?.addEventListener("click", () => drawer.close());
+    el("dr-fp-ban")?.addEventListener("click", () => {
+      drawer.close();
+      banIpFromRecord(
+        {
+          raw_ip: obs.client_ip,
+          node_tag: obs.node_tag,
+          host: obs.host,
+          user_agent: obs.user_agent,
+          action: "manual",
+          block_reason: `visitor fp: ${obs.fp_hash || "-"}`,
+        },
+        "visitor profile"
+      );
+    });
     el("dr-fp-logs")?.addEventListener("click", () => {
       loggingSubTab = "access";
       logFilters = { ...defaultLogFilters(), ip: ipKey };

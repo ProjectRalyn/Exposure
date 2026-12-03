@@ -7,8 +7,8 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use exposure_core::crypto::write_secret_file_atomic;
 use exposure_core::error::{ExposureError, Result};
 use reqwest::Client;
-use ring::rand::SystemRandom;
-use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
+use aws_lc_rs::rand::SystemRandom;
+use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -69,18 +69,18 @@ fn load_or_create_account_key(storage_dir: &str, rng: &SystemRandom) -> Result<E
         let key_path = dir.join("acme_account.p256.pk8");
         if key_path.exists() {
             let bytes = std::fs::read(&key_path)?;
-            return EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &bytes, rng)
+            return EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &bytes)
                 .map_err(|e| ExposureError::Crypto(format!("load ACME account key: {e}")));
         }
         let doc = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, rng)
             .map_err(|e| ExposureError::Crypto(format!("generate ACME account key: {e}")))?;
         write_secret_file_atomic(&key_path, doc.as_ref())?;
-        return EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, doc.as_ref(), rng)
+        return EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, doc.as_ref())
             .map_err(|e| ExposureError::Crypto(format!("parse ACME account key: {e}")));
     }
     let doc = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, rng)
         .map_err(|e| ExposureError::Crypto(format!("generate ACME account key: {e}")))?;
-    EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, doc.as_ref(), rng)
+    EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, doc.as_ref())
         .map_err(|e| ExposureError::Crypto(format!("parse ACME account key: {e}")))
 }
 

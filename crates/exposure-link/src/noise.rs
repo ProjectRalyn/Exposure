@@ -2,20 +2,36 @@ use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
+use aws_lc_rs::kem::{Ciphertext, DecapsulationKey, EncapsulationKey, ML_KEM_768};
 use bytes::{Buf, BytesMut};
 use exposure_core::{ExposureError, Result};
+use sha2::{Digest, Sha256};
 use snow::{Builder, TransportState};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
-const NOISE_PATTERN: &str = "Noise_XX_25519_ChaChaPoly_BLAKE2s";
+const NOISE_PATTERN: &str = "Noise_XXpsk0_25519_ChaChaPoly_BLAKE2s";
 const MAX_NOISE_PAYLOAD: usize = 65000;
 const MAX_NOISE_FRAME: usize = 65535;
-/// Empty-payload Noise_XX_25519_ChaChaPoly_BLAKE2s handshake messages are 32, 96, and 64 bytes.
+/// ML-KEM-768 encapsulation key is 1184 bytes, ciphertext is 1088 bytes.
+const MAX_KEM_FRAME_BYTES: usize = 2048;
+/// Empty-payload Noise_XXpsk0_25519_ChaChaPoly_BLAKE2s handshake messages are 48, 96, and 64 bytes.
 const MAX_HANDSHAKE_MSG_BYTES: usize = 256;
 
-/// Encrypted Noise stream wrapping an arbitrary async byte stream.
-/// Provides confidentiality, integrity, monotonic-nonce replay protection,
-/// and exposes the Noise handshake hash `h` for upper-layer Ed25519 channel binding.
+fn derive_pq_psk(ek: &[u8], ct: &[u8], ss: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"exposure-pq-noise-psk-v1:");
+    hasher.update(&(ek.len() as u32).to_be_bytes());
+    hasher.update(ek);
+    hasher.update(&(ct.len() as u32).to_be_bytes());
+    hasher.update(ct);
+    hasher.update(&(ss.len() as u32).to_be_bytes());
+    hasher.update(ss);
+    hasher.finalize().into()
+}
+
+/// Encrypted hybrid post-quantum Noise stream (ML-KEM-768 + X25519) wrapping an arbitrary async byte stream.
+/// Provides post-quantum + classical forward-secret confidentiality, integrity, monotonic-nonce replay protection,
+/// and exposes the Noise handshake hash `h` for upper-layer ML-DSA-65 channel binding.
 pub struct NoiseStream<S> {
     inner: S,
     state: TransportState,
@@ -32,12 +48,29 @@ pub struct NoiseStream<S> {
 
 impl<S: AsyncRead + AsyncWrite + Unpin> NoiseStream<S> {
     pub async fn handshake_initiator(mut inner: S) -> Result<Self> {
+        let dk = DecapsulationKey::generate(&ML_KEM_768)
+            .map_err(|_| ExposureError::Crypto("ML-KEM-768 keygen failed".into()))?;
+        let ek = dk
+            .encapsulation_key()
+            .map_err(|_| ExposureError::Crypto("ML-KEM-768 encapsulation key failed".into()))?;
+        let ek_bytes = ek
+            .key_bytes()
+            .map_err(|_| ExposureError::Crypto("ML-KEM-768 key_bytes failed".into()))?;
+        write_hs_frame(&mut inner, ek_bytes.as_ref()).await?;
+
+        let ct_bytes = read_hs_frame_bounded(&mut inner, MAX_KEM_FRAME_BYTES).await?;
+        let ss = dk
+            .decapsulate(Ciphertext::from(&ct_bytes[..]))
+            .map_err(|_| ExposureError::Crypto("ML-KEM-768 decapsulation failed".into()))?;
+        let psk = derive_pq_psk(ek_bytes.as_ref(), &ct_bytes, ss.as_ref());
+
         let builder = Builder::new(NOISE_PATTERN.parse().unwrap());
         let kp = builder
             .generate_keypair()
             .map_err(|e| ExposureError::Crypto(format!("noise keypair: {e}")))?;
         let mut hs = builder
             .local_private_key(&kp.private)
+            .psk(0, &psk)
             .build_initiator()
             .map_err(|e| ExposureError::Crypto(format!("noise initiator: {e}")))?;
 
@@ -50,7 +83,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> NoiseStream<S> {
         write_hs_frame(&mut inner, &buf[..n]).await?;
 
         // <- e, ee, s, es
-        let msg2 = read_hs_frame(&mut inner).await?;
+        let msg2 = read_hs_frame_bounded(&mut inner, MAX_HANDSHAKE_MSG_BYTES).await?;
         hs.read_message(&msg2, &mut buf)
             .map_err(|e| ExposureError::Crypto(format!("noise msg2 read: {e}")))?;
 
@@ -68,19 +101,29 @@ impl<S: AsyncRead + AsyncWrite + Unpin> NoiseStream<S> {
     }
 
     pub async fn handshake_responder(mut inner: S) -> Result<Self> {
+        let ek_bytes = read_hs_frame_bounded(&mut inner, MAX_KEM_FRAME_BYTES).await?;
+        let ek = EncapsulationKey::new(&ML_KEM_768, &ek_bytes)
+            .map_err(|_| ExposureError::Crypto("invalid ML-KEM-768 encapsulation key".into()))?;
+        let (ct, ss) = ek
+            .encapsulate()
+            .map_err(|_| ExposureError::Crypto("ML-KEM-768 encapsulation failed".into()))?;
+        write_hs_frame(&mut inner, ct.as_ref()).await?;
+        let psk = derive_pq_psk(&ek_bytes, ct.as_ref(), ss.as_ref());
+
         let builder = Builder::new(NOISE_PATTERN.parse().unwrap());
         let kp = builder
             .generate_keypair()
             .map_err(|e| ExposureError::Crypto(format!("noise keypair: {e}")))?;
         let mut hs = builder
             .local_private_key(&kp.private)
+            .psk(0, &psk)
             .build_responder()
             .map_err(|e| ExposureError::Crypto(format!("noise responder: {e}")))?;
 
         let mut buf = [0u8; MAX_HANDSHAKE_MSG_BYTES];
 
         // <- e
-        let msg1 = read_hs_frame(&mut inner).await?;
+        let msg1 = read_hs_frame_bounded(&mut inner, MAX_HANDSHAKE_MSG_BYTES).await?;
         hs.read_message(&msg1, &mut buf)
             .map_err(|e| ExposureError::Crypto(format!("noise msg1 read: {e}")))?;
 
@@ -91,7 +134,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> NoiseStream<S> {
         write_hs_frame(&mut inner, &buf[..n]).await?;
 
         // <- s, se
-        let msg3 = read_hs_frame(&mut inner).await?;
+        let msg3 = read_hs_frame_bounded(&mut inner, MAX_HANDSHAKE_MSG_BYTES).await?;
         hs.read_message(&msg3, &mut buf)
             .map_err(|e| ExposureError::Crypto(format!("noise msg3 read: {e}")))?;
 
@@ -129,9 +172,12 @@ async fn write_hs_frame<W: AsyncWrite + Unpin>(w: &mut W, payload: &[u8]) -> Res
     Ok(())
 }
 
-async fn read_hs_frame<R: AsyncRead + Unpin>(r: &mut R) -> Result<Vec<u8>> {
+async fn read_hs_frame_bounded<R: AsyncRead + Unpin>(
+    r: &mut R,
+    max_len: usize,
+) -> Result<Vec<u8>> {
     let len = r.read_u16().await? as usize;
-    if len == 0 || len > MAX_HANDSHAKE_MSG_BYTES {
+    if len == 0 || len > max_len {
         return Err(ExposureError::Protocol(format!(
             "invalid noise handshake frame length: {len}"
         )));
@@ -299,5 +345,29 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for NoiseStream<S> {
             Poll::Ready(Ok(())) => {}
         }
         Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn hybrid_pq_noise_handshake_and_transport_roundtrip() {
+        let (a, b) = tokio::io::duplex(64 * 1024);
+        let init_fut = NoiseStream::handshake_initiator(a);
+        let resp_fut = NoiseStream::handshake_responder(b);
+        let (init_res, resp_res) = tokio::join!(init_fut, resp_fut);
+        let mut init = init_res.expect("initiator handshake");
+        let mut resp = resp_res.expect("responder handshake");
+
+        assert_eq!(init.handshake_hash(), resp.handshake_hash());
+        assert_eq!(init.handshake_hash().len(), 32);
+
+        init.write_all(b"hello-pq-world").await.unwrap();
+        init.flush().await.unwrap();
+        let mut buf = [0u8; 14];
+        resp.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"hello-pq-world");
     }
 }

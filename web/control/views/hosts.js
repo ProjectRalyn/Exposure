@@ -366,8 +366,8 @@ export function createHostsView({ api, store, navigate }) {
               n.external_ips = ips;
               if (n.roles.ingress) {
                 n.ingress.listeners = [
-                  { listen_addr: "0.0.0.0:80", tls: false, redirect_https: true, http3: false },
-                  { listen_addr: "0.0.0.0:443", tls: true, redirect_https: false, http3: false },
+                  { listen_addr: "0.0.0.0:80", tls: false, redirect_https: true, http3: false, tls12: false, tls13: true },
+                  { listen_addr: "0.0.0.0:443", tls: true, redirect_https: false, http3: false, tls12: false, tls13: true },
                 ];
               }
               if (n.roles.maintainer) {
@@ -445,7 +445,11 @@ export function createHostsView({ api, store, navigate }) {
         </div>
         ${
           l.tls
-            ? renderBinSlider({ attrName: "data-hd-lis-h3", attrVal: String(i), label: "HTTP/3 (QUIC)", val: Boolean(l.http3) })
+            ? `<div style="display:flex;flex-direction:column;gap:6px;">
+                ${renderBinSlider({ attrName: "data-hd-lis-tls13", attrVal: String(i), label: "TLS 1.3 (PQC)", val: l.tls13 !== false })}
+                ${renderBinSlider({ attrName: "data-hd-lis-tls12", attrVal: String(i), label: "TLS 1.2 (Legacy)", val: Boolean(l.tls12) })}
+                ${renderBinSlider({ attrName: "data-hd-lis-h3", attrVal: String(i), label: "HTTP/3 (QUIC)", val: Boolean(l.http3) })}
+              </div>`
             : renderBinSlider({ attrName: "data-hd-lis-redir", attrVal: String(i), label: "Redirect HTTP → HTTPS", val: l.redirect_https })
         }
       </div>`
@@ -618,7 +622,7 @@ export function createHostsView({ api, store, navigate }) {
           const cur = s.nodes[tag];
           cur.roles[r] = !cur.roles[r];
           if (r === "ingress" && cur.roles.ingress && cur.ingress.listeners.length === 0) {
-            cur.ingress.listeners.push({ listen_addr: "0.0.0.0:443", tls: true, redirect_https: false, http3: false });
+            cur.ingress.listeners.push({ listen_addr: "0.0.0.0:443", tls: true, redirect_https: false, http3: false, tls12: false, tls13: true });
           }
           if (r === "maintainer" && cur.roles.maintainer && !cur.maintainer_template) {
             if (!s.maintainer_templates["default-maint"]) {
@@ -654,7 +658,7 @@ export function createHostsView({ api, store, navigate }) {
 
     el("hd-add-lis")?.addEventListener("click", () => {
       store.mutate((s) => {
-        s.nodes[tag].ingress.listeners.push({ listen_addr: "0.0.0.0:443", tls: true, redirect_https: false, http3: false });
+        s.nodes[tag].ingress.listeners.push({ listen_addr: "0.0.0.0:443", tls: true, redirect_https: false, http3: false, tls12: false, tls13: true });
       });
       openHostDrawer(tag);
     });
@@ -676,6 +680,16 @@ export function createHostsView({ api, store, navigate }) {
         else s.nodes[tag].ingress.listeners[Number(idx)].http3 = false;
       });
       openHostDrawer(tag);
+    });
+    wireBinSliders(drawer.body, "data-hd-lis-tls13", (idx, val) => {
+      store.mutate((s) => {
+        s.nodes[tag].ingress.listeners[Number(idx)].tls13 = val;
+        if (!val) s.nodes[tag].ingress.listeners[Number(idx)].http3 = false;
+      }, false);
+      if (!val) openHostDrawer(tag);
+    });
+    wireBinSliders(drawer.body, "data-hd-lis-tls12", (idx, val) => {
+      store.mutate((s) => { s.nodes[tag].ingress.listeners[Number(idx)].tls12 = val; }, false);
     });
     wireBinSliders(drawer.body, "data-hd-lis-h3", (idx, val) => {
       store.mutate((s) => { s.nodes[tag].ingress.listeners[Number(idx)].http3 = val; }, false);

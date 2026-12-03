@@ -54,17 +54,30 @@ pub struct AbuseIpReport {
     pub total_reports: u32,
 }
 
-/// Facts about a honeypot-confirmed offense that are safely publishable to AbuseIPDB.
+/// Facts about an offense that are published to AbuseIPDB.
 ///
-/// Only server-side verdict data is included: the offender's IP, the internal rule token
-/// (e.g. `evilpot:verified_exploit:canary`) and ban metadata. Never request headers, URLs,
-/// query strings or anything else that could carry visitor PII.
+/// The comment carries *evidence*, not bookkeeping: the attacked host, the request line and the
+/// User-Agent are what a AbuseIPDB analyst can correlate, so ban TTLs and escalation levels are
+/// deliberately left out. Query strings are never included (the caller passes a path only) because
+/// they routinely carry tokens, emails or session IDs and reports are public and permanent.
 #[derive(Debug, Clone)]
 pub struct AbuseReportFacts {
     pub ip: IpAddr,
+    /// Internal rule token, e.g. `evilpot:verified_exploit:canary` or `manual ban · waf_block`.
     pub reason: String,
     pub offense_level: u8,
-    pub ban_ttl_secs: u64,
+    /// Host the attacker hit (`Host` header / matched service host).
+    pub host: Option<String>,
+    /// Request method, e.g. `POST`.
+    pub method: Option<String>,
+    /// Request path with the query string already stripped.
+    pub path: Option<String>,
+    /// Client `User-Agent` (bounded, control-char free).
+    pub user_agent: Option<String>,
+    /// Operator-initiated report from the dashboard rather than an automatic honeypot escalation.
+    /// Manual reports bypass `report_min_offense_level` (an explicit human decision outranks the
+    /// heuristic escalation gate) and are labeled as such in the public comment.
+    pub manual: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -441,7 +454,7 @@ impl AbuseIpDbClient {
         if !is_public_routable_ip(ip) {
             return ReportOutcome::NotPublicIp;
         }
-        if facts.offense_level < cfg.report_min_offense_level.max(1) {
+        if !facts.manual && facts.offense_level < cfg.report_min_offense_level.max(1) {
             return ReportOutcome::BelowOffenseLevel;
         }
 
@@ -744,23 +757,65 @@ fn resolve_report_categories(overrides: &[u16], reason: &str) -> Vec<u16> {
     cats
 }
 
-/// Build a PII-free comment: internal rule token + ban metadata only. Request paths, query
-/// strings, headers and user agents are deliberately excluded — they routinely contain tokens,
-/// emails or session IDs, and AbuseIPDB reports are public and effectively permanent.
+/// Build the public comment from request evidence only.
+///
+/// Shape: `<verdict sentence> host=…; method=…; path=…; ua="…"; rule=…`. Fields we do not have are
+/// omitted, every field is control-char free and length bounded, and the query string is stripped
+/// from the path. The final string is capped at `MAX_REPORT_COMMENT_BYTES`.
 fn build_report_comment(facts: &AbuseReportFacts) -> String {
-    let reason: String = facts
-        .reason
+    let mut out = String::with_capacity(MAX_REPORT_COMMENT_BYTES);
+    out.push_str(if facts.manual {
+        "Abusive web request reported by an Exposure edge operator."
+    } else {
+        "Web attack blocked by Exposure evilpot (honeypot-confirmed)."
+    });
+
+    if let Some(host) = facts
+        .host
+        .as_deref()
+        .and_then(|v| sanitize_evidence(v, 128))
+    {
+        out.push_str(&format!(" host={host};"));
+    }
+    if let Some(method) = facts
+        .method
+        .as_deref()
+        .and_then(|v| sanitize_evidence(v, 16))
+    {
+        out.push_str(&format!(" method={method};"));
+    }
+    if let Some(path) = facts.path.as_deref().and_then(|v| {
+        let no_query = v.split(['?', '#']).next().unwrap_or(v);
+        sanitize_evidence(no_query, 200)
+    }) {
+        out.push_str(&format!(" path={path};"));
+    }
+    if let Some(ua) = facts
+        .user_agent
+        .as_deref()
+        .and_then(|v| sanitize_evidence(v, 180))
+    {
+        out.push_str(&format!(" ua=\"{ua}\";"));
+    }
+    if let Some(rule) = sanitize_evidence(&facts.reason, 160) {
+        out.push_str(&format!(" rule={rule};"));
+    }
+    truncate_utf8(
+        out.trim_end_matches(';').trim_end().to_string(),
+        MAX_REPORT_COMMENT_BYTES,
+    )
+}
+
+/// Normalize one evidence field: control chars become spaces, runs of whitespace collapse, and the
+/// value is truncated on a char boundary. Returns `None` when nothing usable is left.
+fn sanitize_evidence(value: &str, max_chars: usize) -> Option<String> {
+    let cleaned: String = value
         .chars()
-        .filter(|c| !c.is_control())
-        .take(160)
+        .take(max_chars)
+        .map(|c| if c.is_control() { ' ' } else { c })
         .collect();
-    let raw = format!(
-        "Honeypot-confirmed web exploit attempt detected and blocked by Exposure (evilpot). rule={}; ban_ttl={}s; escalation_level={}",
-        reason.trim(),
-        facts.ban_ttl_secs,
-        facts.offense_level
-    );
-    truncate_utf8(raw, MAX_REPORT_COMMENT_BYTES)
+    let cleaned = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!cleaned.is_empty()).then_some(cleaned)
 }
 
 fn truncate_utf8(mut s: String, max_bytes: usize) -> String {
@@ -992,7 +1047,26 @@ mod tests {
             ip,
             reason: "evilpot:verified_exploit:canary".to_string(),
             offense_level: level,
-            ban_ttl_secs: 1800,
+            host: Some("app.example.com".to_string()),
+            method: Some("POST".to_string()),
+            // The query string must never reach the public comment.
+            path: Some("/admin/setup.php?token=super-secret".to_string()),
+            user_agent: Some("sqlmap/1.7#stable (https://sqlmap.org)".to_string()),
+            manual: false,
+        }
+    }
+
+    /// Operator-triggered report facts (dashboard "Ban + Report").
+    fn manual_facts(ip: IpAddr) -> AbuseReportFacts {
+        AbuseReportFacts {
+            ip,
+            reason: "manual ban · waf_block".to_string(),
+            offense_level: 1,
+            host: Some("shop.example.com".to_string()),
+            method: Some("GET".to_string()),
+            path: Some("/.env".to_string()),
+            user_agent: Some("Mozilla/5.0 (compatible; Nuclei)".to_string()),
+            manual: true,
         }
     }
 
@@ -1119,6 +1193,12 @@ mod tests {
             gated.report(facts("10.0.0.7".parse().unwrap(), 3)).await,
             ReportOutcome::NotPublicIp
         );
+        // A manual dashboard report is an explicit operator decision: the escalation gate that
+        // suppresses heuristic auto-reports must not swallow it.
+        assert_eq!(
+            gated.report(manual_facts("8.8.4.4".parse().unwrap())).await,
+            ReportOutcome::Sent
+        );
 
         let capped = AbuseIpDbClient::with_endpoint(
             AbuseIpDbConfig {
@@ -1139,6 +1219,21 @@ mod tests {
             capped.report(facts("9.9.9.10".parse().unwrap(), 1)).await,
             ReportOutcome::QuotaExhausted
         );
+    }
+
+    #[test]
+    fn manual_report_comment_is_labeled() {
+        let c = build_report_comment(&manual_facts("8.8.8.8".parse().unwrap()));
+        assert!(
+            c.starts_with("Abusive web request reported by an Exposure edge operator."),
+            "manual reports must be labeled in the public comment: {c}"
+        );
+        assert!(c.contains("host=shop.example.com;"));
+        assert!(c.contains("method=GET;"));
+        assert!(c.contains("path=/.env;"));
+        assert!(c.contains("ua=\"Mozilla/5.0 (compatible; Nuclei)\""));
+        assert!(!c.contains("ban_ttl"));
+        assert!(!c.contains("escalation_level"));
     }
 
     #[test]
@@ -1163,17 +1258,29 @@ mod tests {
     }
 
     #[test]
-    fn report_comment_is_pii_free_and_bounded() {
-        let long_reason = "evilpot:verified_exploit:".to_string() + &"x".repeat(4000);
-        let c = build_report_comment(&AbuseReportFacts {
-            ip: "8.8.8.8".parse().unwrap(),
-            reason: long_reason,
-            offense_level: 2,
-            ban_ttl_secs: 1800,
-        });
-        assert!(c.len() <= MAX_REPORT_COMMENT_BYTES);
-        assert!(c.starts_with("Honeypot-confirmed web exploit attempt"));
+    fn report_comment_carries_evidence_without_query_or_bookkeeping() {
+        let c = build_report_comment(&facts("8.8.8.8".parse().unwrap(), 2));
+        assert!(c.starts_with("Web attack blocked by Exposure evilpot"));
+        assert!(c.contains("host=app.example.com;"));
+        assert!(c.contains("method=POST;"));
+        assert!(c.contains("path=/admin/setup.php;"));
+        assert!(c.contains("ua=\"sqlmap/1.7#stable"));
+        assert!(c.contains("rule=evilpot:verified_exploit:canary"));
+        // Evidence only: no ban bookkeeping and never the query string.
+        assert!(!c.contains("token=super-secret"));
+        assert!(!c.contains("ban_ttl"));
+        assert!(!c.contains("escalation_level"));
         assert!(!c.contains('\n'));
+
+        // Oversized fields are truncated rather than rejected.
+        let long_reason = "evilpot:verified_exploit:".to_string() + &"x".repeat(4000);
+        let big = build_report_comment(&AbuseReportFacts {
+            reason: long_reason,
+            user_agent: Some("u".repeat(4000)),
+            ..facts("8.8.8.8".parse().unwrap(), 2)
+        });
+        assert!(big.len() <= MAX_REPORT_COMMENT_BYTES);
+        assert!(!big.contains('\n'));
     }
 
     #[tokio::test]

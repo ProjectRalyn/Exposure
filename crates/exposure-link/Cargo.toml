@@ -8,6 +8,7 @@ exposure-core.workspace = true
 
 anyhow.workspace = true
 async-trait.workspace = true
+aws-lc-rs.workspace = true
 bytes.workspace = true
 chrono.workspace = true
 dashmap.workspace = true
@@ -16,6 +17,7 @@ ipnet.workspace = true
 rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 snow.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true

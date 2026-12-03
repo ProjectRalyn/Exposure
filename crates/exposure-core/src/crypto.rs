@@ -1,11 +1,14 @@
 use std::io::Write;
 use std::path::Path;
+use std::sync::Arc;
 
 use argon2::Argon2;
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
+use aws_lc_rs::signature::{
+    KeyPair, ML_DSA_65, ML_DSA_65_SIGNING, ParsedPublicKey, PqdsaKeyPair, UnparsedPublicKey,
+};
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use hmac::{Hmac, Mac};
 use rand::rngs::OsRng;
 use rand::{Rng, RngCore};
@@ -228,12 +231,14 @@ pub fn restrict_dir_permissions_0700(path: &Path) -> Result<()> {
 
 #[derive(Clone)]
 pub struct NodeKeyPair {
-    signing: SigningKey,
+    seed: [u8; 32],
+    keypair: Arc<PqdsaKeyPair>,
 }
 
 impl std::fmt::Debug for NodeKeyPair {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("NodeKeyPair")
+            .field("algorithm", &"ML-DSA-65")
             .field("public_key", &self.public_key_b64())
             .field("fingerprint", &self.fingerprint())
             .finish()
@@ -242,44 +247,55 @@ impl std::fmt::Debug for NodeKeyPair {
 
 impl NodeKeyPair {
     pub fn generate() -> Self {
-        let signing = SigningKey::generate(&mut OsRng);
-        Self { signing }
+        let mut seed = [0u8; 32];
+        OsRng.fill_bytes(&mut seed);
+        let keypair = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &seed)
+            .expect("ML-DSA-65 key generation from 32-byte seed never fails");
+        Self {
+            seed,
+            keypair: Arc::new(keypair),
+        }
     }
 
     pub fn from_secret_b64(b64: &str) -> Result<Self> {
         let raw = STANDARD
             .decode(b64.trim())
             .map_err(|e| ExposureError::Crypto(format!("invalid secret key base64: {e}")))?;
-        let bytes: [u8; 32] = raw
+        let seed: [u8; 32] = raw
             .try_into()
-            .map_err(|_| ExposureError::Crypto("ed25519 secret key must be 32 bytes".into()))?;
+            .map_err(|_| ExposureError::Crypto("ML-DSA-65 secret seed must be 32 bytes".into()))?;
+        let keypair = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &seed)
+            .map_err(|_| ExposureError::Crypto("invalid ML-DSA-65 secret seed".into()))?;
         Ok(Self {
-            signing: SigningKey::from_bytes(&bytes),
+            seed,
+            keypair: Arc::new(keypair),
         })
     }
 
     pub fn secret_key_b64(&self) -> String {
-        STANDARD.encode(self.signing.to_bytes())
+        STANDARD.encode(self.seed)
     }
 
-    pub fn public_key_bytes(&self) -> [u8; 32] {
-        self.signing.verifying_key().to_bytes()
+    pub fn public_key_bytes(&self) -> Vec<u8> {
+        self.keypair.public_key().as_ref().to_vec()
     }
 
     pub fn public_key_b64(&self) -> String {
-        STANDARD.encode(self.public_key_bytes())
-    }
-
-    pub fn verifying_key(&self) -> VerifyingKey {
-        self.signing.verifying_key()
+        STANDARD.encode(self.keypair.public_key().as_ref())
     }
 
     pub fn fingerprint(&self) -> String {
-        pubkey_fingerprint(&self.public_key_bytes())
+        pubkey_fingerprint(self.keypair.public_key().as_ref())
     }
 
     pub fn sign(&self, message: &[u8]) -> Vec<u8> {
-        self.signing.sign(message).to_bytes().to_vec()
+        let mut sig = vec![0u8; ML_DSA_65_SIGNING.signature_len()];
+        let sig_len = self
+            .keypair
+            .sign(message, &mut sig)
+            .expect("ML-DSA-65 signing with preallocated buffer never fails");
+        sig.truncate(sig_len);
+        sig
     }
 
     pub fn sign_b64(&self, message: &[u8]) -> String {
@@ -287,28 +303,23 @@ impl NodeKeyPair {
     }
 }
 
-pub fn parse_verifying_key_b64(b64: &str) -> Result<VerifyingKey> {
+pub fn parse_verifying_key_b64(b64: &str) -> Result<Vec<u8>> {
     let raw = STANDARD
         .decode(b64.trim())
         .map_err(|e| ExposureError::Crypto(format!("invalid public key base64: {e}")))?;
-    let bytes: [u8; 32] = raw
-        .try_into()
-        .map_err(|_| ExposureError::Crypto("ed25519 public key must be 32 bytes".into()))?;
-    VerifyingKey::from_bytes(&bytes)
-        .map_err(|e| ExposureError::Crypto(format!("invalid ed25519 public key: {e}")))
+    ParsedPublicKey::new(&ML_DSA_65, &raw)
+        .map_err(|_| ExposureError::Crypto("invalid ML-DSA-65 public key".into()))?;
+    Ok(raw)
 }
 
 pub fn verify_signature_b64(pubkey_b64: &str, message: &[u8], sig_b64: &str) -> Result<()> {
-    let vk = parse_verifying_key_b64(pubkey_b64)?;
+    let pk_raw = parse_verifying_key_b64(pubkey_b64)?;
     let sig_raw = STANDARD
         .decode(sig_b64.trim())
         .map_err(|e| ExposureError::Crypto(format!("invalid signature base64: {e}")))?;
-    let sig_bytes: [u8; 64] = sig_raw
-        .try_into()
-        .map_err(|_| ExposureError::Crypto("ed25519 signature must be 64 bytes".into()))?;
-    let sig = Signature::from_bytes(&sig_bytes);
-    vk.verify(message, &sig)
-        .map_err(|_| ExposureError::Auth("ed25519 signature verification failed".into()))
+    UnparsedPublicKey::new(&ML_DSA_65, &pk_raw)
+        .verify(message, &sig_raw)
+        .map_err(|_| ExposureError::Auth("ML-DSA-65 signature verification failed".into()))
 }
 
 pub fn pubkey_fingerprint(pubkey_bytes: &[u8]) -> String {
@@ -318,8 +329,8 @@ pub fn pubkey_fingerprint(pubkey_bytes: &[u8]) -> String {
 }
 
 pub fn pubkey_fingerprint_b64(pubkey_b64: &str) -> Result<String> {
-    let vk = parse_verifying_key_b64(pubkey_b64)?;
-    Ok(pubkey_fingerprint(&vk.to_bytes()))
+    let pk_raw = parse_verifying_key_b64(pubkey_b64)?;
+    Ok(pubkey_fingerprint(&pk_raw))
 }
 
 /// Generate a high-entropy one-time onboarding passphrase (5 words + 64-bit random hex = 99 bits entropy).
@@ -650,12 +661,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ed25519_sign_verify_roundtrip() {
+    fn mldsa65_sign_verify_roundtrip() {
         let kp = NodeKeyPair::generate();
         let msg = b"exposure-config-v1";
         let sig = kp.sign_b64(msg);
         assert!(verify_signature_b64(&kp.public_key_b64(), msg, &sig).is_ok());
         assert!(verify_signature_b64(&kp.public_key_b64(), b"tampered", &sig).is_err());
+        let restored = NodeKeyPair::from_secret_b64(&kp.secret_key_b64()).unwrap();
+        assert_eq!(kp.public_key_b64(), restored.public_key_b64());
+        assert_eq!(kp.fingerprint(), restored.fingerprint());
     }
 
     #[test]

@@ -1837,9 +1837,20 @@ pub fn compile_topology_full(
         }
         if let Some(ing) = resolved_ingress.get(node_tag) {
             for listener in &ing.listeners {
+                if listener.tls && !listener.effective_tls12() && !listener.effective_tls13() {
+                    errors.push(format!(
+                        "ingress '{}' listener '{}' has tls: true but both tls12 and tls13 are disabled",
+                        node_tag, listener.listen_addr
+                    ));
+                }
                 if listener.http3 && !listener.tls {
                     warnings.push(format!(
                         "ingress '{}' listener '{}' sets http3: true without tls: true; HTTP/3 requires TLS 1.3 and will not start",
+                        node_tag, listener.listen_addr
+                    ));
+                } else if listener.http3 && listener.tls && !listener.effective_tls13() {
+                    warnings.push(format!(
+                        "ingress '{}' listener '{}' sets http3: true with tls13: false; HTTP/3 requires TLS 1.3 and will not start",
                         node_tag, listener.listen_addr
                     ));
                 }

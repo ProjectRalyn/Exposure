@@ -222,6 +222,7 @@ export function createOverviewView({ api, store, navigate, getTimeRangeParams })
     const labels = ts.map((b) => formatMinute(b.minute_epoch));
     renderAreaLineChart(el("ov-traffic-chart"), {
       labels,
+      logScale: true,
       series: [
         { name: "Requests", color: tc.accent, values: ts.map((b) => b.requests), area: true },
         { name: "Blocked", color: "#e07a3c", values: ts.map((b) => b.blocked || 0) },

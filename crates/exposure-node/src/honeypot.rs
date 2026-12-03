@@ -125,6 +125,9 @@ pub struct TarpitBanHook {
     pub node_tag: String,
     pub service_tag: String,
     pub host: String,
+    /// Request method/path of the tarpitted request, published as AbuseIPDB evidence.
+    pub method: String,
+    pub path: String,
     pub ban_file: PathBuf,
     pub client_ip: IpAddr,
     pub tls_ja3: Option<String>,
@@ -223,7 +226,11 @@ impl Drop for BoundedEvilpotBody {
                         ip: hook.client_ip,
                         reason: "evilpot:verified_exploit:tarpit".to_string(),
                         offense_level: outcome.offense_level,
-                        ban_ttl_secs: outcome.ban_ttl_secs,
+                        host: Some(hook.host.clone()),
+                        method: Some(hook.method.clone()),
+                        path: Some(hook.path.clone()),
+                        user_agent: Some(hook.user_agent.clone()),
+                        manual: false,
                     });
                     let alert_msg = if newly_banned {
                         Some(format!(

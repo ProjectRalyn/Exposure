@@ -15,11 +15,11 @@ use exposure_core::crypto::{
 use exposure_core::protocol::{
     DnsLineSyncEntry, DnsManageOp, DnsProviderCapabilities, DnsRemoteRecord, DnsSupportLine,
     DnsSyncDomainResult, DnsSyncRecordSpec, MaintainerQuery, MaintainerTelemetrySnapshot,
-    NodeStatusSnapshot, SpecialFrame, SpecialPayload, StreamKind, ban_req_signing_bytes,
-    dial_enroll_req_signing_bytes, discovery_resp_signing_bytes, dns_manage_req_signing_bytes,
-    dns_sync_req_signing_bytes, geoip_sync_req_signing_bytes, pull_telemetry_req_signing_bytes,
-    query_maintainer_req_signing_bytes, read_json_frame, reconnect_req_signing_bytes,
-    unban_req_signing_bytes, write_json_frame,
+    NodeStatusSnapshot, SpecialFrame, SpecialPayload, StreamKind, abuse_report_req_signing_bytes,
+    ban_req_signing_bytes, dial_enroll_req_signing_bytes, discovery_resp_signing_bytes,
+    dns_manage_req_signing_bytes, dns_sync_req_signing_bytes, geoip_sync_req_signing_bytes,
+    pull_telemetry_req_signing_bytes, query_maintainer_req_signing_bytes, read_json_frame,
+    reconnect_req_signing_bytes, unban_req_signing_bytes, write_json_frame,
 };
 use exposure_core::routing::canonical_ip;
 use exposure_core::telemetry::{
@@ -2950,6 +2950,198 @@ impl ControlClient {
             "kind": kind_norm,
             "target": clean_target,
             "removed": any_removed,
+            "nodes": results,
+        }))
+    }
+
+    /// Ask one Ingress node to file a manual AbuseIPDB report for `target_ip`.
+    ///
+    /// Reporting is deliberately executed on the node: it owns the AbuseIPDB API key, the daily
+    /// quota and the 24h dedupe ledger, so an operator-triggered report shares those limits with
+    /// the automatic honeypot path. `node_tag` picks the ingress that observed the traffic (the
+    /// dashboard always knows it); when omitted the first reachable ingress is used, because
+    /// AbuseIPDB reports are global — fanning out would duplicate the submission.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn report_abuse_ip(
+        self: &Arc<Self>,
+        actor: &str,
+        target_ip: &str,
+        reason: &str,
+        host: Option<&str>,
+        method: Option<&str>,
+        path: Option<&str>,
+        user_agent: Option<&str>,
+        node_tag: Option<&str>,
+    ) -> Result<serde_json::Value> {
+        let ip: IpAddr = target_ip
+            .trim()
+            .parse()
+            .map_err(|_| ExposureError::Config(format!("invalid IP address '{target_ip}'")))?;
+        let clean_ip = canonical_ip(ip).to_string();
+        let clean_reason: String = reason
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control() || *c == ' ')
+            .take(160)
+            .collect();
+        let clean_reason = if clean_reason.is_empty() {
+            "manual dashboard report".to_string()
+        } else {
+            clean_reason
+        };
+        let clean_field = |v: Option<&str>, max: usize| -> Option<String> {
+            let v = v?.trim();
+            if v.is_empty() {
+                return None;
+            }
+            Some(v.chars().take(max).collect())
+        };
+        let host = clean_field(host, 255);
+        let method = clean_field(method, 16);
+        // Evidence only: the query string is dropped before it can reach a public report.
+        let path = clean_field(path, 512).map(|p| {
+            p.split(['?', '#'])
+                .next()
+                .unwrap_or_default()
+                .to_string()
+        });
+        let user_agent = clean_field(user_agent, 512);
+
+        let mut targets = self.resolve_target_ingress_hops(node_tag).await?;
+        if node_tag.is_none() {
+            targets.truncate(1);
+        }
+
+        let mut results = Vec::new();
+        for (tag, hops) in targets {
+            let now = Utc::now().timestamp();
+            let expires_at = now + 60;
+            let request_id = Uuid::new_v4().to_string();
+            let signing = abuse_report_req_signing_bytes(
+                &request_id,
+                now,
+                expires_at,
+                &tag,
+                &clean_ip,
+                &clean_reason,
+                host.as_deref(),
+                method.as_deref(),
+                path.as_deref(),
+                user_agent.as_deref(),
+            );
+            let control_signature = self.signing_kp.sign_b64(&signing);
+            let frame = SpecialFrame::new(
+                Uuid::new_v4().to_string(),
+                hops,
+                16,
+                SpecialPayload::AbuseReportReq {
+                    request_id: request_id.clone(),
+                    issued_at: now,
+                    expires_at,
+                    target_node_tag: tag.clone(),
+                    ip: clean_ip.clone(),
+                    reason: clean_reason.clone(),
+                    host: host.clone(),
+                    method: method.clone(),
+                    path: path.clone(),
+                    user_agent: user_agent.clone(),
+                    control_signature,
+                },
+            );
+            let reply = self.send_special_rpc(frame, Duration::from_secs(15)).await;
+            let entry = match reply {
+                Ok(SpecialFrame {
+                    payload:
+                        SpecialPayload::AbuseReportResp {
+                            request_id: resp_id,
+                            node_tag: resp_node,
+                            ok,
+                            outcome,
+                            detail,
+                            error,
+                        },
+                    ..
+                }) if resp_id == request_id => serde_json::json!({
+                    "node_tag": resp_node,
+                    "ok": ok,
+                    "outcome": outcome,
+                    "detail": detail,
+                    "error": error,
+                }),
+                Ok(SpecialFrame {
+                    payload: SpecialPayload::AbuseReportResp { .. },
+                    ..
+                }) => serde_json::json!({
+                    "node_tag": tag,
+                    "ok": false,
+                    "outcome": "error",
+                    "detail": null,
+                    "error": "AbuseReportResp request_id mismatch",
+                }),
+                Ok(SpecialFrame {
+                    payload: SpecialPayload::ErrorReply { message },
+                    ..
+                }) => serde_json::json!({
+                    "node_tag": tag,
+                    "ok": false,
+                    "outcome": "error",
+                    "detail": null,
+                    "error": message,
+                }),
+                Ok(_) => serde_json::json!({
+                    "node_tag": tag,
+                    "ok": false,
+                    "outcome": "error",
+                    "detail": null,
+                    "error": "unexpected AbuseReportReq reply",
+                }),
+                Err(e) => serde_json::json!({
+                    "node_tag": tag,
+                    "ok": false,
+                    "outcome": "error",
+                    "detail": null,
+                    "error": e.to_string(),
+                }),
+            };
+            results.push(entry);
+        }
+
+        let all_ok =
+            !results.is_empty() && results.iter().all(|r| r["ok"].as_bool().unwrap_or(false));
+        let outcome = results
+            .first()
+            .and_then(|r| r["outcome"].as_str())
+            .unwrap_or("error")
+            .to_string();
+        let detail = results
+            .first()
+            .and_then(|r| r["detail"].as_str())
+            .map(str::to_string);
+        let error = results
+            .first()
+            .and_then(|r| r["error"].as_str())
+            .map(str::to_string);
+
+        self.db
+            .append_audit(
+                actor,
+                "security.abuse_report",
+                &clean_ip,
+                all_ok,
+                &format!(
+                    "outcome={outcome}, nodes={}, reason={clean_reason}, path={}",
+                    results.len(),
+                    path.as_deref().unwrap_or("-")
+                ),
+            )
+            .await;
+
+        Ok(serde_json::json!({
+            "ok": all_ok,
+            "ip": clean_ip,
+            "outcome": outcome,
+            "detail": detail,
+            "error": error,
             "nodes": results,
         }))
     }

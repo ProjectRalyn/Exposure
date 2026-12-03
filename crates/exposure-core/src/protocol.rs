@@ -850,6 +850,44 @@ pub enum SpecialPayload {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },
+    /// Control-signed command asking an Ingress node to file a **manual** AbuseIPDB report for one
+    /// IP that an operator flagged from the dashboard. The node stays the only component allowed to
+    /// publish reports, so the daily quota / dedupe ledger and the configured API key remain a
+    /// single source of truth.
+    AbuseReportReq {
+        request_id: String,
+        issued_at: i64,
+        expires_at: i64,
+        target_node_tag: String,
+        ip: String,
+        reason: String,
+        /// Attacked host (`Host` header / matched service host); published as evidence.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
+        /// Request method, e.g. `POST`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        method: Option<String>,
+        /// Request path, query string already stripped by the caller.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+        /// Client `User-Agent`, bounded and control-char free.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        user_agent: Option<String>,
+        control_signature: String,
+    },
+    AbuseReportResp {
+        request_id: String,
+        node_tag: String,
+        /// `true` only when AbuseIPDB accepted the report.
+        ok: bool,
+        /// Machine-readable outcome: `sent | disabled | not_public_ip | duplicate |
+        /// quota_exhausted | backoff | rate_limited | rejected | failed`.
+        outcome: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
     /// Control-signed command to force a node to drop and re-establish its mesh links.
     ReconnectReq {
         request_id: String,
@@ -1071,6 +1109,35 @@ pub fn ban_req_signing_bytes(
     push_len_prefixed(&mut out, target.as_bytes());
     push_len_prefixed(&mut out, reason.as_bytes());
     out.extend_from_slice(&ttl_secs.to_be_bytes());
+    out
+}
+
+/// Signing bytes for a manual AbuseIPDB report request. The IP, the operator-supplied reason and
+/// the ban TTL are covered so a replay cannot retarget the report at another address.
+#[allow(clippy::too_many_arguments)]
+pub fn abuse_report_req_signing_bytes(
+    request_id: &str,
+    issued_at: i64,
+    expires_at: i64,
+    target_node_tag: &str,
+    ip: &str,
+    reason: &str,
+    host: Option<&str>,
+    method: Option<&str>,
+    path: Option<&str>,
+    user_agent: Option<&str>,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(320 + reason.len());
+    out.extend_from_slice(b"exposure-abuse-report-v2:");
+    push_len_prefixed(&mut out, request_id.as_bytes());
+    out.extend_from_slice(&issued_at.to_be_bytes());
+    out.extend_from_slice(&expires_at.to_be_bytes());
+    push_len_prefixed(&mut out, target_node_tag.as_bytes());
+    push_len_prefixed(&mut out, ip.as_bytes());
+    push_len_prefixed(&mut out, reason.as_bytes());
+    for field in [host, method, path, user_agent] {
+        push_len_prefixed(&mut out, field.unwrap_or_default().as_bytes());
+    }
     out
 }
 

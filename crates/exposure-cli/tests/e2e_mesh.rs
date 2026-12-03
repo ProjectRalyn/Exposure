@@ -416,6 +416,8 @@ async fn e2e_mesh_h2_guard_control_and_maintainer() {
                 tls: false,
                 redirect_https: false,
                 http3: false,
+                tls12: None,
+                tls13: None,
             }],
             rules: vec![
                 IngressRule {
@@ -1387,6 +1389,39 @@ async fn e2e_mesh_h2_guard_control_and_maintainer() {
     assert_eq!(unban_json["ok"], true, "manual unban failed: {unban_json:?}");
     assert_eq!(unban_json["removed"], true, "manual unban removed nothing");
 
+    // --- TEST: operator-triggered AbuseIPDB report is Control-signed and answered by the node ---
+    // Reporting is disabled in this mesh (no API key / `report_enabled`), so the node must decline
+    // explicitly instead of silently succeeding — and the request must survive signature checks.
+    let report_resp = http_client
+        .post(format!("http://{panel_addr}/api/security/abuseipdb/report"))
+        .header("Authorization", format!("Bearer {bearer}"))
+        .json(&serde_json::json!({
+            "ip": manual_ip,
+            "reason": "e2e manual report",
+            "host": "app.example.test",
+            "method": "POST",
+            "path": "/.git/config?token=must-not-be-reported",
+            "user_agent": "e2e-probe/1.0",
+            "node_tag": "ingress-a"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        report_resp.status(),
+        200,
+        "manual abuse-report API must answer"
+    );
+    let report_json: serde_json::Value = report_resp.json().await.unwrap();
+    assert_eq!(
+        report_json["outcome"], "disabled",
+        "unconfigured reporting must be declined by the ingress node: {report_json:?}"
+    );
+    assert_eq!(
+        report_json["ok"], false,
+        "a declined report must not report success: {report_json:?}"
+    );
+
     // --- TEST: dashboard manual reconnect is Control-signed and drops the chosen link ---
     let reconnect_resp = http_client
         .post(format!("http://{panel_addr}/api/nodes/relay-1/reconnect"))
@@ -1671,6 +1706,8 @@ async fn e2e_bandwidth_congestion_degraded_offload_and_control_qos() {
                     tls: false,
                     redirect_https: false,
                     http3: false,
+                    tls12: None,
+                    tls13: None,
                 }],
                 rules: vec![IngressRule {
                     name: Some("qos-route".into()),
@@ -1899,6 +1936,8 @@ async fn e2e_h1_to_h2_mesh_reuse_and_local_sni_isolation() {
                 tls: false,
                 redirect_https: false,
                 http3: false,
+                tls12: None,
+                tls13: None,
             }],
             rules: vec![IngressRule {
                 name: Some("r1".into()),
