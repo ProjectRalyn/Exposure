@@ -302,6 +302,8 @@ pub struct DiscoveryNeighbor {
 pub struct NodeStatusSnapshot {
     pub node_tag: String,
     pub roles: NodeRoles,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_listen_addr: Option<String>,
     pub config_sequence: u64,
     #[serde(default)]
     pub config_revision: String,
@@ -733,6 +735,10 @@ pub enum SpecialPayload {
         nonce: Vec<u8>,
         proof: String,
         via_node: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        roles: Option<NodeRoles>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        link_listen_addr: Option<String>,
     },
     BootstrapReply {
         accepted: bool,
@@ -765,6 +771,10 @@ pub enum SpecialPayload {
         success: bool,
         #[serde(default)]
         node_public_key: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        roles: Option<NodeRoles>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        link_listen_addr: Option<String>,
         #[serde(default)]
         error: Option<String>,
     },

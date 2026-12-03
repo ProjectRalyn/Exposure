@@ -1408,7 +1408,7 @@ export function createTopologyView({ api, store, navigate }) {
 
   async function refresh(opts = {}) {
     mount();
-    if (!store.loaded) await store.loadTopology(false);
+    if (!store.loaded || !opts.background) await store.loadTopology(false);
     if (!(store.liveNodes || []).length || opts.background || !opts.skipLiveFetch) {
       try {
         const nd = await api("/api/nodes");

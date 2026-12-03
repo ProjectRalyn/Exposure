@@ -655,6 +655,7 @@ impl NodeRuntime {
                     Some(SpecialPayload::StatusResp(NodeStatusSnapshot {
                         node_tag: cfg.node_tag,
                         roles: cfg.roles,
+                        link_listen_addr: cfg.link_listener.as_ref().map(|l| l.listen_addr.clone()),
                         config_sequence: cfg.config_sequence,
                         config_revision: cfg.config_revision,
                         last_reload_ok: ok,
@@ -780,6 +781,8 @@ impl NodeRuntime {
                 nonce,
                 proof,
                 via_node,
+                roles,
+                link_listen_addr,
             } => {
                 // Only bootstrap listeners with allow_bootstrap enabled forward active enrollments to Control
                 let allow_boot = self
@@ -823,6 +826,8 @@ impl NodeRuntime {
                                 nonce,
                                 proof,
                                 via_node: self.node_tag(),
+                                roles,
+                                link_listen_addr,
                             },
                         );
                         match self
@@ -1244,6 +1249,8 @@ impl NodeRuntime {
             return SpecialPayload::DialEnrollResp {
                 success: false,
                 node_public_key: None,
+                roles: None,
+                link_listen_addr: None,
                 error: Some(msg),
             };
         }
@@ -1275,6 +1282,8 @@ impl NodeRuntime {
                     return SpecialPayload::DialEnrollResp {
                         success: false,
                         node_public_key: None,
+                        roles: None,
+                        link_listen_addr: None,
                         error: Some("target node did not authenticate bootstrap passphrase".into()),
                     };
                 }
@@ -1299,7 +1308,7 @@ impl NodeRuntime {
                 );
                 let install = SpecialFrame::new(
                     Uuid::new_v4().to_string(),
-                    vec![self.node_tag(), target_node_tag],
+                    vec![self.node_tag(), target_node_tag.clone()],
                     4,
                     SpecialPayload::BootstrapReply {
                         accepted: true,
@@ -1314,18 +1323,41 @@ impl NodeRuntime {
                     return SpecialPayload::DialEnrollResp {
                         success: false,
                         node_public_key: None,
+                        roles: None,
+                        link_listen_addr: None,
                         error: Some(format!("failed to deliver BootstrapReply: {e}")),
                     };
                 }
+                let status_req = SpecialFrame::new(
+                    Uuid::new_v4().to_string(),
+                    vec![self.node_tag(), target_node_tag],
+                    4,
+                    SpecialPayload::StatusReq,
+                );
+                let (roles, link_listen_addr) = match self
+                    .forwarder
+                    .send_special_rpc(status_req, Duration::from_secs(2))
+                    .await
+                {
+                    Ok(SpecialFrame {
+                        payload: SpecialPayload::StatusResp(snap),
+                        ..
+                    }) => (Some(snap.roles), snap.link_listen_addr),
+                    _ => (None, None),
+                };
                 SpecialPayload::DialEnrollResp {
                     success: true,
                     node_public_key: Some(node_pk),
+                    roles,
+                    link_listen_addr,
                     error: None,
                 }
             }
             Err(e) => SpecialPayload::DialEnrollResp {
                 success: false,
                 node_public_key: None,
+                roles: None,
+                link_listen_addr: None,
                 error: Some(e.to_string()),
             },
         }
@@ -2119,7 +2151,15 @@ impl NodeRuntime {
 
         self.apply_signed_config(bundle).await?;
 
-        if had_peers {
+        let expects_persistent_tunnel = self
+            .config
+            .read()
+            .await
+            .peers
+            .iter()
+            .any(|p| p.mode == exposure_core::config::LinkMode::Tunnel);
+
+        if had_peers && expects_persistent_tunnel {
             let rt = Arc::clone(self);
             tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_secs(25)).await;
@@ -2478,6 +2518,7 @@ impl NodeRuntime {
                             outcome.authenticated,
                         )
                         .await;
+                    let cur_cfg = rt.config.read().await.clone();
                     let req = SpecialFrame::new(
                         Uuid::new_v4().to_string(),
                         vec![rt.node_tag(), boot_tag.clone()],
@@ -2488,6 +2529,11 @@ impl NodeRuntime {
                             nonce: nonce.clone(),
                             proof,
                             via_node: boot_tag,
+                            roles: Some(cur_cfg.roles),
+                            link_listen_addr: cur_cfg
+                                .link_listener
+                                .as_ref()
+                                .map(|l| l.listen_addr.clone()),
                         },
                     );
                     if let Ok(SpecialFrame {

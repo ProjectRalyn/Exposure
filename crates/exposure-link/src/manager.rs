@@ -1163,12 +1163,12 @@ impl LinkManager {
         }
         .ok_or_else(|| ExposureError::Routing(format!("unknown peer_tag: {peer_tag}")))?;
 
-        if is_inbound_tunnel(&peer) {
+        if is_inbound_tunnel(&peer) || (peer.mode == LinkMode::OnDemand && peer.endpoints.is_empty()) {
             if let Some(entry) = self.inbound_sessions.get(&peer.node_tag) {
                 if !entry.session.is_closed() {
                     if !entry.authenticated {
                         return Err(ExposureError::Auth(format!(
-                            "inbound tunnel {} is not authenticated",
+                            "inbound session {} is not authenticated",
                             peer.node_tag
                         )));
                     }
@@ -1189,7 +1189,7 @@ impl LinkManager {
                 }
             }
             return Err(ExposureError::Link(format!(
-                "no active inbound tunnel from peer {}",
+                "no active inbound session from peer {}",
                 peer.node_tag
             )));
         }

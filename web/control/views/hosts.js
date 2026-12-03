@@ -884,20 +884,20 @@ export function createHostsView({ api, store, navigate }) {
               <label><span>${esc(t("Target Host Tag"))}</span>
                 <input id="enroll-tag" type="text" placeholder="e.g. ingress-hk-1" required />
               </label>
-              <label><span>${esc(t("5-Word Passphrase"))}</span>
-                <input id="enroll-passphrase" type="text" placeholder="amber-beacon-cedar-delta-echo" required />
+              <label><span>${esc(t("One-Time Passphrase"))}</span>
+                <input id="enroll-passphrase" type="text" placeholder="amber-beacon-cedar-delta-echo-0123456789abcdef" required />
               </label>
               <label><span>${esc(t("Onboarding Mode"))}</span>
                 <select id="enroll-mode">
+                  <option value="listening" selected>${esc(t("Listening (mesh dials host)"))}</option>
                   <option value="active">${esc(t("Active (host dials bootstrap tunnel)"))}</option>
-                  <option value="listening">${esc(t("Listening (mesh dials host)"))}</option>
                 </select>
               </label>
-              <label><span>${esc(t("Target Address (Listening mode)"))}</span>
+              <label id="enroll-addr-wrap"><span>${esc(t("Target Address (Listening mode)"))}</span>
                 <input id="enroll-addr" type="text" placeholder="198.51.100.10:10802" />
               </label>
               <label class="span-2"><span>${esc(t("Via Hop Path (CSV, optional)"))}</span>
-                <input id="enroll-hops" type="text" placeholder="bootstrap-1, relay-1" />
+                <input id="enroll-hops" type="text" placeholder="Leave blank to dial directly from bootstrap node" />
               </label>
               <div class="form-actions span-2">
                 <button type="submit" class="btn primary">${esc(t("Register & Enroll"))}</button>
@@ -928,8 +928,12 @@ export function createHostsView({ api, store, navigate }) {
           if (!pre) return;
           const tag = el("enroll-tag")?.value.trim() || "node-new-1";
           const pass = el("enroll-passphrase")?.value.trim() || "<one-time-passphrase>";
-          const mode = el("enroll-mode")?.value || "active";
-          const addr = el("enroll-addr")?.value.trim() || "0.0.0.0:10802";
+          const mode = el("enroll-mode")?.value || "listening";
+          const addrWrap = el("enroll-addr-wrap");
+          const addrInp = el("enroll-addr");
+          if (addrWrap) addrWrap.style.display = mode === "listening" ? "" : "none";
+          if (addrInp) addrInp.required = mode === "listening";
+          const addr = addrInp?.value.trim() || "0.0.0.0:10802";
           const cfgPath = `./${tag.replace(/[^A-Za-z0-9._-]/g, "_")}.yaml`;
           patchText(
             pre,
@@ -950,21 +954,29 @@ export function createHostsView({ api, store, navigate }) {
         el("enroll-form")?.addEventListener("submit", async (ev) => {
           ev.preventDefault();
           try {
+            const tag = el("enroll-tag").value.trim();
+            const mode = el("enroll-mode").value;
             const hops = (el("enroll-hops")?.value || "").split(",").map((s) => s.trim()).filter(Boolean);
             await api("/api/passphrases", {
               method: "POST",
               body: JSON.stringify({
-                node_tag: el("enroll-tag").value.trim(),
+                node_tag: tag,
                 passphrase: el("enroll-passphrase").value.trim(),
-                mode: el("enroll-mode").value,
-                address: el("enroll-addr").value.trim() || null,
+                mode,
+                address: mode === "listening" ? el("enroll-addr").value.trim() || null : null,
                 via_hops: hops,
               }),
             });
-            showToast("Passphrase registered");
+            showToast(
+              mode === "listening"
+                ? `Enrolled ${tag} and added to topology`
+                : `Passphrase registered — waiting for ${tag} to connect`
+            );
             el("enroll-form").reset();
             store.endLocalDraft("hosts:onboarding");
             updateCli();
+            await store.loadTopology(false);
+            refresh();
             loadPassphrases();
           } catch (e) {
             showToast(e.message, true);

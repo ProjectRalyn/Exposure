@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -7,7 +7,8 @@ use chrono::Utc;
 use dashmap::DashMap;
 use exposure_core::config::{
     BootstrapNodeTarget, ConfigBundlePurpose, ControlConfig, ControlRole, DomainLineRecordType,
-    NodeConfig, NodeRoles, ProbeConfig, SignedConfigBundle, TopologySpec,
+    LinkListenConfig, LinkMode, MaintainerConfig, NodeConfig, NodeRoles, PeerEndpoint, ProbeConfig,
+    SignedConfigBundle, TopologyLinkSpec, TopologyNodeSpec, TopologySpec, TunnelDirection,
 };
 use exposure_core::crypto::{
     NodeKeyPair, compute_bootstrap_reply_proof, compute_passphrase_proof, verify_signature_b64,
@@ -116,6 +117,7 @@ pub struct ControlClient {
     cached_topology: Arc<RwLock<Option<(String, Arc<TopologySpec>)>>>,
     cached_crs: Arc<RwLock<Option<Arc<CrsRulesetSnapshot>>>>,
     pull_telemetry_lock: Arc<Mutex<()>>,
+    topology_edit_lock: Arc<Mutex<()>>,
     incoming_sem: Arc<Semaphore>,
     /// Per-node push lock serializing concurrent `push_node_config` calls for the same node.
     node_push_locks: Arc<DashMap<String, Arc<Mutex<()>>>>,
@@ -149,6 +151,7 @@ impl ControlClient {
             cached_topology: Arc::new(RwLock::new(None)),
             cached_crs: Arc::new(RwLock::new(None)),
             pull_telemetry_lock: Arc::new(Mutex::new(())),
+            topology_edit_lock: Arc::new(Mutex::new(())),
             incoming_sem: Arc::new(Semaphore::new(MAX_INCOMING_DISPATCH_TASKS)),
             node_push_locks: Arc::new(DashMap::new()),
         });
@@ -406,6 +409,50 @@ impl ControlClient {
             }
         }
 
+        // Fetch the bootstrap node's actual roles & link_listen_addr so Control & Topology know them immediately.
+        let status_req = SpecialFrame::new(
+            Uuid::new_v4().to_string(),
+            vec![self.cfg.control_id.clone(), target.node_tag.clone()],
+            4,
+            SpecialPayload::StatusReq,
+        );
+        let (boot_roles, boot_listen_addr) = match self
+            .send_special_rpc(status_req, Duration::from_secs(2))
+            .await
+        {
+            Ok(SpecialFrame {
+                payload: SpecialPayload::StatusResp(snap),
+                ..
+            }) => {
+                if !snap.roles.names().is_empty() {
+                    let _ = self
+                        .db
+                        .upsert_node_if_unpinned(
+                            &target.node_tag,
+                            &outcome.remote_public_key,
+                            &snap.roles,
+                            true,
+                        )
+                        .await;
+                }
+                (Some(snap.roles), snap.link_listen_addr)
+            }
+            _ => (None, None),
+        };
+        let boot_ext_ip = extract_ip_from_addr(&target.address);
+        if let Err(e) = self
+            .ensure_node_in_topology(
+                &target.node_tag,
+                boot_roles.as_ref(),
+                boot_listen_addr.as_deref(),
+                boot_ext_ip.as_deref(),
+                None,
+            )
+            .await
+        {
+            warn!(node = %target.node_tag, error = %e, "failed to sync bootstrap node into topology");
+        }
+
         info!(
             control = %self.cfg.control_id,
             bootstrap = %target.node_tag,
@@ -464,6 +511,8 @@ impl ControlClient {
             ref nonce,
             ref proof,
             ref via_node,
+            ref roles,
+            ref link_listen_addr,
         } = frame.payload
         {
             if self.cfg.role != ControlRole::Active {
@@ -480,7 +529,15 @@ impl ControlClient {
             }
 
             let res = self
-                .verify_and_accept_onboarding(node_tag, public_key, nonce, proof, via_node)
+                .verify_and_accept_onboarding(
+                    node_tag,
+                    public_key,
+                    nonce,
+                    proof,
+                    via_node,
+                    roles.as_ref(),
+                    link_listen_addr.as_deref(),
+                )
                 .await;
             let reply_payload = match res {
                 Ok(passphrase) => {
@@ -516,6 +573,7 @@ impl ControlClient {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn verify_and_accept_onboarding(
         &self,
         node_tag: &str,
@@ -523,6 +581,8 @@ impl ControlClient {
         nonce: &[u8],
         proof: &str,
         via_node: &str,
+        roles: Option<&NodeRoles>,
+        link_listen_addr: Option<&str>,
     ) -> Result<String> {
         match self
             .db
@@ -530,6 +590,29 @@ impl ControlClient {
             .await
         {
             Ok(passphrase) => {
+                if let Some(r) = roles {
+                    if !r.names().is_empty() {
+                        let _ = self
+                            .db
+                            .upsert_node_if_unpinned(node_tag, public_key, r, true)
+                            .await;
+                    }
+                }
+                let auto_link = self
+                    .resolve_active_auto_link_endpoint(node_tag, via_node)
+                    .await;
+                if let Err(e) = self
+                    .ensure_node_in_topology(
+                        node_tag,
+                        roles,
+                        link_listen_addr,
+                        None,
+                        auto_link.as_ref().map(|(from, to, ep)| (from.as_str(), to.as_str(), ep.clone())),
+                    )
+                    .await
+                {
+                    warn!(node = %node_tag, error = %e, "failed to sync active-enrolled node into topology");
+                }
                 self.db
                     .append_audit(
                         "bootstrap",
@@ -1914,13 +1997,33 @@ impl ControlClient {
                     SpecialPayload::DialEnrollResp {
                         success: true,
                         node_public_key: Some(pk),
+                        roles,
+                        link_listen_addr,
                         ..
                     },
                 ..
             } => {
                 self.db
-                    .upsert_node_if_unpinned(target_node_tag, &pk, &NodeRoles::default(), true)
+                    .upsert_node_if_unpinned(
+                        target_node_tag,
+                        &pk,
+                        roles.as_ref().unwrap_or(&NodeRoles::default()),
+                        true,
+                    )
                     .await?;
+                let ext_ip = extract_ip_from_addr(target_addr);
+                if let Err(e) = self
+                    .ensure_node_in_topology(
+                        target_node_tag,
+                        roles.as_ref(),
+                        link_listen_addr.as_deref(),
+                        ext_ip.as_deref(),
+                        Some((&relay_node_tag, target_node_tag, target_addr.to_string())),
+                    )
+                    .await
+                {
+                    warn!(node = %target_node_tag, error = %e, "failed to sync listening-enrolled node into topology");
+                }
                 self.db.revoke_passphrase(target_node_tag).await?;
                 self.db
                     .append_audit(
@@ -3365,4 +3468,169 @@ impl ControlClient {
             )),
         }
     }
+
+    async fn resolve_active_auto_link_endpoint(
+        &self,
+        node_tag: &str,
+        via_node: &str,
+    ) -> Option<(String, String, String)> {
+        let yaml = self.db.get_topology_yaml().await.ok()?;
+        let topo: TopologySpec = if yaml.trim().is_empty() {
+            TopologySpec::default()
+        } else {
+            serde_yaml::from_str(&yaml).ok()?
+        };
+        let target = topo.nodes.get(via_node)?;
+        let listen_addr = target.link_listener.as_ref()?.listen_addr.trim();
+        let port = listen_addr.rsplit_once(':').map(|(_, p)| p).unwrap_or("10802");
+        let ip = target.external_ips.first()?.trim();
+        if ip.is_empty() {
+            return None;
+        }
+        let ep = if ip.contains(':') && !ip.starts_with('[') {
+            format!("[{ip}]:{port}")
+        } else {
+            format!("{ip}:{port}")
+        };
+        Some((node_tag.to_string(), via_node.to_string(), ep))
+    }
+
+    /// Ensure an enrolled or bootstrap node exists in `topology_yaml` with its real `roles`,
+    /// `link_listener`, optional `external_ip`, and an initial mesh link when newly onboarded.
+    /// Never overwrites user-customized fields on nodes already present in the topology.
+    pub async fn ensure_node_in_topology(
+        &self,
+        node_tag: &str,
+        roles: Option<&NodeRoles>,
+        link_listen_addr: Option<&str>,
+        external_ip: Option<&str>,
+        auto_link: Option<(&str, &str, String)>,
+    ) -> Result<()> {
+        let _guard = self.topology_edit_lock.lock().await;
+        let yaml = self.db.get_topology_yaml().await?;
+        let mut topo: TopologySpec = if yaml.trim().is_empty() {
+            TopologySpec::default()
+        } else {
+            serde_yaml::from_str(&yaml)
+                .map_err(|e| ExposureError::Config(format!("parse topology yaml: {e}")))?
+        };
+
+        let mut changed = false;
+        let clean_listen = link_listen_addr
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let clean_ext_ip = external_ip
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+
+        if let Some(existing) = topo.nodes.get_mut(node_tag) {
+            if existing.roles == NodeRoles::default() {
+                if let Some(r) = roles {
+                    if !r.names().is_empty() {
+                        existing.roles = r.clone();
+                        changed = true;
+                    }
+                }
+            }
+            if existing.link_listener.is_none() {
+                if let Some(ref addr) = clean_listen {
+                    existing.link_listener = Some(LinkListenConfig {
+                        listen_addr: addr.clone(),
+                        allow_on_demand: None,
+                        allow_tunnel: None,
+                        allow_bootstrap: None,
+                    });
+                    changed = true;
+                }
+            }
+            if existing.external_ips.is_empty() {
+                if let Some(ref ip) = clean_ext_ip {
+                    existing.external_ips.push(ip.clone());
+                    changed = true;
+                }
+            }
+            if existing.roles.maintainer && existing.maintainer_template.is_none() {
+                topo.maintainer_templates
+                    .entry("default-maint".to_string())
+                    .or_insert_with(MaintainerConfig::default);
+                existing.maintainer_template = Some("default-maint".to_string());
+                changed = true;
+            }
+        } else {
+            let eff_roles = roles.cloned().unwrap_or_default();
+            let maint_tpl = if eff_roles.maintainer {
+                topo.maintainer_templates
+                    .entry("default-maint".to_string())
+                    .or_insert_with(MaintainerConfig::default);
+                Some("default-maint".to_string())
+            } else {
+                None
+            };
+            let spec = TopologyNodeSpec {
+                roles: eff_roles,
+                external_ips: clean_ext_ip.into_iter().collect(),
+                link_listener: clean_listen.map(|addr| LinkListenConfig {
+                    listen_addr: addr,
+                    allow_on_demand: None,
+                    allow_tunnel: None,
+                    allow_bootstrap: None,
+                }),
+                maintainer_template: maint_tpl,
+                ..Default::default()
+            };
+            topo.nodes.insert(node_tag.to_string(), spec);
+            changed = true;
+        }
+
+        if let Some((from_tag, to_tag, endpoint_addr)) = auto_link {
+            if from_tag != to_tag
+                && topo.nodes.contains_key(from_tag)
+                && topo.nodes.contains_key(to_tag)
+                && !endpoint_addr.trim().is_empty()
+            {
+                let link_exists = topo.links.iter().any(|l| {
+                    (l.from == from_tag && l.to == to_tag) || (l.from == to_tag && l.to == from_tag)
+                });
+                if !link_exists {
+                    topo.links.push(TopologyLinkSpec {
+                        from: from_tag.to_string(),
+                        to: to_tag.to_string(),
+                        peer_tag: None,
+                        mode: LinkMode::Tunnel,
+                        tunnel_direction: Some(TunnelDirection::Outbound),
+                        bidirectional: false,
+                        endpoints: vec![PeerEndpoint {
+                            address: endpoint_addr,
+                            priority: 10,
+                            weight: 100,
+                            max_bandwidth_bps: None,
+                        }],
+                        reverse_endpoints: Vec::new(),
+                        expected_client_addr: None,
+                        max_bandwidth_bps: None,
+                    });
+                    changed = true;
+                }
+            }
+        }
+
+        if changed {
+            let new_yaml = serde_yaml::to_string(&topo)
+                .map_err(|e| ExposureError::Config(format!("serialize topology yaml: {e}")))?;
+            self.db.set_topology_yaml(&new_yaml).await?;
+            *self.cached_topology.write().await = None;
+        }
+        Ok(())
+    }
+}
+
+fn extract_ip_from_addr(addr: &str) -> Option<String> {
+    let sa: SocketAddr = addr.trim().parse().ok()?;
+    let ip = canonical_ip(sa.ip());
+    if ip.is_unspecified() || ip.is_loopback() {
+        return None;
+    }
+    Some(ip.to_string())
 }

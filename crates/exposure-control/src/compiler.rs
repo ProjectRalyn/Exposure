@@ -2072,10 +2072,7 @@ pub fn compile_topology_full(
                 warnings.push(msg);
             }
         }
-        if source_pk.is_none()
-            && (link.mode == LinkMode::Tunnel
-                || (link.mode == LinkMode::OnDemand && link.bidirectional))
-        {
+        if source_pk.is_none() && matches!(link.mode, LinkMode::Tunnel | LinkMode::OnDemand) {
             let msg = format!(
                 "link '{} -> {}' source node '{}' is not enrolled (missing pinned public_key)",
                 link.from, link.to, link.from
@@ -2168,6 +2165,28 @@ pub fn compile_topology_full(
             adj.entry(link.from.clone())
                 .or_default()
                 .insert(link.to.clone());
+        }
+
+        if link.mode == LinkMode::OnDemand && !link.bidirectional && link_direction_valid {
+            let rev_list = peer_map.entry(link.to.clone()).or_default();
+            if !rev_list.iter().any(|p| p.node_tag == link.from) {
+                let rev_peer_tag = if rev_list.iter().any(|p| p.peer_tag == link.from) {
+                    format!("{}-inbound", link.from)
+                } else {
+                    link.from.clone()
+                };
+                rev_list.push(PeerConfig {
+                    peer_tag: rev_peer_tag,
+                    node_tag: link.from.clone(),
+                    public_key: source_pk.clone(),
+                    pubkey_fingerprint: None,
+                    mode: LinkMode::OnDemand,
+                    tunnel_direction: None,
+                    expected_client_addr: link.expected_client_addr.clone(),
+                    endpoints: vec![],
+                    max_bandwidth_bps: link.max_bandwidth_bps,
+                });
+            }
         }
 
         if link.mode == LinkMode::OnDemand && link.bidirectional {
@@ -4031,5 +4050,71 @@ mod tests {
         });
         assert!(!opted_out.abuseipdb.enabled);
         assert!(opted_out.abuseipdb.api_key.is_empty());
+    }
+
+    #[test]
+    fn unidirectional_on_demand_link_registers_inbound_peer_for_auth() {
+        let mut topo = TopologySpec::default();
+        topo.nodes.insert(
+            "boot".into(),
+            TopologyNodeSpec {
+                roles: NodeRoles {
+                    maintainer: true,
+                    ..Default::default()
+                },
+                link_listener: Some(LinkListenConfig {
+                    listen_addr: "0.0.0.0:10802".into(),
+                    allow_on_demand: None,
+                    allow_tunnel: None,
+                    allow_bootstrap: None,
+                }),
+                ..Default::default()
+            },
+        );
+        topo.nodes.insert(
+            "edge".into(),
+            TopologyNodeSpec {
+                roles: NodeRoles {
+                    ingress: true,
+                    ..Default::default()
+                },
+                link_listener: Some(LinkListenConfig {
+                    listen_addr: "0.0.0.0:11010".into(),
+                    allow_on_demand: None,
+                    allow_tunnel: None,
+                    allow_bootstrap: None,
+                }),
+                ..Default::default()
+            },
+        );
+        topo.links.push(TopologyLinkSpec {
+            from: "boot".into(),
+            to: "edge".into(),
+            peer_tag: None,
+            mode: LinkMode::OnDemand,
+            tunnel_direction: None,
+            bidirectional: false,
+            endpoints: vec![PeerEndpoint {
+                address: "203.0.113.5:11010".into(),
+                priority: 10,
+                weight: 100,
+                max_bandwidth_bps: None,
+            }],
+            reverse_endpoints: vec![],
+            expected_client_addr: None,
+            max_bandwidth_bps: None,
+        });
+        let mut pubkeys = HashMap::new();
+        pubkeys.insert("boot".into(), "pk-boot".into());
+        pubkeys.insert("edge".into(), "pk-edge".into());
+        let (rep, compiled) = compile_topology(&topo, "ctrl-pk", &pubkeys, &HashMap::new());
+        assert!(rep.valid, "errors: {:?}", rep.errors);
+        let edge_peers = &compiled["edge"].peers;
+        assert!(
+            edge_peers
+                .iter()
+                .any(|p| p.node_tag == "boot" && p.mode == LinkMode::OnDemand && p.endpoints.is_empty()),
+            "edge must accept authenticated inbound on-demand sessions from boot"
+        );
     }
 }
