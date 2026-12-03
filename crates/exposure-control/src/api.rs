@@ -1990,6 +1990,20 @@ struct RegisterPassphraseReq {
     via_hops: Vec<String>,
 }
 
+fn is_allowed_mesh_dial_ip(ip: IpAddr) -> bool {
+    let ip = canonical_ip(ip);
+    if is_public_routable_ip(ip) {
+        return true;
+    }
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_private()
+                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0b1100_0000) == 64)
+        }
+        IpAddr::V6(v6) => (v6.segments()[0] & 0xfe00) == 0xfc00,
+    }
+}
+
 async fn validate_dial_address_async(addr: &str) -> Result<(), &'static str> {
     let trimmed = addr.trim();
     let Some((host, port_s)) = trimmed.rsplit_once(':') else {
@@ -2010,8 +2024,8 @@ async fn validate_dial_address_async(addr: &str) -> Result<(), &'static str> {
         return Err("loopback target address is not allowed");
     }
     if let Ok(ip) = clean.parse::<IpAddr>() {
-        if !is_public_routable_ip(canonical_ip(ip)) {
-            return Err("private/internal or non-routable IP address is not allowed");
+        if !is_allowed_mesh_dial_ip(ip) {
+            return Err("loopback, link-local, or non-routable IP address is not allowed");
         }
         return Ok(());
     }
@@ -2021,8 +2035,8 @@ async fn validate_dial_address_async(addr: &str) -> Result<(), &'static str> {
     let mut saw_any = false;
     for sock in resolved {
         saw_any = true;
-        if !is_public_routable_ip(canonical_ip(sock.ip())) {
-            return Err("target hostname resolves to non-public/internal IP address");
+        if !is_allowed_mesh_dial_ip(sock.ip()) {
+            return Err("target hostname resolves to loopback, link-local, or non-routable IP address");
         }
     }
     if !saw_any {
