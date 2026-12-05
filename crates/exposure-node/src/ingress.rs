@@ -303,10 +303,13 @@ const MESH_H2_POOL_SHARDS: u64 = 4;
 static MESH_SHARD_SEQ: AtomicU64 = AtomicU64::new(0);
 static RAY_ID_SEQ: AtomicU64 = AtomicU64::new(1);
 
+static RAY_ID_BOOT_PREFIX: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+
 #[inline]
 fn fast_ray_id() -> String {
-    let seq = RAY_ID_SEQ.fetch_add(1, Ordering::Relaxed);
-    format!("{seq:016x}")
+    let boot = *RAY_ID_BOOT_PREFIX.get_or_init(rand::random::<u32>);
+    let seq = RAY_ID_SEQ.fetch_add(1, Ordering::Relaxed) as u32;
+    format!("{boot:08x}{seq:08x}")
 }
 
 /// Method + path of the request that triggered an offense.
@@ -4774,17 +4777,6 @@ impl IngressServer {
                     w_rule_id,
                     w_category,
                 ));
-                if self.logger.is_telemetry_silent() && logged_err.is_none() {
-                    #[cfg(feature = "bench-timing")]
-                    if bench_timer.enabled {
-                        bench_timer.data.resp_post_us = bench_timer.step_us();
-                        let b = bench_timer.finish();
-                        if let Ok(hv) = HeaderValue::from_str(&b.to_server_timing()) {
-                            resp.headers_mut().insert(exposure_core::bench_timing::SERVER_TIMING_HEADER, hv);
-                        }
-                    }
-                    return resp;
-                }
                 let (resp_parts, resp_body) = resp.into_parts();
                 let logged_body = LoggedResponseBody::wrap(
                     resp_body,
@@ -4845,7 +4837,7 @@ impl IngressServer {
                 resp
             }
             Err((err_status, err)) => {
-                if let Some((_, ref stale_entry)) = stale_fallback {
+                if let Some((_, stale_entry)) = stale_fallback.as_ref().filter(|_| err_status.is_server_error()) {
                     if stale_entry.is_servable(Instant::now()) {
                         self.cache.record_stale();
                         let lookup_h = orig_req_headers.as_ref().unwrap();

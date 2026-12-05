@@ -539,7 +539,7 @@ impl ControlDb {
         self.run(move |conn| {
             conn.execute(
                 "UPDATE nodes SET config_seq = CASE WHEN ?2 > config_seq THEN ?2 ELSE config_seq END,
-                                  config_revision = CASE WHEN ?3 != '' THEN ?3 ELSE config_revision END,
+                                  config_revision = CASE WHEN (?2 > config_seq OR (?2 = config_seq AND config_revision = '')) AND ?3 != '' THEN ?3 ELSE config_revision END,
                                   last_seen = ?4
                  WHERE node_tag = ?1",
                 params![node_tag, seq_i64, rev, Utc::now().to_rfc3339()],
@@ -1462,7 +1462,7 @@ fn clamp_control_retention(c: &mut ControlRetentionConfig) {
     c.audit_logs_retention_days = c.audit_logs_retention_days.min(3_650);
     c.audit_logs_max_rows = c.audit_logs_max_rows.min(10_000_000);
     c.config_releases_retention_days = c.config_releases_retention_days.min(3_650);
-    c.config_releases_max_count = c.config_releases_max_count.clamp(1, 100_000);
+    c.config_releases_max_count = c.config_releases_max_count.min(100_000);
     c.expired_passphrases_retention_hours = c.expired_passphrases_retention_hours.min(87_600);
     c.control_cleanup_interval_mins = c.control_cleanup_interval_mins.clamp(5, 10_080);
 }

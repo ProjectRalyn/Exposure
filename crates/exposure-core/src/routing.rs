@@ -292,33 +292,27 @@ pub fn normalize_path_for_match(raw_path: &str) -> String {
 
 fn percent_decode_path_chars(input: &str) -> String {
     let bytes = input.as_bytes();
-    let mut out = String::with_capacity(input.len());
+    let mut out = Vec::with_capacity(input.len());
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
             if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
                 let decoded = (hi << 4) | lo;
                 if decoded.is_ascii_graphic() && decoded != b'?' && decoded != b'#' {
-                    // Treat a percent-encoded backslash as a path separator too, so `..%5c`
-                    // cannot be viewed differently by rule matching vs. a `\`-aware backend.
-                    out.push(if decoded == b'\\' {
-                        '/'
-                    } else {
-                        decoded as char
-                    });
+                    out.push(if decoded == b'\\' { b'/' } else { decoded });
                     i += 3;
                     continue;
                 }
             }
         }
         if bytes[i] == b'\\' {
-            out.push('/');
+            out.push(b'/');
         } else {
-            out.push(bytes[i] as char);
+            out.push(bytes[i]);
         }
         i += 1;
     }
-    out
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn hex_val(b: u8) -> Option<u8> {

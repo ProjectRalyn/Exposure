@@ -702,14 +702,12 @@ pub struct NodeLogger {
     dirty: AtomicBool,
     last_checkpoint_at: StdMutex<Option<Instant>>,
     hmac_cache: DashMap<String, String>,
-    telemetry_silent: AtomicBool,
 }
 
 impl NodeLogger {
     pub fn new(node_tag: impl Into<String>, cfg: LoggerConfig) -> Result<Arc<Self>> {
         let tag = node_tag.into();
         let cfg = ensure_strong_hmac_key(cfg);
-        let is_silent = cfg.sample_rate <= 0.0 && !cfg.protection.access_log_stdout;
         let writer = SegmentWriter::new(cfg.segment.clone(), &tag)?;
         let dos_guard = Arc::new(LogDoSGuard::new(&cfg.protection));
 
@@ -768,7 +766,6 @@ impl NodeLogger {
             dirty: AtomicBool::new(false),
             last_checkpoint_at: StdMutex::new(None),
             hmac_cache: DashMap::new(),
-            telemetry_silent: AtomicBool::new(is_silent),
         }))
     }
 
@@ -822,23 +819,12 @@ impl NodeLogger {
         .await
         .map_err(|e| exposure_core::ExposureError::Storage(format!("logger update join: {e}")))??;
 
-        self.telemetry_silent.store(
-            new_cfg.sample_rate <= 0.0 && !new_cfg.protection.access_log_stdout,
-            Ordering::Relaxed,
-        );
-        self.hmac_cache.clear();
         *self.cfg.write().await = Arc::new(new_cfg);
+        self.hmac_cache.clear();
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-
-    #[inline]
-    pub fn is_telemetry_silent(&self) -> bool {
-        self.telemetry_silent.load(Ordering::Relaxed)
-    }
-
-    #[inline]
+        #[inline]
     fn cached_hmac_ip(&self, hmac_key: &str, canon_ip: &str) -> String {
         if let Some(v) = self.hmac_cache.get(canon_ip) {
             return v.value().clone();
@@ -850,6 +836,7 @@ impl NodeLogger {
         tag
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn record_session(
         &self,
         role: &str,

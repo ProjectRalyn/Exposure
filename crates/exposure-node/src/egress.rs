@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::BufReader;
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -95,7 +95,7 @@ struct PooledH1Sender {
 }
 
 type H1Pool =
-    Arc<DashMap<BackendPoolKey, Arc<std::sync::Mutex<Vec<PooledH1Sender>>>>>;
+    Arc<DashMap<BackendPoolKey, Arc<std::sync::Mutex<VecDeque<PooledH1Sender>>>>>;
 
 /// Response body wrapper that returns an HTTP/1.1 keep-alive connection to the pool only after the
 /// body has been fully consumed.
@@ -172,11 +172,18 @@ fn push_h1_pool_raw(
     }
     let bucket = pool
         .entry(key.clone())
-        .or_insert_with(|| Arc::new(std::sync::Mutex::new(Vec::new())))
+        .or_insert_with(|| Arc::new(std::sync::Mutex::new(VecDeque::new())))
         .clone();
     let mut guard = bucket.lock().unwrap_or_else(|e| e.into_inner());
+    while let Some(front) = guard.front() {
+        if front.sender.is_closed() || front.last_used.elapsed() >= BACKEND_POOL_IDLE_TTL {
+            guard.pop_front();
+        } else {
+            break;
+        }
+    }
     if guard.len() < BACKEND_H1_POOL_MAX_IDLE {
-        guard.push(PooledH1Sender {
+        guard.push_back(PooledH1Sender {
             sender,
             last_used: Instant::now(),
         });
@@ -1704,9 +1711,6 @@ impl EgressHandler {
                     },
                     upstream_proto,
                 ));
-                if self.logger.is_telemetry_silent() && logged_err.is_none() {
-                    return final_resp;
-                }
                 let (resp_parts, resp_body) = final_resp.into_parts();
                 let logged_body = LoggedResponseBody::wrap(
                     resp_body,
@@ -2058,7 +2062,7 @@ impl EgressHandler {
             let mut guard = bucket.lock().unwrap_or_else(|e| e.into_inner());
             let mut ready = None;
             let mut busy = Vec::new();
-            while let Some(item) = guard.pop() {
+            while let Some(item) = guard.pop_back() {
                 if item.sender.is_closed() || item.last_used.elapsed() >= BACKEND_POOL_IDLE_TTL {
                     continue;
                 }
@@ -2070,7 +2074,7 @@ impl EgressHandler {
             }
             for item in busy {
                 if guard.len() < BACKEND_H1_POOL_MAX_IDLE {
-                    guard.push(item);
+                    guard.push_back(item);
                 }
             }
             ready

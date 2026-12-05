@@ -2902,7 +2902,7 @@ pub fn compute_control_hops(
     queue.push_back(vec![control_id.to_string(), bootstrap_node.to_string()]);
 
     while let Some(path) = queue.pop_front() {
-        if path.len() > MAX_HOP_PATH_LEN {
+        if path.len() >= MAX_HOP_PATH_LEN {
             continue;
         }
         let last = path.last().unwrap().as_str();

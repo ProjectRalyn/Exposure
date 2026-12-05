@@ -231,7 +231,7 @@ impl LinkBandwidthController {
                     }
                 }
             } else {
-                st.tokens = st.tokens.min(burst_for_cap(cap)).max(burst_for_cap(cap));
+                st.tokens = burst_for_cap(cap);
             }
         }
     }

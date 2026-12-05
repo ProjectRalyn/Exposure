@@ -1,7 +1,7 @@
 use regex::RegexBuilder;
 use serde::{Deserialize, Serialize};
 
-/// Hard NFA/DFA size cap per compiled regex to guarantee linear-time O(N) evaluation and zero ReDoS.
+/// Hard NFA/DFA size cap per compiled regex to guarantee linear-time O(N) evaluation and linear-time matching.
 pub const CRS_REGEX_SIZE_LIMIT: usize = 256 * 1024;
 /// Maximum rules accepted from a CRS sync to bound memory & config payload size.
 pub const MAX_CRS_RULES: usize = 1024;
@@ -502,7 +502,9 @@ pub fn parse_crs_conf(file_name: &str, conf_text: &str) -> (Vec<WafRuleDescripto
         }
         // Skip chained follower rules (multi-condition chains require full ModSecurity TX engine)
         if in_chain {
-            in_chain = line.contains(",chain") || line.contains("\"chain,");
+            in_chain = split_secrule(&line)
+                .map(|(_, _, actions_quoted)| has_action_flag(actions_quoted, "chain"))
+                .unwrap_or(false);
             continue;
         }
 

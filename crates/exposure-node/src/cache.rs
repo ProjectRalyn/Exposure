@@ -588,6 +588,12 @@ impl EdgeCache {
             return None;
         }
 
+        if not_modified_headers.contains_key(header::VARY) {
+            let new_vary = parse_vary_headers(not_modified_headers);
+            if new_vary.as_ref() != Some(&old_entry.vary_headers) {
+                return None;
+            }
+        }
         let mut merged_headers = old_entry.headers.clone();
         for h in [
             header::CACHE_CONTROL,

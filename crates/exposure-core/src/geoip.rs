@@ -194,6 +194,14 @@ impl GeoIpDatabase {
             let s = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap());
             let e = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap());
             let cc = [bytes[pos + 8], bytes[pos + 9]];
+            if s > e || !cc.iter().all(|b| b.is_ascii_uppercase()) {
+                return Err("invalid geoip v4 interval".to_string());
+            }
+            if let Some(&(_, prev_e, _)) = v4.last() {
+                if s <= prev_e {
+                    return Err("unsorted or overlapping geoip v4 interval".to_string());
+                }
+            }
             v4.push((s, e, cc));
             pos += 10;
         }
@@ -210,6 +218,14 @@ impl GeoIpDatabase {
             let s = u128::from_le_bytes(bytes[pos..pos + 16].try_into().unwrap());
             let e = u128::from_le_bytes(bytes[pos + 16..pos + 32].try_into().unwrap());
             let cc = [bytes[pos + 32], bytes[pos + 33]];
+            if s > e || !cc.iter().all(|b| b.is_ascii_uppercase()) {
+                return Err("invalid geoip v6 interval".to_string());
+            }
+            if let Some(&(_, prev_e, _)) = v6.last() {
+                if s <= prev_e {
+                    return Err("unsorted or overlapping geoip v6 interval".to_string());
+                }
+            }
             v6.push((s, e, cc));
             pos += 34;
         }
