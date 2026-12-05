@@ -24,7 +24,7 @@ use crate::mux::{IncomingMuxStream, MuxSession};
 use crate::noise::NoiseStream;
 use crate::probe::EndpointProbeTracker;
 use crate::qos::{LinkLoadSnapshot, MuxStream, default_qos_for_stream_kind};
-use crate::transport::{TcpTransport, Transport};
+use crate::transport::{MultiTransport, Transport};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_CONCURRENT_HANDSHAKES: usize = 256;
@@ -135,7 +135,7 @@ impl LinkManager {
             is_control,
             peers,
             probe_cfg,
-            Arc::new(TcpTransport),
+            Arc::new(MultiTransport),
         )
     }
 

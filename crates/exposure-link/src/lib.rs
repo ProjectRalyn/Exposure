@@ -9,4 +9,4 @@ pub mod transport;
 pub use manager::LinkManager;
 pub use mux::{IncomingMuxStream, MuxSession};
 pub use qos::{LinkBandwidthController, LinkLoadSnapshot, MuxStream, default_qos_for_stream_kind};
-pub use transport::{TcpTransport, Transport};
+pub use transport::{H2Transport, MultiTransport, ParsedEndpoint, QuicTransport, TcpTransport, TlsTransport, Transport, TransportScheme, WsTransport};
