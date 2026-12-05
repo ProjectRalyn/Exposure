@@ -2489,31 +2489,43 @@ export function createSecurityView({ api, store }) {
       key: "security-shell",
       html: `
         <div class="subtabs-bar">
-          <div class="subtabs-list">
-            <button type="button" class="subtab-btn" data-sec-sub="buckets">
-              ${esc(t("Buckets"))} <span id="sec-cnt-buckets" class="subtab-count">0</span>
-            </button>
-            <button type="button" class="subtab-btn" data-sec-sub="antibot">
-              ${esc(t("Antibot & Geo"))} <span id="sec-cnt-antibot" class="subtab-count">0</span>
-            </button>
-            <button type="button" class="subtab-btn" data-sec-sub="waf">
-              ${esc(t("WAF (OWASP CRS)"))} <span id="sec-cnt-waf" class="subtab-count">0</span>
-            </button>
-            <button type="button" class="subtab-btn" data-sec-sub="intel">
-              ${esc(t("Threat Intel & Honeypot"))}
-            </button>
-            <button type="button" class="subtab-btn" data-sec-sub="exempt">
-              ${esc(t("IP Exemption List"))}
-            </button>
-            <button type="button" class="subtab-btn" data-sec-sub="bans">
-              ${esc(t("Bans"))}
-            </button>
-            <button type="button" class="subtab-btn" data-sec-sub="geoip">
-              ${esc(t("GeoIP DB"))}
-            </button>
-            <button type="button" class="subtab-btn" data-sec-sub="pages">
-              ${esc(t("Custom Error & PoW Pages"))}
-            </button>
+          <div class="ef-subtab-groups">
+            <div class="ef-subtab-group">
+              <span class="ef-group-tag">01 // ${esc(t("Policies"))}</span>
+              <button type="button" class="subtab-btn" data-sec-sub="buckets">
+                ${esc(t("Buckets"))} <span id="sec-cnt-buckets" class="subtab-count">0</span>
+              </button>
+              <button type="button" class="subtab-btn" data-sec-sub="antibot">
+                ${esc(t("Antibot & Geo"))} <span id="sec-cnt-antibot" class="subtab-count">0</span>
+              </button>
+              <button type="button" class="subtab-btn" data-sec-sub="waf">
+                ${esc(t("WAF (OWASP CRS)"))} <span id="sec-cnt-waf" class="subtab-count">0</span>
+              </button>
+            </div>
+            <div class="ef-subtab-group">
+              <span class="ef-group-tag">02 // ${esc(t("Engines"))}</span>
+              <button type="button" class="subtab-btn" data-sec-sub="intel">
+                ${esc(t("Threat Intel & Honeypot"))}
+              </button>
+              <button type="button" class="subtab-btn" data-sec-sub="geoip">
+                ${esc(t("GeoIP DB"))}
+              </button>
+            </div>
+            <div class="ef-subtab-group">
+              <span class="ef-group-tag">03 // ${esc(t("Enforcement"))}</span>
+              <button type="button" class="subtab-btn" data-sec-sub="bans">
+                ${esc(t("Bans"))}
+              </button>
+              <button type="button" class="subtab-btn" data-sec-sub="exempt">
+                ${esc(t("IP Exemption List"))}
+              </button>
+            </div>
+            <div class="ef-subtab-group">
+              <span class="ef-group-tag">04 // ${esc(t("Appearance"))}</span>
+              <button type="button" class="subtab-btn" data-sec-sub="pages">
+                ${esc(t("Custom Pages"))}
+              </button>
+            </div>
           </div>
           <div class="btn-row">
             <button type="button" id="btn-sec-add-bucket" class="btn sm primary hidden">${esc(t("+ New Bucket Set"))}</button>

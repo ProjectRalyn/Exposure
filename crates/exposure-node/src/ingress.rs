@@ -37,6 +37,8 @@ use tokio::sync::{Mutex, OwnedSemaphorePermit, RwLock, Semaphore};
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 use tracing::{debug, info, warn};
+#[cfg(test)]
+use uuid::Uuid;
 
 use crate::abuseipdb::{AbuseIpDbClient, AbuseReportFacts, ReportOutcome};
 use crate::ban::{AutoBanManager, OffenseContext, OffenseKind};

@@ -1,110 +1,189 @@
-/* Exposure Control Plane — Architectural Immersive Design System */
+/* ==========================================================================
+   Exposure Control Plane — Endfield Industrial Editorial Design System
+   Strictly follows https://github.com/icaruszezen/endfield-ui (pure vanilla CSS)
+   Six Core Principles:
+   1. Paper & ink are the body; Signal Yellow (#fffa00) is strictly a signal.
+   2. Offset hero, edge-docked metadata.
+   3. Meaningful shapes (sharp 0-4px mechanics, capsules for short statuses).
+   4. Dual typography (CJK sans for reading, uppercase mono English for structure).
+   5. Budgeted technical texture (subtle dot-grid + 3px CMY registration bar).
+   6. Short, crisp motion (0.18s-0.22s, zero bounce).
+   ========================================================================== */
 
-:root {
-  color-scheme: dark;
-  --font-sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
-  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
-
-  /* Deep immersive dark canvas with clear 3-step surface elevation */
-  --bg: #080808;
-  --secondary-bg: #111111;
-  --bg-subtle: #111111;
-  --surface: #111111;
-  --surface-2: #181818;
-  --surface-3: #222222;
-  --surface-overlay: rgba(0, 0, 0, 0.80);
-
-  /* Crisp 1px architectural hairlines — visible without heavy grey boxes */
-  --line: rgba(255, 255, 255, 0.12);
-  --subtle-line: rgba(255, 255, 255, 0.08);
-  --border: rgba(255, 255, 255, 0.09);
-  --border-hi: rgba(255, 255, 255, 0.22);
-
-  /* High-legibility ink hierarchy (soft off-white prevents halation on #080808) */
-  --text: #e6e6e6;
-  --text-2: #c4c4c4;
-  --muted: #8e8e93;
-
-  --accent: #5ea3d0;
-  --accent-hi: #80c2ed;
-  --accent-dim: rgba(94, 163, 208, 0.15);
-  --accent-border: rgba(94, 163, 208, 0.42);
-
-  --btn-primary-bg: #e6e6e6;
-  --btn-primary-fg: #080808;
-  --btn-primary-hover: #ffffff;
-
-  --ok: #34d399;
-  --ok-fg: #052e1e;
-  --ok-dim: rgba(52, 211, 153, 0.13);
-  --warn: #f5b041;
-  --warn-fg: #2b1900;
-  --warn-dim: rgba(245, 176, 65, 0.14);
-  --danger: #f87171;
-  --danger-fg: #2d0606;
-  --danger-dim: rgba(248, 113, 113, 0.15);
-  --purple: #a78bfa;
-  --cyan: #38bcd4;
-  --orange: #fb923c;
-  --pink: #f472b6;
-
-  --r-sm: 0px;
-  --r-md: 0px;
-  --r-lg: 0px;
-  --r-pill: 0px;
-  --shadow-sm: none;
-  --shadow-md: 0 6px 20px rgba(0, 0, 0, 0.55);
-  --shadow-lg: 0 16px 40px rgba(0, 0, 0, 0.75);
-  --focus-ring: 0 0 0 2px var(--accent-border);
-  --sidebar-w: 212px;
-  --topbar-h: 48px;
-}
-
+:root,
 :root[data-theme="light"] {
   color-scheme: light;
-  --bg: #ffffff;
-  --secondary-bg: #f3f3f3;
-  --bg-subtle: #f3f3f3;
-  --surface: #f3f3f3;
-  --surface-2: #e9e9e9;
-  --surface-3: #dedede;
-  --surface-overlay: rgba(0, 0, 0, 0.42);
+  --font-sans: "Inter", "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", "SFMono-Regular", ui-monospace, Menlo, Monaco, Consolas, monospace;
 
-  --line: rgba(0, 0, 0, 0.15);
-  --subtle-line: rgba(0, 0, 0, 0.08);
-  --border: rgba(0, 0, 0, 0.10);
-  --border-hi: rgba(0, 0, 0, 0.28);
+  /* Endfield Official Light Tokens (Paper & Ink) */
+  --ef-surface: #ffffff;
+  --ef-surface-raised: #fafafa;
+  --ef-surface-sunken: #f2f2f2;
+  --ef-surface-muted: #e6e6e6;
+  --ef-surface-inverse: #191919;
 
-  --text: #161616;
-  --text-2: #383838;
-  --muted: #5e5e5e;
+  --ef-ink: #191919;
+  --ef-ink-secondary: #626262;
+  --ef-ink-tertiary: #8a8a8a;
+  --ef-ink-disabled: #b3b3b3;
+  --ef-ink-inverse: #ffffff;
 
-  --accent: #2563eb;
-  --accent-hi: #1d4ed8;
-  --accent-dim: rgba(37, 99, 235, 0.10);
-  --accent-border: rgba(37, 99, 235, 0.35);
+  --ef-line: #d9d9d9;
+  --ef-line-strong: #b3b3b3;
 
-  --btn-primary-bg: #161616;
-  --btn-primary-fg: #ffffff;
-  --btn-primary-hover: #333333;
+  --ef-action: #fffa00;
+  --ef-action-pressed: #eeea00;
+  --ef-on-action: #191919;
+  --ef-accent-ink: #6b5d00;
 
-  --ok: #057a55;
+  --ef-control: #383838;
+  --ef-control-hover: #484848;
+  --ef-control-pressed: #282828;
+  --ef-on-control: #eeeeee;
+
+  --ef-focus: #191919;
+  --ef-scrim: rgba(0, 0, 0, 0.50);
+
+  --ef-danger: #de0909;
+  --ef-success: #007f43;
+  --ef-warning: #b74e00;
+  --ef-info: #25759f;
+
+  --ef-reg-magenta: #ec008c;
+  --ef-reg-cyan: #00aeef;
+  --ef-reg-yellow: #fff200;
+
+  /* Map legacy Exposure Control variables onto Endfield tokens */
+  --bg: var(--ef-surface);
+  --secondary-bg: var(--ef-surface-raised);
+  --bg-subtle: var(--ef-surface-sunken);
+  --surface: var(--ef-surface-raised);
+  --surface-2: var(--ef-surface-sunken);
+  --surface-3: var(--ef-surface-muted);
+  --surface-overlay: var(--ef-scrim);
+
+  --line: var(--ef-line);
+  --subtle-line: rgba(25, 25, 25, 0.07);
+  --border: var(--ef-line);
+  --border-hi: var(--ef-line-strong);
+
+  --text: var(--ef-ink);
+  --text-2: var(--ef-ink-secondary);
+  --muted: var(--ef-ink-tertiary);
+
+  --accent: var(--ef-accent-ink);
+  --accent-hi: var(--ef-ink);
+  --accent-dim: rgba(255, 250, 0, 0.24);
+  --accent-border: rgba(107, 93, 0, 0.45);
+
+  --btn-primary-bg: var(--ef-action);
+  --btn-primary-fg: var(--ef-on-action);
+  --btn-primary-hover: var(--ef-action-pressed);
+
+  --ok: var(--ef-success);
   --ok-fg: #ffffff;
-  --ok-dim: rgba(5, 122, 85, 0.11);
-  --warn: #b45309;
+  --ok-dim: rgba(0, 127, 67, 0.10);
+  --warn: var(--ef-warning);
   --warn-fg: #ffffff;
-  --warn-dim: rgba(180, 83, 9, 0.12);
-  --danger: #dc2626;
+  --warn-dim: rgba(183, 78, 0, 0.11);
+  --danger: var(--ef-danger);
   --danger-fg: #ffffff;
-  --danger-dim: rgba(220, 38, 38, 0.11);
-  --purple: #6d28d9;
-  --cyan: #0e7490;
-  --orange: #c2410c;
-  --pink: #be185d;
+  --danger-dim: rgba(222, 9, 9, 0.10);
+  --purple: #904ef0;
+  --cyan: #06a2a2;
+  --orange: #fc6c00;
+  --pink: #ec008c;
+
+  --r-sm: 2px;
+  --r-md: 4px;
+  --r-lg: 0px;
+  --r-pill: 999px;
+  --shadow-sm: none;
+  --shadow-md: 0 0 24px rgba(0, 0, 0, 0.10);
+  --shadow-lg: 0 0 40px rgba(0, 0, 0, 0.16);
+  --focus-ring: 0 0 0 2px var(--ef-focus);
+  --sidebar-w: 224px;
+  --topbar-h: 52px;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+
+  /* Endfield Official Dark Tokens (Smoke Black & Ink) */
+  --ef-surface: #141414;
+  --ef-surface-raised: #1f1f1f;
+  --ef-surface-sunken: #000000;
+  --ef-surface-muted: #282828;
+  --ef-surface-inverse: #fafafa;
+
+  --ef-ink: #fafafa;
+  --ef-ink-secondary: #b3b3b3;
+  --ef-ink-tertiary: #8a8a8a;
+  --ef-ink-disabled: #626262;
+  --ef-ink-inverse: #191919;
+
+  --ef-line: #383838;
+  --ef-line-strong: #626262;
+
+  --ef-action: #fffa00;
+  --ef-action-pressed: #eeea00;
+  --ef-on-action: #191919;
+  --ef-accent-ink: #fffa00;
+
+  --ef-control: #383838;
+  --ef-control-hover: #484848;
+  --ef-control-pressed: #282828;
+  --ef-on-control: #eeeeee;
+
+  --ef-focus: #fffa00;
+  --ef-scrim: rgba(0, 0, 0, 0.72);
+
+  --ef-danger: #f74040;
+  --ef-success: #00d872;
+  --ef-warning: #fc6c00;
+  --ef-info: #2d8fc2;
+
+  --bg: var(--ef-surface);
+  --secondary-bg: var(--ef-surface-raised);
+  --bg-subtle: var(--ef-surface-sunken);
+  --surface: var(--ef-surface-raised);
+  --surface-2: var(--ef-surface-muted);
+  --surface-3: #303030;
+  --surface-overlay: var(--ef-scrim);
+
+  --line: var(--ef-line);
+  --subtle-line: rgba(255, 255, 255, 0.06);
+  --border: var(--ef-line);
+  --border-hi: var(--ef-line-strong);
+
+  --text: var(--ef-ink);
+  --text-2: var(--ef-ink-secondary);
+  --muted: var(--ef-ink-tertiary);
+
+  --accent: var(--ef-action);
+  --accent-hi: var(--ef-action);
+  --accent-dim: rgba(255, 250, 0, 0.14);
+  --accent-border: rgba(255, 250, 0, 0.45);
+
+  --btn-primary-bg: var(--ef-action);
+  --btn-primary-fg: var(--ef-on-action);
+  --btn-primary-hover: var(--ef-action-pressed);
+
+  --ok: var(--ef-success);
+  --ok-fg: #052e1e;
+  --ok-dim: rgba(0, 216, 114, 0.12);
+  --warn: var(--ef-warning);
+  --warn-fg: #191919;
+  --warn-dim: rgba(252, 108, 0, 0.14);
+  --danger: var(--ef-danger);
+  --danger-fg: #ffffff;
+  --danger-dim: rgba(247, 64, 64, 0.14);
 
   --shadow-sm: none;
-  --shadow-md: 0 6px 18px rgba(0, 0, 0, 0.10);
-  --shadow-lg: 0 14px 36px rgba(0, 0, 0, 0.18);
+  --shadow-md: 0 0 28px rgba(0, 0, 0, 0.65);
+  --shadow-lg: 0 0 48px rgba(0, 0, 0, 0.85);
+  --focus-ring: 0 0 0 2px var(--ef-focus);
 }
 
 *, *::before, *::after { box-sizing: border-box; }
@@ -1781,4 +1860,341 @@ input::placeholder, textarea::placeholder { color: var(--muted); opacity: 0.9; }
   .topbar-divider { display: none; }
   .form-grid, .inspector-row { grid-template-columns: 1fr; }
   .form-grid .span-2 { grid-column: span 1; }
+}
+
+
+/* ==========================================================================
+   Endfield Industrial Editorial Visual Layer (Pure Vanilla CSS)
+   ========================================================================== */
+
+/* Subtle budgeted technical dot-grid on main workspace canvas */
+body {
+  background-color: var(--ef-surface);
+  color: var(--ef-ink);
+  background-image: radial-gradient(var(--ef-line) 1px, transparent 1px);
+  background-size: 24px 24px;
+}
+
+/* 3-color CMY Editorial Registration Stripe */
+.ef-reg-bar {
+  display: flex;
+  height: 3px;
+  width: 100%;
+  flex-shrink: 0;
+}
+.ef-reg-bar span { flex: 1; display: block; }
+.ef-reg-bar .c { background: var(--ef-reg-cyan); }
+.ef-reg-bar .m { background: var(--ef-reg-magenta); }
+.ef-reg-bar .y { background: var(--ef-reg-yellow); }
+
+/* Sidebar: sharp industrial rail */
+.sidebar {
+  background: var(--ef-surface-raised);
+  border-right: 1px solid var(--ef-line);
+}
+.sidebar-head {
+  border-bottom: 1px solid var(--ef-line);
+  padding: 14px 16px;
+}
+.ef-brand-meta {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--ef-ink-tertiary);
+  margin-top: 2px;
+}
+.nav-group-label {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--ef-ink-tertiary);
+  padding: 10px 14px 4px;
+}
+.nav-group-label::before {
+  content: "// ";
+  color: var(--ef-line-strong);
+}
+.nav-item {
+  border-radius: 0;
+  border-left: 3px solid transparent;
+  transition: background-color 0.18s cubic-bezier(0.2, 0, 0, 1),
+              color 0.18s cubic-bezier(0.2, 0, 0, 1),
+              border-color 0.18s cubic-bezier(0.2, 0, 0, 1);
+}
+.nav-item:hover {
+  background: var(--ef-surface-sunken);
+  color: var(--ef-ink);
+}
+.nav-item.active {
+  background: var(--ef-surface-inverse);
+  color: var(--ef-ink-inverse);
+  border-left-color: var(--ef-action);
+  font-weight: 600;
+}
+.nav-item.active .nav-badge {
+  background: var(--ef-action);
+  color: var(--ef-on-action);
+  border-color: transparent;
+}
+
+/* Topbar & Deploy Bar */
+.topbar {
+  background: var(--ef-surface);
+  border-bottom: 1px solid var(--ef-line);
+}
+#page-title {
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+.deploy-bar {
+  background: var(--ef-surface-raised);
+  border-bottom: 1px solid var(--ef-line-strong);
+  border-left: 4px solid var(--ef-action);
+}
+
+/* Panels: Endfield Principle — NO heavy 4-sided borders on every card.
+   Use surface elevation + 2px top structural hairline instead. */
+.panel {
+  background: var(--ef-surface-raised);
+  border: none;
+  border-top: 2px solid var(--ef-line-strong);
+  border-bottom: 1px solid var(--ef-line);
+  border-radius: 0;
+  box-shadow: none;
+  position: relative;
+}
+.panel-header {
+  border-bottom: 1px solid var(--ef-line);
+  padding-bottom: 10px;
+  margin-bottom: 14px;
+}
+.panel-header h3 {
+  font-size: 13.5px;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.panel-header h3::before {
+  content: "";
+  display: inline-block;
+  width: 6px;
+  height: 14px;
+  background: var(--ef-surface-inverse);
+  flex-shrink: 0;
+}
+
+/* KPI Cards: subtle viewfinder corner bracket + crisp data contrast */
+.kpi-card, .stat-card {
+  background: var(--ef-surface-raised);
+  border: none;
+  border-top: 2px solid var(--ef-surface-inverse);
+  border-bottom: 1px solid var(--ef-line);
+  border-radius: 0;
+  position: relative;
+}
+.kpi-card::after {
+  content: "";
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 8px;
+  height: 8px;
+  border-top: 1.5px solid var(--ef-line-strong);
+  border-right: 1.5px solid var(--ef-line-strong);
+  pointer-events: none;
+}
+.kpi-label {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--ef-ink-secondary);
+}
+
+/* Buttons: sharp 2-4px micro-radius, Signal Yellow strictly for primary CTA */
+.btn {
+  border-radius: 3px;
+  font-weight: 600;
+  transition: background-color 0.16s ease, color 0.16s ease, border-color 0.16s ease, transform 0.12s ease;
+}
+.btn:active:not(:disabled) {
+  transform: translateY(1px);
+}
+.btn.primary {
+  background: var(--ef-action);
+  color: var(--ef-on-action);
+  border: 1px solid var(--ef-action);
+}
+.btn.primary:hover:not(:disabled) {
+  background: var(--ef-action-pressed);
+  border-color: var(--ef-action-pressed);
+}
+.btn.ghost {
+  border: 1px solid var(--ef-line);
+  background: transparent;
+  color: var(--ef-ink);
+}
+.btn.ghost:hover:not(:disabled) {
+  background: var(--ef-surface-sunken);
+  border-color: var(--ef-line-strong);
+}
+.btn.danger {
+  background: var(--ef-danger);
+  color: #ffffff;
+  border: 1px solid var(--ef-danger);
+}
+
+/* Capsules strictly for short status pills & counts */
+.pill {
+  border-radius: 999px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  letter-spacing: 0.04em;
+  font-weight: 600;
+}
+
+/* Grouped Subtabs Bar (Endfield Structured Navigation) */
+.subtabs-bar {
+  background: var(--ef-surface-raised);
+  border: none;
+  border-top: 1px solid var(--ef-line);
+  border-bottom: 2px solid var(--ef-line-strong);
+  padding: 8px 12px;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.ef-subtab-groups {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 14px;
+}
+.ef-subtab-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding-right: 14px;
+  border-right: 1px solid var(--ef-line);
+}
+.ef-subtab-group:last-child {
+  border-right: none;
+  padding-right: 0;
+}
+.ef-group-tag {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--ef-ink-tertiary);
+  margin-right: 4px;
+  user-select: none;
+}
+.subtab-btn {
+  border-radius: 2px;
+  border: 1px solid transparent;
+  border-bottom: 2px solid transparent;
+  font-size: 12px;
+  font-weight: 500;
+  padding: 5px 10px;
+  transition: background-color 0.16s ease, color 0.16s ease, border-color 0.16s ease;
+}
+.subtab-btn:hover {
+  background: var(--ef-surface-sunken);
+  color: var(--ef-ink);
+}
+.subtab-btn.active {
+  background: var(--ef-surface-inverse);
+  color: var(--ef-ink-inverse);
+  border-bottom-color: var(--ef-action);
+  font-weight: 600;
+}
+.subtab-btn.active .subtab-count {
+  background: var(--ef-action);
+  color: var(--ef-on-action);
+}
+
+/* Collapsible Advanced Technical Disclosure */
+details.ef-advanced {
+  margin-top: 14px;
+  background: var(--ef-surface-sunken);
+  border-left: 3px solid var(--ef-line-strong);
+  padding: 10px 14px;
+}
+details.ef-advanced[open] {
+  border-left-color: var(--ef-action);
+}
+details.ef-advanced > summary {
+  cursor: pointer;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--ef-ink-secondary);
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  user-select: none;
+}
+details.ef-advanced > summary::-webkit-details-marker { display: none; }
+details.ef-advanced > summary::before {
+  content: "[+]";
+  color: var(--ef-accent-ink);
+  font-weight: 700;
+}
+details.ef-advanced[open] > summary::before {
+  content: "[-]";
+}
+details.ef-advanced > .ef-advanced-body {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px dashed var(--ef-line);
+}
+
+/* Inputs, Selects, Textareas — crisp bordered fields with high-contrast focus */
+input[type="text"], input[type="password"], input[type="number"],
+input[type="search"], input[type="url"], input[type="datetime-local"],
+select, textarea {
+  background: var(--ef-surface);
+  color: var(--ef-ink);
+  border: 1px solid var(--ef-line-strong);
+  border-radius: 2px;
+}
+input:focus, select:focus, textarea:focus {
+  outline: none;
+  border-color: var(--ef-focus);
+  box-shadow: var(--focus-ring);
+}
+
+/* Modals, Drawers & Login Card: full crisp 1px border + editorial ambient shadow */
+.modal-card, .drawer-panel, .login-card {
+  background: var(--ef-surface);
+  border: 1px solid var(--ef-line-strong);
+  border-top: 3px solid var(--ef-action);
+  border-radius: 0;
+  box-shadow: var(--shadow-lg);
+}
+
+/* Tables: industrial horizontal rules, zero zebra noise */
+table th {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--ef-ink-secondary);
+  background: var(--ef-surface-sunken);
+  border-bottom: 1.5px solid var(--ef-line-strong);
+}
+table td {
+  border-bottom: 1px solid var(--ef-line);
+}
+table tbody tr:hover {
+  background: var(--ef-surface-sunken);
 }

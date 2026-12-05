@@ -935,5 +935,13 @@
   "6 hours": "6 小时",
   "24 hours": "24 小时",
   "7 days": "7 天",
-  "Published evidence: {host} · {method} {path} · UA \"{ua}\" (query string stripped)": "上报内容：{host} · {method} {path} · UA \"{ua}\"（已去除查询串）"
+  "Published evidence: {host} · {method} {path} · UA \"{ua}\" (query string stripped)": "上报内容：{host} · {method} {path} · UA \"{ua}\"（已去除查询串）",
+  "Policies": "策略模板",
+  "Engines": "检测引擎",
+  "Enforcement": "处置与豁免",
+  "Appearance": "页面外观",
+  "Custom Pages": "自定义页面",
+  "Mesh Listener Defaults": "网格监听默认配置",
+  "Privacy Logger & Telemetry": "隐私日志与遥测",
+  "Advanced Logger & Flood Limits": "高级日志缓冲与防洪限速参数"
 }

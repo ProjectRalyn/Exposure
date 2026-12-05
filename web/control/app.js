@@ -539,7 +539,7 @@ function applyTheme(theme) {
 }
 
 applyTheme((() => {
-  try { return localStorage.getItem(THEME_STORAGE_KEY) || "dark"; } catch { return "dark"; }
+  try { return localStorage.getItem(THEME_STORAGE_KEY) || "light"; } catch { return "light"; }
 })());
 
 document.querySelectorAll(".theme-btn").forEach((btn) => {

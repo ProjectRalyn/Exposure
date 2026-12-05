@@ -197,11 +197,17 @@ export function createSystemView({ api, store }) {
           </div>
 
           <div class="panel">
-            <div class="panel-header"><h3>Mesh Listener &amp; Privacy Logger</h3></div>
-            <div class="tri-list" style="margin-bottom:12px;">
+            <div class="panel-header"><h3>${esc(t("Mesh Listener Defaults"))}</h3></div>
+            <div class="tri-list">
               ${renderBinSlider({ attrName: "data-sd-ll-bin", attrVal: "allow_on_demand", label: "Allow On-Demand Links", val: true })}
               ${renderBinSlider({ attrName: "data-sd-ll-bin", attrVal: "allow_tunnel", label: "Allow Reverse Tunnels", val: true })}
               ${renderBinSlider({ attrName: "data-sd-ll-bin", attrVal: "allow_bootstrap", label: "Allow Bootstrap Onboarding", val: false })}
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-header"><h3>${esc(t("Privacy Logger & Telemetry"))}</h3></div>
+            <div class="tri-list" style="margin-bottom:12px;">
               ${renderBinSlider({ attrName: "data-sd-log-bin", attrVal: "store_raw_ip", label: "Store Raw Client IP in Fingerprints & Logs", val: false })}
               ${renderBinSlider({ attrName: "data-sd-logp-bin", attrVal: "enabled", label: t("Enable Log DoS Protection"), val: true })}
               ${renderBinSlider({ attrName: "data-sd-logp-bin", attrVal: "log_query_string", label: t("Log Redacted URL Query Strings"), val: true })}
@@ -210,19 +216,24 @@ export function createSystemView({ api, store }) {
             <div class="form-grid">
               <label><span>Sample Rate</span><input id="sd-log-sr" type="number" step="0.05" min="0.01" max="1" /></label>
               <label><span>${esc(t("Node Push Interval (s)"))}</span><input id="sd-log-flush" type="number" min="5" /></label>
-              <label><span>${esc(t("Early Flush Records"))}</span><input id="sd-log-brec" type="number" min="50" /></label>
-              <label><span>${esc(t("Early Flush Size (KiB)"))}</span><input id="sd-log-bkb" type="number" min="16" /></label>
               <label><span>${esc(t("Maintainer Retention (h)"))}</span><input id="sd-log-ret" type="number" min="1" /></label>
               <label><span>${esc(t("Maintainer Max Disk (MiB)"))}</span><input id="sd-log-disk" type="number" min="16" /></label>
-              <label><span>${esc(t("Max Summaries in Store"))}</span><input id="sd-log-maxsum" type="number" min="500" /></label>
-              <label><span>${esc(t("Max Fingerprints in Store"))}</span><input id="sd-log-maxfp" type="number" min="500" /></label>
-              <label><span>${esc(t("Recent URL Logs Cap"))}</span><input id="sd-log-maxrec" type="number" min="100" max="10000" /></label>
-              <label><span>${esc(t("Global Log Cap (rec/s)"))}</span><input id="sd-logp-rps" type="number" min="10" max="100000" /></label>
-              <label><span>${esc(t("Per-IP Log Cap (rec/s)"))}</span><input id="sd-logp-iprps" type="number" min="1" max="50000" /></label>
-              <label><span>${esc(t("Log Byte Cap (MiB/min)"))}</span><input id="sd-logp-mbmin" type="number" min="1" max="512" /></label>
-              <label><span>${esc(t("Flood Fold Window (s)"))}</span><input id="sd-logp-dedup" type="number" min="0" max="300" /></label>
-              <label><span>${esc(t("Warn Log Cap (/s)"))}</span><input id="sd-logp-warn" type="number" min="1" max="1000" /></label>
             </div>
+            <details class="ef-advanced">
+              <summary>${esc(t("Advanced Logger & Flood Limits"))}</summary>
+              <div class="ef-advanced-body form-grid">
+                <label><span>${esc(t("Early Flush Records"))}</span><input id="sd-log-brec" type="number" min="50" /></label>
+                <label><span>${esc(t("Early Flush Size (KiB)"))}</span><input id="sd-log-bkb" type="number" min="16" /></label>
+                <label><span>${esc(t("Max Summaries in Store"))}</span><input id="sd-log-maxsum" type="number" min="500" /></label>
+                <label><span>${esc(t("Max Fingerprints in Store"))}</span><input id="sd-log-maxfp" type="number" min="500" /></label>
+                <label><span>${esc(t("Recent URL Logs Cap"))}</span><input id="sd-log-maxrec" type="number" min="100" max="10000" /></label>
+                <label><span>${esc(t("Global Log Cap (rec/s)"))}</span><input id="sd-logp-rps" type="number" min="10" max="100000" /></label>
+                <label><span>${esc(t("Per-IP Log Cap (rec/s)"))}</span><input id="sd-logp-iprps" type="number" min="1" max="50000" /></label>
+                <label><span>${esc(t("Log Byte Cap (MiB/min)"))}</span><input id="sd-logp-mbmin" type="number" min="1" max="512" /></label>
+                <label><span>${esc(t("Flood Fold Window (s)"))}</span><input id="sd-logp-dedup" type="number" min="0" max="300" /></label>
+                <label><span>${esc(t("Warn Log Cap (/s)"))}</span><input id="sd-logp-warn" type="number" min="1" max="1000" /></label>
+              </div>
+            </details>
           </div>
         </div>
       `,
