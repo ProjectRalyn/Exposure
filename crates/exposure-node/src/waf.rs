@@ -623,6 +623,7 @@ pub struct CompiledCrsEngine {
     ua_idx: TargetRegexIndex,
     referer_idx: TargetRegexIndex,
     all_headers_idx: TargetRegexIndex,
+    body_idx: TargetRegexIndex,
     specific_header_rules: Vec<usize>,
 }
 
@@ -757,6 +758,7 @@ impl CompiledCrsEngine {
             .enumerate()
             .filter_map(|(i, r)| (!r.targets.specific_headers.is_empty()).then_some(i))
             .collect();
+        let body_idx = TargetRegexIndex::build(&compiled, &regex_patterns, |t| t.body || t.args);
         Self {
             rules: compiled,
             uri_idx,
@@ -765,6 +767,7 @@ impl CompiledCrsEngine {
             ua_idx,
             referer_idx,
             all_headers_idx,
+            body_idx,
             specific_header_rules,
         }
     }
@@ -824,14 +827,12 @@ impl CompiledCrsEngine {
                 break;
             }
             let decoded = percent_decode_lossy(slice);
-            let has_decoded = decoded.as_ref() != slice;
-            for rule in &self.rules {
-                if !(rule.targets.body || rule.targets.args) || !self.rule_active(cfg, rule, max_pl)
-                {
-                    continue;
-                }
-                if rule.matcher.is_match(slice)
-                    || (has_decoded && rule.matcher.is_match(decoded.as_ref()))
+            if let Some(rule) = self.match_target_slice(&self.body_idx, cfg, max_pl, slice) {
+                return Some(Self::make_verdict(cfg.mode, rule, location, slice));
+            }
+            if decoded.as_ref() != slice {
+                if let Some(rule) =
+                    self.match_target_slice(&self.body_idx, cfg, max_pl, decoded.as_ref())
                 {
                     return Some(Self::make_verdict(
                         cfg.mode,
@@ -1201,7 +1202,22 @@ impl CompiledCrsEngine {
                     // Skip raw binary payload ONLY when a real file upload (`filename` present)
                     // carries binary MIME or binary NUL bytes. Plain form fields cannot exempt
                     // themselves by spoofing `Content-Type: image/png` or injecting `\x00`.
+                    let has_active_text_ext = part
+                        .filename
+                        .as_deref()
+                        .or(part.filename_ext.as_deref())
+                        .and_then(|name| name.rsplit('.').next())
+                        .map(|ext| {
+                            matches!(
+                                ext.to_ascii_lowercase().as_str(),
+                                "svg" | "html" | "htm" | "xhtml" | "xml" | "xsl" | "xslt"
+                                    | "php" | "phtml" | "jsp" | "jspx" | "asp" | "aspx"
+                                    | "js" | "mjs" | "cjs" | "sh" | "bash" | "py" | "rb" | "pl"
+                            )
+                        })
+                        .unwrap_or(false);
                     let is_binary_upload = (part.filename.is_some() || part.filename_ext.is_some())
+                        && !has_active_text_ext
                         && (is_binary_part_mime(part.content_type.as_deref())
                             || part.body.contains(&0));
                     if is_binary_upload {
@@ -1292,6 +1308,22 @@ impl CompiledCrsEngine {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn multipart_polyglot_svg_with_spoofed_image_mime_is_not_skipped() {
+        let engine = CompiledCrsEngine::compile(&[], &[]);
+        let cfg = WafConfig {
+            mode: WafMode::Block,
+            inspect_headers: true,
+            inspect_body: true,
+            max_body_bytes: 32768,
+            crs_paranoia_level: 1,
+            ..Default::default()
+        };
+        let payload = b"------TestBound\r\nContent-Disposition: form-data; name=\"file\"; filename=\"avatar.svg\"\r\nContent-Type: image/png\r\n\r\n\x00<svg onload=alert(1)><script>alert(1)</script></svg>\r\n------TestBound--\r\n";
+        let verdict = engine.inspect_body(&cfg, Some("multipart/form-data; boundary=----TestBound"), payload);
+        assert!(verdict.is_block(), "polyglot .svg upload with spoofed image/png must be blocked");
+    }
+
     use super::*;
     use http::HeaderValue;
 
