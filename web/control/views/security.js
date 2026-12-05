@@ -2480,9 +2480,7 @@ export function createSecurityView({ api, store }) {
   function mount(root, opts = {}) {
     if (!root) return;
     if (opts.subTab) {
-      if (opts.subTab === "waf-rules") subTab = "waf";
-      else if (opts.subTab === "guards") subTab = "antibot";
-      else if (SUB_TABS.includes(opts.subTab)) subTab = opts.subTab;
+      if (SUB_TABS.includes(opts.subTab)) subTab = opts.subTab;
     }
 
     createViewShell(root, {
@@ -2641,9 +2639,7 @@ export function createSecurityView({ api, store }) {
 
   async function refresh(opts = {}) {
     if (opts.subTab) {
-      if (opts.subTab === "waf-rules") subTab = "waf";
-      else if (opts.subTab === "guards") subTab = "antibot";
-      else if (SUB_TABS.includes(opts.subTab)) subTab = opts.subTab;
+      if (SUB_TABS.includes(opts.subTab)) subTab = opts.subTab;
     }
     const root = el("tab-security");
     if (root) mount(root);

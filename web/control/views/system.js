@@ -951,6 +951,7 @@ export function createSystemView({ api, store }) {
     updateSubtabBar(reason);
     const body = el("sys-sub-body");
     if (!body) return;
+    if (reason === "lang") body.dataset.shellKey = "";
     if (subTab === "defaults") syncDefaults(body);
     else if (subTab === "storage") syncStorage(body);
     else if (subTab === "releases") syncReleases(body);

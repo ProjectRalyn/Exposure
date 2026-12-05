@@ -1,14 +1,4 @@
-/* ==========================================================================
-   Exposure Control Plane — Endfield Industrial Editorial Design System
-   Strictly follows https://github.com/icaruszezen/endfield-ui (pure vanilla CSS)
-   Six Core Principles:
-   1. Paper & ink are the body; Signal Yellow (#fffa00) is strictly a signal.
-   2. Offset hero, edge-docked metadata.
-   3. Meaningful shapes (sharp 0-4px mechanics, capsules for short statuses).
-   4. Dual typography (CJK sans for reading, uppercase mono English for structure).
-   5. Budgeted technical texture (subtle dot-grid + 3px CMY registration bar).
-   6. Short, crisp motion (0.18s-0.22s, zero bounce).
-   ========================================================================== */
+/* Exposure Control Panel theme tokens and component styles */
 
 :root,
 :root[data-theme="light"] {
@@ -16,7 +6,7 @@
   --font-sans: "Inter", "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
   --font-mono: "JetBrains Mono", "SFMono-Regular", ui-monospace, Menlo, Monaco, Consolas, monospace;
 
-  /* Endfield Official Light Tokens (Paper & Ink) */
+  /* Light theme tokens */
   --ef-surface: #ffffff;
   --ef-surface-raised: #fafafa;
   --ef-surface-sunken: #f2f2f2;
@@ -26,7 +16,6 @@
   --ef-ink: #191919;
   --ef-ink-secondary: #626262;
   --ef-ink-tertiary: #8a8a8a;
-  --ef-ink-disabled: #b3b3b3;
   --ef-ink-inverse: #ffffff;
 
   --ef-line: #d9d9d9;
@@ -37,10 +26,6 @@
   --ef-on-action: #191919;
   --ef-accent-ink: #6b5d00;
 
-  --ef-control: #383838;
-  --ef-control-hover: #484848;
-  --ef-control-pressed: #282828;
-  --ef-on-control: #eeeeee;
 
   --ef-focus: #191919;
   --ef-scrim: rgba(0, 0, 0, 0.50);
@@ -48,15 +33,13 @@
   --ef-danger: #de0909;
   --ef-success: #007f43;
   --ef-warning: #b74e00;
-  --ef-info: #25759f;
 
   --ef-reg-magenta: #ec008c;
   --ef-reg-cyan: #00aeef;
   --ef-reg-yellow: #fff200;
 
-  /* Map legacy Exposure Control variables onto Endfield tokens */
+  /* Component color aliases */
   --bg: var(--ef-surface);
-  --secondary-bg: var(--ef-surface-raised);
   --bg-subtle: var(--ef-surface-sunken);
   --surface: var(--ef-surface-raised);
   --surface-2: var(--ef-surface-sunken);
@@ -82,13 +65,10 @@
   --btn-primary-hover: var(--ef-action-pressed);
 
   --ok: var(--ef-success);
-  --ok-fg: #ffffff;
   --ok-dim: rgba(0, 127, 67, 0.10);
   --warn: var(--ef-warning);
-  --warn-fg: #ffffff;
   --warn-dim: rgba(183, 78, 0, 0.11);
   --danger: var(--ef-danger);
-  --danger-fg: #ffffff;
   --danger-dim: rgba(222, 9, 9, 0.10);
   --purple: #904ef0;
   --cyan: #06a2a2;
@@ -97,9 +77,6 @@
 
   --r-sm: 2px;
   --r-md: 4px;
-  --r-lg: 0px;
-  --r-pill: 999px;
-  --shadow-sm: none;
   --shadow-md: 0 0 24px rgba(0, 0, 0, 0.10);
   --shadow-lg: 0 0 40px rgba(0, 0, 0, 0.16);
   --focus-ring: 0 0 0 2px var(--ef-focus);
@@ -110,7 +87,7 @@
 :root[data-theme="dark"] {
   color-scheme: dark;
 
-  /* Endfield Official Dark Tokens (Smoke Black & Ink) */
+  /* Dark theme tokens */
   --ef-surface: #141414;
   --ef-surface-raised: #1f1f1f;
   --ef-surface-sunken: #000000;
@@ -120,7 +97,6 @@
   --ef-ink: #fafafa;
   --ef-ink-secondary: #b3b3b3;
   --ef-ink-tertiary: #8a8a8a;
-  --ef-ink-disabled: #626262;
   --ef-ink-inverse: #191919;
 
   --ef-line: #383838;
@@ -131,10 +107,6 @@
   --ef-on-action: #191919;
   --ef-accent-ink: #fffa00;
 
-  --ef-control: #383838;
-  --ef-control-hover: #484848;
-  --ef-control-pressed: #282828;
-  --ef-on-control: #eeeeee;
 
   --ef-focus: #fffa00;
   --ef-scrim: rgba(0, 0, 0, 0.72);
@@ -142,10 +114,8 @@
   --ef-danger: #f74040;
   --ef-success: #00d872;
   --ef-warning: #fc6c00;
-  --ef-info: #2d8fc2;
 
   --bg: var(--ef-surface);
-  --secondary-bg: var(--ef-surface-raised);
   --bg-subtle: var(--ef-surface-sunken);
   --surface: var(--ef-surface-raised);
   --surface-2: var(--ef-surface-muted);
@@ -171,16 +141,12 @@
   --btn-primary-hover: var(--ef-action-pressed);
 
   --ok: var(--ef-success);
-  --ok-fg: #052e1e;
   --ok-dim: rgba(0, 216, 114, 0.12);
   --warn: var(--ef-warning);
-  --warn-fg: #191919;
   --warn-dim: rgba(252, 108, 0, 0.14);
   --danger: var(--ef-danger);
-  --danger-fg: #ffffff;
   --danger-dim: rgba(247, 64, 64, 0.14);
 
-  --shadow-sm: none;
   --shadow-md: 0 0 28px rgba(0, 0, 0, 0.65);
   --shadow-lg: 0 0 48px rgba(0, 0, 0, 0.85);
   --focus-ring: 0 0 0 2px var(--ef-focus);
@@ -1863,11 +1829,9 @@ input::placeholder, textarea::placeholder { color: var(--muted); opacity: 0.9; }
 }
 
 
-/* ==========================================================================
-   Endfield Industrial Editorial Visual Layer (Pure Vanilla CSS)
-   ========================================================================== */
+/* Component theme refinements */
 
-/* Subtle budgeted technical dot-grid on main workspace canvas */
+/* Workspace canvas */
 body {
   background-color: var(--ef-surface);
   color: var(--ef-ink);
@@ -1875,7 +1839,7 @@ body {
   background-size: 24px 24px;
 }
 
-/* 3-color CMY Editorial Registration Stripe */
+/* Accent registration bar */
 .ef-reg-bar {
   display: flex;
   height: 3px;
@@ -1887,7 +1851,7 @@ body {
 .ef-reg-bar .m { background: var(--ef-reg-magenta); }
 .ef-reg-bar .y { background: var(--ef-reg-yellow); }
 
-/* Sidebar: sharp industrial rail */
+/* Sidebar navigation */
 .sidebar {
   background: var(--ef-surface-raised);
   border-right: 1px solid var(--ef-line);
@@ -1952,11 +1916,10 @@ body {
 .deploy-bar {
   background: var(--ef-surface-raised);
   border-bottom: 1px solid var(--ef-line-strong);
-  border-left: 4px solid var(--ef-action);
+  border-left: 3px solid var(--ef-action);
 }
 
-/* Panels: Endfield Principle — NO heavy 4-sided borders on every card.
-   Use surface elevation + 2px top structural hairline instead. */
+/* Content panels */
 .panel {
   background: var(--ef-surface-raised);
   border: none;
@@ -1972,6 +1935,8 @@ body {
   margin-bottom: 14px;
 }
 .panel-header h3 {
+  border-left: none;
+  padding-left: 0;
   font-size: 13.5px;
   font-weight: 700;
   letter-spacing: 0.01em;
@@ -1988,8 +1953,8 @@ body {
   flex-shrink: 0;
 }
 
-/* KPI Cards: subtle viewfinder corner bracket + crisp data contrast */
-.kpi-card, .stat-card {
+/* KPI cards */
+.kpi {
   background: var(--ef-surface-raised);
   border: none;
   border-top: 2px solid var(--ef-surface-inverse);
@@ -1997,7 +1962,7 @@ body {
   border-radius: 0;
   position: relative;
 }
-.kpi-card::after {
+.kpi::after {
   content: "";
   position: absolute;
   top: 4px;
@@ -2016,7 +1981,7 @@ body {
   color: var(--ef-ink-secondary);
 }
 
-/* Buttons: sharp 2-4px micro-radius, Signal Yellow strictly for primary CTA */
+/* Buttons */
 .btn {
   border-radius: 3px;
   font-weight: 600;
@@ -2048,8 +2013,13 @@ body {
   color: #ffffff;
   border: 1px solid var(--ef-danger);
 }
+.btn.danger:hover:not(:disabled) {
+  background: #c40808;
+  border-color: #c40808;
+  color: #ffffff;
+}
 
-/* Capsules strictly for short status pills & counts */
+/* Status pills */
 .pill {
   border-radius: 999px;
   font-family: var(--font-mono);
@@ -2058,7 +2028,7 @@ body {
   font-weight: 600;
 }
 
-/* Grouped Subtabs Bar (Endfield Structured Navigation) */
+/* Grouped sub-navigation bar */
 .subtabs-bar {
   background: var(--ef-surface-raised);
   border: none;
@@ -2119,7 +2089,7 @@ body {
   color: var(--ef-on-action);
 }
 
-/* Collapsible Advanced Technical Disclosure */
+/* Collapsible advanced settings */
 details.ef-advanced {
   margin-top: 14px;
   background: var(--ef-surface-sunken);
@@ -2158,8 +2128,8 @@ details.ef-advanced > .ef-advanced-body {
   border-top: 1px dashed var(--ef-line);
 }
 
-/* Inputs, Selects, Textareas — crisp bordered fields with high-contrast focus */
-input[type="text"], input[type="password"], input[type="number"],
+/* Form controls */
+input:not([type]), input[type="text"], input[type="email"], input[type="password"], input[type="number"],
 input[type="search"], input[type="url"], input[type="datetime-local"],
 select, textarea {
   background: var(--ef-surface);
@@ -2173,17 +2143,23 @@ input:focus, select:focus, textarea:focus {
   box-shadow: var(--focus-ring);
 }
 
-/* Modals, Drawers & Login Card: full crisp 1px border + editorial ambient shadow */
+/* Modals, drawers, and login card */
 .modal-card, .drawer-panel, .login-card {
   background: var(--ef-surface);
   border: 1px solid var(--ef-line-strong);
-  border-top: 3px solid var(--ef-action);
   border-radius: 0;
   box-shadow: var(--shadow-lg);
 }
+.modal-card, .drawer-panel {
+  border-top: 3px solid var(--ef-action);
+}
+.login-card .ef-reg-bar {
+  margin: -24px -24px 18px;
+  width: calc(100% + 48px);
+}
 
-/* Tables: industrial horizontal rules, zero zebra noise */
-table th {
+/* Data tables */
+.table thead th {
   font-family: var(--font-mono);
   font-size: 10.5px;
   letter-spacing: 0.08em;
@@ -2192,9 +2168,30 @@ table th {
   background: var(--ef-surface-sunken);
   border-bottom: 1.5px solid var(--ef-line-strong);
 }
-table td {
+.table tbody td {
   border-bottom: 1px solid var(--ef-line);
 }
-table tbody tr:hover {
+.table tbody tr:hover td {
   background: var(--ef-surface-sunken);
 }
+
+/* Missing utility rules referenced by overview, hosts, security, and analytics views */
+.dashboard-grid-3 .span-2 { grid-column: span 2; }
+@media (max-width: 1120px) {
+  .dashboard-grid-3 .span-2 { grid-column: span 1; }
+}
+.inline-name {
+  width: auto;
+  min-width: 140px;
+  max-width: 240px;
+  font-family: var(--font-mono);
+  font-weight: 600;
+  padding: 4px 8px;
+}
+.rev-badge.drift {
+  background: var(--warn-dim);
+  color: var(--warn);
+  border: 1px solid var(--warn);
+}
+.log-url-path { color: var(--ef-ink); font-family: var(--font-mono); }
+.log-url-query { color: var(--ef-ink-tertiary); font-family: var(--font-mono); }

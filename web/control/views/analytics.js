@@ -1340,7 +1340,7 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
           js
             ? `
           <details>
-            <summary class="fp-section-hd" style="cursor:pointer;">${esc(t("Client-Side Auxiliary BrowserLeaks Signals (Untrusted · Tamper Detection Only)"))}</summary>
+            <summary class="fp-section-hd" style="cursor:pointer;">${esc(t("Browser Fingerprint Signals (Client-Reported)"))}</summary>
             <div class="fp-detail-grid" style="margin-top:8px;">
               <div class="fp-kv"><div class="fp-kv-lbl">Canvas / Audio / Fonts</div><div class="fp-kv-val">cv: <code>${esc(js.canvas_hash || "-")}</code> · au: <code>${esc(js.audio_hash || "-")}</code><br/>fonts: <code>${esc(js.fonts_hash || "-")}</code> (${Number(js.fonts_count) || 0} detected)</div></div>
               <div class="fp-kv"><div class="fp-kv-lbl">WebGL GPU &amp; Extensions</div><div class="fp-kv-val">${esc(js.webgl || "-")}<br/><span class="muted-sm">vendor: ${esc(js.webgl_vendor || "-")} · ext: <code>${esc(js.webgl_ext_hash || "-")}</code> · maxTex: ${Number(js.webgl_max_tex) || 0}</span></div></div>

@@ -492,7 +492,7 @@ async function handleDeploy(push, syncDns = false) {
         showToast(`DNS synced (${res.dns_sync_results.length} domain(s))`);
       }
     } else {
-      showToast(t("Save Draft"));
+      showToast(t("Draft saved"));
     }
     renderActiveTabOnly("server");
   } catch (e) {
@@ -720,7 +720,7 @@ el("btn-global-discard")?.addEventListener("click", () => {
     bodyHtml: `<p>${esc(t("Discard Draft"))}?</p>`,
     actions: [
       { label: t("Cancel"), cls: "ghost" },
-      { label: t("Confirm"), cls: "danger", onClick: () => { store.discardDraft(); showToast("Draft discarded"); } },
+      { label: t("Confirm"), cls: "danger", onClick: () => { store.discardDraft(); showToast(t("Draft discarded")); } },
     ],
   });
 });

@@ -239,7 +239,7 @@ export function applyI18n(root = document, { restore = false } = {}) {
 
 // Common Aliyun DNS line display names fallback when DescribeSupportLines hasn't been fetched yet
 export const COMMON_ALIYUN_LINES = [
-  { code: "default", en: "Default", zh: "默认 (Default)" },
+  { code: "default", en: "Default", zh: "默认" },
   { code: "telecom", en: "China Telecom", zh: "中国电信" },
   { code: "unicom", en: "China Unicom", zh: "中国联通" },
   { code: "mobile", en: "China Mobile", zh: "中国移动" },

@@ -943,5 +943,9 @@
   "Custom Pages": "自定义页面",
   "Mesh Listener Defaults": "网格监听默认配置",
   "Privacy Logger & Telemetry": "隐私日志与遥测",
-  "Advanced Logger & Flood Limits": "高级日志缓冲与防洪限速参数"
+  "Advanced Logger & Flood Limits": "高级日志缓冲与防洪限速参数",
+  "One-Time Passphrase": "一次性纳管口令",
+  "Draft saved": "草稿已保存",
+  "Draft discarded": "草稿已放弃",
+  "Browser Fingerprint Signals (Client-Reported)": "浏览器指纹信号（客户端上报）"
 }
