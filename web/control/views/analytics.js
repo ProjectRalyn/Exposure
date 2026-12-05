@@ -4,12 +4,16 @@ import {
   formatCompact,
   formatDateTime,
   formatMinute,
+  formatTimeOnly,
   getBrowserTimeZoneLabel,
+  getDisplayTimeZone,
   renderAreaLineChart,
   renderBarList,
   renderDonutChart,
   renderGuardFunnel,
+  setDisplayTimeZone,
   themeColors,
+  TIMEZONE_OPTIONS,
 } from "../charts.js";
 import { t } from "../i18n.js";
 import { abuseReportState, defaultBanReason, openBanIpDialog } from "../banip.js";
@@ -179,6 +183,86 @@ const EXACT_LOG_ACTIONS = [
   "config_error",
 ];
 
+const LOG_TOP_PATHS_OPEN_KEY = "exposure_log_top_paths_open";
+const LOG_COLLAPSE_CONSECUTIVE_KEY = "exposure_log_collapse_consecutive";
+
+function readBoolPref(key, fallback) {
+  try {
+    const v = localStorage.getItem(key);
+    if (v === "1" || v === "true") return true;
+    if (v === "0" || v === "false") return false;
+  } catch {}
+  return fallback;
+}
+
+function writeBoolPref(key, val) {
+  try {
+    localStorage.setItem(key, val ? "1" : "0");
+  } catch {}
+}
+
+function consecutiveLogKey(r) {
+  return [
+    r.raw_ip || "",
+    r.ip_hmac || "",
+    r.tls_ja3 || "",
+    r.user_agent || "",
+    r.host || "",
+    r.method || "",
+    r.path || "",
+    r.query || "",
+    r.status ?? "",
+    r.action || "allow",
+    r.cache_status || "",
+    r.waf_rule_id ?? "",
+    r.block_reason || "",
+    r.service_tag || "",
+    r.node_tag || "",
+    r.role || "",
+    r.egress?.node_tag || "",
+  ].join("\u001f");
+}
+
+function collapseConsecutiveLogs(items) {
+  if (!Array.isArray(items) || items.length <= 1) return items || [];
+  const out = [];
+  let prevKey = null;
+  let cur = null;
+  for (const r of items) {
+    const key = consecutiveLogKey(r);
+    const enteredMs = Number(r.ray_entered_ms) || Number(r.timestamp_ms) || 0;
+    const rep = Math.max(1, Number(r.repeat_count) || 1);
+    const lat = Number(r.latency_ms) || 0;
+    const bIn = Number(r.bytes_in) || 0;
+    const bOut = Number(r.bytes_out) || 0;
+    if (cur && key === prevKey) {
+      cur._collapsedRows += 1;
+      cur._totalRepeats += rep;
+      if (enteredMs > 0) {
+        cur._firstTsMs = cur._firstTsMs > 0 ? Math.min(cur._firstTsMs, enteredMs) : enteredMs;
+        cur._lastTsMs = Math.max(cur._lastTsMs, enteredMs);
+      }
+      cur._latSum += lat * rep;
+      cur._sumBytesIn += bIn;
+      cur._sumBytesOut += bOut;
+    } else {
+      cur = {
+        ...r,
+        _collapsedRows: 1,
+        _totalRepeats: rep,
+        _firstTsMs: enteredMs,
+        _lastTsMs: enteredMs,
+        _latSum: lat * rep,
+        _sumBytesIn: bIn,
+        _sumBytesOut: bOut,
+      };
+      out.push(cur);
+      prevKey = key;
+    }
+  }
+  return out;
+}
+
 function actionPillCls(act, status) {
   if (act === "evilpot" || act === "evilpot_canary" || act === "geo_evilpot" || act === "abuse_evilpot") return "warn";
   if (status >= 500 || act === "upstream_error" || act === "config_error" || act === "waf_overload") return "err";
@@ -275,6 +359,8 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
   });
   let logFilters = defaultLogFilters();
   let logData = null;
+  let logCollapseConsecutive = readBoolPref(LOG_COLLAPSE_CONSECUTIVE_KEY, true);
+  let logTopPathsOpen = readBoolPref(LOG_TOP_PATHS_OPEN_KEY, false);
 
   const defaultFpFilters = () => ({
     q: "",
@@ -771,6 +857,15 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
     root.querySelectorAll("[data-log-sub]").forEach((btn) => {
       patchClass(btn, "active", btn.dataset.logSub === loggingSubTab);
     });
+    const tzSel = el("log-tz-select");
+    if (tzSel && document.activeElement !== tzSel) {
+      const autoOpt = tzSel.querySelector('option[value="auto"]');
+      if (autoOpt) {
+        const cur = getDisplayTimeZone();
+        if (cur === "auto") autoOpt.textContent = `${t("Browser Local")}: ${getBrowserTimeZoneLabel()}`;
+      }
+      tzSel.value = getDisplayTimeZone();
+    }
   }
 
   function openLoggingSubTab(key) {
@@ -810,13 +905,30 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
               ${esc(t("Audit"))} <span id="log-cnt-audit" class="subtab-count hidden"></span>
             </button>
           </div>
-          <span class="muted-sm" title="${esc(t("Browser local timezone"))}">${esc(getBrowserTimeZoneLabel())}</span>
+          <label class="filter-inline" title="${esc(t("Display timezone"))}">
+            <select id="log-tz-select" class="select-sm">
+              ${TIMEZONE_OPTIONS.map(([val, lbl]) =>
+                val === "auto"
+                  ? `<option value="auto">${esc(t("Browser Local"))}: ${esc(getBrowserTimeZoneLabel())}</option>`
+                  : `<option value="${esc(val)}">${esc(lbl)}</option>`
+              ).join("")}
+            </select>
+          </label>
         </div>
         <div id="log-sub-body"></div>`,
       onMount: (r) => {
         r.querySelectorAll("[data-log-sub]").forEach((btn) => {
           btn.addEventListener("click", () => openLoggingSubTab(btn.dataset.logSub));
         });
+        const tzSel = el("log-tz-select");
+        if (tzSel) {
+          tzSel.value = getDisplayTimeZone();
+          tzSel.addEventListener("change", (ev) => {
+            setDisplayTimeZone(ev.target.value);
+            updateLogging("tz");
+            showToast(`${t("Display timezone")}: ${getBrowserTimeZoneLabel()}`);
+          });
+        }
       },
     });
   }
@@ -824,7 +936,14 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
   /* ---------- Sub-tab: Access Logs ---------- */
 
   function openAccessLogDrawer(r) {
-    const tsSec = Math.floor((Number(r.timestamp_ms) || 0) / 1000);
+    const enteredMs = Number(r.ray_entered_ms) || Number(r.timestamp_ms) || 0;
+    const tsSec = Math.floor(enteredMs / 1000);
+    const collapsedRows = Number(r._collapsedRows) || 1;
+    const totalRepeats = Number(r._totalRepeats) || Number(r.repeat_count) || 1;
+    const timeRangeLabel =
+      collapsedRows > 1 && r._firstTsMs && r._lastTsMs && r._firstTsMs !== r._lastTsMs
+        ? `${formatDateTime(Math.floor(r._firstTsMs / 1000))} → ${formatDateTime(Math.floor(r._lastTsMs / 1000))}`
+        : formatDateTime(tsSec);
     const isIngressHop = String(r.role || "").toLowerCase() === "ingress";
     const modalTotalMs = Number(r.latency_ms) || 0;
     const modalBackendMs =
@@ -842,19 +961,19 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
 
     const drawer = openDrawer({
       title: `${r.method || "HTTP"} ${r.path || "/"} (${r.status || 0})`,
-      subtitle: `${r.host || "-"} · ${formatDateTime(tsSec)}`,
+      subtitle: `${r.host || "-"} · ${timeRangeLabel} · ${getBrowserTimeZoneLabel()}`,
       wide: true,
       bodyHtml: `
         <div class="fp-section-hd">${esc(t("Security Decision"))}</div>
         <div class="fp-detail-grid">
-          <div class="fp-kv"><div class="fp-kv-lbl">Action · Cache · Repeat</div><div class="fp-kv-val"><span class="pill ${actionPillCls(r.action || "allow", Number(r.status) || 0)}">${esc(r.action || "allow")}</span> · cache: ${esc(r.cache_status || "-")}${r.cache_status && cacheStatusHint(r.cache_status) ? `<br/><span class="muted-sm">${esc(cacheStatusHint(r.cache_status))}</span>` : ""} · &times;${Number(r.repeat_count) || 1}</div></div>
+          <div class="fp-kv"><div class="fp-kv-lbl">Action · Cache · Repeat</div><div class="fp-kv-val"><span class="pill ${actionPillCls(r.action || "allow", Number(r.status) || 0)}">${esc(r.action || "allow")}</span> · cache: ${esc(r.cache_status || "-")}${r.cache_status && cacheStatusHint(r.cache_status) ? `<br/><span class="muted-sm">${esc(cacheStatusHint(r.cache_status))}</span>` : ""} · &times;${totalRepeats}${collapsedRows > 1 ? ` <span class="muted-sm">(${collapsedRows} ${esc(t("consecutive rows"))})</span>` : ""}</div></div>
           <div class="fp-kv"><div class="fp-kv-lbl">Block / Mitigation Reason</div><div class="fp-kv-val">${esc(r.block_reason || "-")}</div></div>
           <div class="fp-kv"><div class="fp-kv-lbl">AbuseIPDB · Suspicion</div><div class="fp-kv-val">abuse: ${r.abuse_score != null ? `<strong>${Number(r.abuse_score)}/100</strong>` : "-"} · suspicion: ${r.suspicion_score != null ? `${Number(r.suspicion_score)}/100` : "-"}</div></div>
           <div class="fp-kv"><div class="fp-kv-lbl">WAF · TLS JA3</div><div class="fp-kv-val">rule: ${esc(r.waf_rule_id != null ? String(r.waf_rule_id) : "-")} (${esc(r.waf_category || "-")})<br/><span class="muted-sm">JA3: <code>${esc(r.tls_ja3 || "-")}</code></span></div></div>
         </div>
         <div class="fp-section-hd">${esc(t("Request & Route"))}</div>
         <div class="fp-detail-grid">
-          <div class="fp-kv"><div class="fp-kv-lbl">Ray ID · Time</div><div class="fp-kv-val"><code>${esc(r.ray_id || "-")}</code><br/><span class="muted-sm">${esc(formatDateTime(tsSec))}</span></div></div>
+          <div class="fp-kv"><div class="fp-kv-lbl">Ray ID · Time</div><div class="fp-kv-val"><code>${esc(r.ray_id || "-")}</code><br/><span class="muted-sm">${esc(timeRangeLabel)}</span></div></div>
           <div class="fp-kv"><div class="fp-kv-lbl">Host · Scheme · Proto</div><div class="fp-kv-val"><strong>${esc(r.host || "-")}</strong><br/><span class="muted-sm">${esc(r.scheme || "-")} · ${esc(r.protocol || "-")}</span></div></div>
           <div class="fp-kv"><div class="fp-kv-lbl">Path &amp; Query (Redacted)</div><div class="fp-kv-val" style="word-break:break-all;"><code>${esc(r.path || "/")}</code>${r.query ? `<br/><span class="muted-sm">?${esc(r.query)}</span>` : ""}</div></div>
           <div class="fp-kv"><div class="fp-kv-lbl">Client IP / Geo / HMAC</div><div class="fp-kv-val">${esc(r.raw_ip || "-")} ${r.client_country ? `<span class="pill info">${esc(r.client_country)}</span>` : ""}<br/><code>${esc(r.ip_hmac || "-")}</code></div></div>
@@ -1008,20 +1127,32 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
             </details>
           </div>
 
-          <div id="log-top-paths-panel" class="panel hidden">
-            <div class="panel-header"><h3>${esc(t("Top Requested URLs / Paths"))}</h3><span class="muted-sm">Click a path to filter</span></div>
-            <div class="table-scroll">
+          <details id="log-top-paths-panel" class="panel hidden"${logTopPathsOpen ? " open" : ""}>
+            <summary class="panel-summary" style="display:flex;align-items:center;justify-content:space-between;gap:10px;cursor:pointer;">
+              <span style="display:inline-flex;align-items:center;gap:8px;">
+                <strong>${esc(t("Top Requested URLs / Paths"))}</strong>
+                <span id="log-top-paths-cnt" class="pill">0</span>
+              </span>
+              <span class="muted-sm">${esc(t("Click a path to filter"))}</span>
+            </summary>
+            <div class="table-scroll" style="margin-top:10px;">
               <table class="table">
                 <thead><tr><th>Host</th><th>Path</th><th>Hits</th><th>Blocked</th><th>5xx</th></tr></thead>
                 <tbody id="log-top-paths-tbody"></tbody>
               </table>
             </div>
-          </div>
+          </details>
 
           <div class="panel">
-            <div class="panel-header">
+            <div class="panel-header" style="flex-wrap:wrap;gap:8px;">
               <h3 id="log-items-title">${esc(t("HTTP Access & URL Logs"))} (0)</h3>
-              <span class="muted-sm">Query strings redact secrets · Click row for security verdict &amp; visitor correlation</span>
+              <div class="btn-row" style="align-items:center;gap:12px;">
+                <label class="filter-inline" style="cursor:pointer;user-select:none;" title="${esc(t("Merge consecutive identical requests from the same IP, fingerprint, path, status, and verdict into one row"))}">
+                  <input type="checkbox" id="log-collapse-consecutive"${logCollapseConsecutive ? " checked" : ""} />
+                  <span>${esc(t("Collapse identical consecutive requests"))}</span>
+                </label>
+                <span class="muted-sm">${esc(t("Click row for security verdict & visitor correlation"))}</span>
+              </div>
             </div>
             <div class="table-scroll">
               <table class="table">
@@ -1097,6 +1228,15 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
             refreshLogs();
           });
         });
+        el("log-top-paths-panel")?.addEventListener("toggle", (ev) => {
+          logTopPathsOpen = Boolean(ev.currentTarget?.open);
+          writeBoolPref(LOG_TOP_PATHS_OPEN_KEY, logTopPathsOpen);
+        });
+        el("log-collapse-consecutive")?.addEventListener("change", (ev) => {
+          logCollapseConsecutive = Boolean(ev.target.checked);
+          writeBoolPref(LOG_COLLAPSE_CONSECUTIVE_KEY, logCollapseConsecutive);
+          updateLogsSubTab();
+        });
         wirePaginationShell(
           "log",
           () => logFilters,
@@ -1141,7 +1281,10 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
     body?.querySelectorAll("[data-log-st]").forEach((btn) => patchClass(btn, "active", btn.dataset.logSt === logFilters.status));
     body?.querySelectorAll("[data-log-act]").forEach((btn) => patchClass(btn, "active", btn.dataset.logAct === logFilters.action));
 
-    patchClass(el("log-top-paths-panel"), "hidden", !topPaths.length);
+    const topPathsPanel = el("log-top-paths-panel");
+    patchClass(topPathsPanel, "hidden", !topPaths.length);
+    if (topPathsPanel && topPathsPanel.open !== logTopPathsOpen) topPathsPanel.open = logTopPathsOpen;
+    patchText(el("log-top-paths-cnt"), String(topPaths.length));
     if (topPaths.length) {
       reconcileList(el("log-top-paths-tbody"), topPaths, {
         getKey: (tp, i) => `${tp.host || ""}:${tp.path || "/"}:${i}`,
@@ -1174,15 +1317,24 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
       });
     }
 
-    patchText(el("log-items-title"), `${t("HTTP Access & URL Logs")} (${totalMatched})`);
-    reconcileList(el("log-items-tbody"), items, {
-      getKey: (r, idx) => `${r.ray_id || ""}:${r.timestamp_ms || 0}:${r.node_tag || ""}:${idx}`,
+    const collapseChk = el("log-collapse-consecutive");
+    if (collapseChk && collapseChk.checked !== logCollapseConsecutive) {
+      collapseChk.checked = logCollapseConsecutive;
+    }
+    const displayItems = logCollapseConsecutive ? collapseConsecutiveLogs(items) : items;
+    const collapsedSuffix =
+      logCollapseConsecutive && displayItems.length < items.length
+        ? ` · ${items.length} → ${displayItems.length}`
+        : "";
+    patchText(el("log-items-title"), `${t("HTTP Access & URL Logs")} (${totalMatched}${collapsedSuffix})`);
+    reconcileList(el("log-items-tbody"), displayItems, {
+      getKey: (r, idx) => `${r.ray_id || ""}:${r.timestamp_ms || 0}:${r.node_tag || ""}:${r._collapsedRows || 1}:${idx}`,
       emptyHtml: `<tr><td colspan="8" class="muted">${esc(t("No access logs match current filters."))}</td></tr>`,
       create: () => {
         const tr = document.createElement("tr");
         tr.className = "fp-table-row";
         tr.innerHTML = `
-          <td data-lg-t-td><div data-lg-t></div></td>
+          <td data-lg-t-td><div data-lg-t></div><div class="muted-sm hidden" data-lg-t-sub></div></td>
           <td>
             <div style="display:flex;align-items:center;gap:4px;flex-wrap:wrap;" data-lg-st-row></div>
             <div class="muted-sm" data-lg-proto></div>
@@ -1229,11 +1381,12 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
         const evilpot = act === "evilpot" || act === "evilpot_canary" || act === "geo_evilpot" || act === "abuse_evilpot";
         const stCls = evilpot ? "warn" : st >= 500 ? "err" : st >= 400 ? "warn" : st >= 300 ? "info" : "ok";
         const actCls = actionPillCls(act, st);
-        const repeat = Number(r.repeat_count) || 1;
-        const enteredMs = Number(r.ray_entered_ms) || Number(r.timestamp_ms) || 0;
+        const collapsedRows = Number(r._collapsedRows) || 1;
+        const repeat = Number(r._totalRepeats) || Number(r.repeat_count) || 1;
+        const enteredMs = Number(r._lastTsMs) || Number(r.ray_entered_ms) || Number(r.timestamp_ms) || 0;
         const tsSec = Math.floor(enteredMs / 1000);
         const isIngressHop = String(r.role || "").toLowerCase() === "ingress";
-        const totalMs = Number(r.latency_ms) || 0;
+        const totalMs = collapsedRows > 1 && r._latSum != null ? r._latSum / Math.max(1, repeat) : Number(r.latency_ms) || 0;
         const backendMs =
           isIngressHop && r.egress && r.egress.latency_ms != null
             ? Number(r.egress.latency_ms) || 0
@@ -1246,8 +1399,20 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
         const isMitigated = actCls === "warn" && act !== "unmatched";
         tr.className = `fp-table-row ${!evilpot && st >= 500 ? "log-row-err" : isMitigated ? "log-row-mitigated" : ""}`;
 
-        patchAttr(tr.querySelector("[data-lg-t-td]"), "title", `Ray: ${r.ray_id || "-"}`);
+        patchAttr(
+          tr.querySelector("[data-lg-t-td]"),
+          "title",
+          collapsedRows > 1
+            ? `Ray: ${r.ray_id || "-"} · ${collapsedRows} ${t("consecutive rows")} (${formatDateTime(Math.floor((r._firstTsMs || enteredMs) / 1000))} → ${formatDateTime(tsSec)})`
+            : `Ray: ${r.ray_id || "-"}`
+        );
         patchText(tr.querySelector("[data-lg-t]"), formatDateTime(tsSec));
+        const tSubEl = tr.querySelector("[data-lg-t-sub]");
+        const showTimeSpan = collapsedRows > 1;
+        patchClass(tSubEl, "hidden", !showTimeSpan);
+        if (showTimeSpan) {
+          patchText(tSubEl, `← ${formatTimeOnly(Math.floor((r._firstTsMs || enteredMs) / 1000))} (${collapsedRows})`);
+        }
 
         const cachePill = r.cache_status
           ? `<span class="pill ${["HIT", "MISS", "REVALIDATED", "STALE"].includes(r.cache_status) ? "info" : ""}" title="${esc(cacheStatusHint(r.cache_status))}">${esc(r.cache_status)}</span>`
@@ -1285,7 +1450,9 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
           tr.querySelector("[data-lg-lat-sub]"),
           isIngressHop ? `net ${(netMs ?? 0).toFixed(1)} ms${backendMs != null ? ` · backend ${backendMs.toFixed(1)} ms` : ""}` : "backend only"
         );
-        patchText(tr.querySelector("[data-lg-bytes]"), `${formatBytes(r.bytes_in || 0)} / ${formatBytes(r.bytes_out || 0)}`);
+        const bytesIn = collapsedRows > 1 && r._sumBytesIn != null ? r._sumBytesIn : (r.bytes_in || 0);
+        const bytesOut = collapsedRows > 1 && r._sumBytesOut != null ? r._sumBytesOut : (r.bytes_out || 0);
+        patchText(tr.querySelector("[data-lg-bytes]"), `${formatBytes(bytesIn)} / ${formatBytes(bytesOut)}`);
 
         const banBtn = tr.querySelector("[data-lg-ban]");
         const hasIp = Boolean(String(r.raw_ip || "").trim());

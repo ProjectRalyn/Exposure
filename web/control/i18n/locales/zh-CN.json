@@ -181,7 +181,7 @@
   "Clearance TTL": "Clearance TTL",
   "Clearance TTL (s)": "Clearance TTL（秒）",
   "Click a host to inspect in Topology": "点击节点前往拓扑画布查看",
-  "Click a path to filter": "点击路径以筛选",
+  "Click a path to filter": "点击路径即可筛选",
   "Click any profile to inspect TLS/QUIC, AbuseIPDB, WebRTC & browser signals": "点击任意访客行查看 TLS/QUIC、AbuseIPDB、WebRTC 与浏览器信号",
   "Click any row for TLS, UA, WebRTC leak & JS signals": "点击任意行查看 TLS、UA、WebRTC 泄漏与 JS 信号",
   "Click any service to filter analytics or inspect its URL logs": "点击服务行可按服务过滤分析，或跳转查看其 URL 访问日志",
@@ -947,5 +947,11 @@
   "One-Time Passphrase": "一次性纳管口令",
   "Draft saved": "草稿已保存",
   "Draft discarded": "草稿已放弃",
-  "Browser Fingerprint Signals (Client-Reported)": "浏览器指纹信号（客户端上报）"
+  "Browser Fingerprint Signals (Client-Reported)": "浏览器指纹信号（客户端上报）",
+  "Browser Local": "浏览器本地",
+  "Display timezone": "显示时区",
+  "Collapse identical consecutive requests": "折叠连续相同请求",
+  "Merge consecutive identical requests from the same IP, fingerprint, path, status, and verdict into one row": "将 IP、指纹、路径、状态码和处置结果完全一致的连续请求折叠为一行",
+  "Click row for security verdict & visitor correlation": "点击行查看安全判决与访客关联",
+  "consecutive rows": "条连续记录"
 }

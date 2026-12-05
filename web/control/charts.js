@@ -15,6 +15,100 @@ export function formatBytes(bytes) {
   return `${b} B`;
 }
 
+const TZ_STORAGE_KEY = "exposure_display_tz";
+
+export const TIMEZONE_OPTIONS = [
+  ["auto", "Browser Local"],
+  ["UTC", "UTC (UTC+0)"],
+  ["Asia/Shanghai", "Asia/Shanghai (UTC+8)"],
+  ["Asia/Hong_Kong", "Asia/Hong_Kong (UTC+8)"],
+  ["Asia/Taipei", "Asia/Taipei (UTC+8)"],
+  ["Asia/Singapore", "Asia/Singapore (UTC+8)"],
+  ["Asia/Tokyo", "Asia/Tokyo (UTC+9)"],
+  ["Europe/London", "Europe/London"],
+  ["Europe/Berlin", "Europe/Berlin"],
+  ["America/New_York", "America/New_York"],
+  ["America/Chicago", "America/Chicago"],
+  ["America/Los_Angeles", "America/Los_Angeles"],
+  ["Australia/Sydney", "Australia/Sydney"],
+];
+
+let _cachedFmtTz = null;
+let _cachedDateTimeFmt = null;
+
+export function getDisplayTimeZone() {
+  try {
+    const saved = localStorage.getItem(TZ_STORAGE_KEY);
+    if (saved && saved.trim()) return saved.trim();
+  } catch {}
+  return "auto";
+}
+
+export function setDisplayTimeZone(tz) {
+  const clean = String(tz || "auto").trim() || "auto";
+  try {
+    if (clean === "auto") localStorage.removeItem(TZ_STORAGE_KEY);
+    else localStorage.setItem(TZ_STORAGE_KEY, clean);
+  } catch {}
+  _cachedFmtTz = null;
+  _cachedDateTimeFmt = null;
+  return clean;
+}
+
+export function resolveActiveTimeZone() {
+  const pref = getDisplayTimeZone();
+  if (pref && pref !== "auto") return pref;
+  try {
+    const browserTz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    if (browserTz) return browserTz;
+  } catch {}
+  return undefined;
+}
+
+function getDateTimeFormatter(tz) {
+  const key = tz || "__browser__";
+  if (_cachedDateTimeFmt && _cachedFmtTz === key) return _cachedDateTimeFmt;
+  try {
+    const opts = {
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hourCycle: "h23",
+    };
+    if (tz) opts.timeZone = tz;
+    _cachedDateTimeFmt = new Intl.DateTimeFormat("en-GB", opts);
+    _cachedFmtTz = key;
+    return _cachedDateTimeFmt;
+  } catch {
+    return null;
+  }
+}
+
+function extractParts(d) {
+  const tz = resolveActiveTimeZone();
+  const fmt = getDateTimeFormatter(tz);
+  if (fmt) {
+    try {
+      const parts = fmt.formatToParts(d);
+      const map = Object.create(null);
+      for (const p of parts) map[p.type] = p.value;
+      const hh = map.hour === "24" ? "00" : map.hour;
+      if (map.month && map.day && hh && map.minute && map.second) {
+        return { mo: map.month, da: map.day, hh, mm: map.minute, ss: map.second };
+      }
+    } catch {}
+  }
+  return {
+    mo: String(d.getMonth() + 1).padStart(2, "0"),
+    da: String(d.getDate()).padStart(2, "0"),
+    hh: String(d.getHours()).padStart(2, "0"),
+    mm: String(d.getMinutes()).padStart(2, "0"),
+    ss: String(d.getSeconds()).padStart(2, "0"),
+  };
+}
+
 export function parseTimestamp(isoOrEpoch) {
   if (isoOrEpoch == null || isoOrEpoch === "") return null;
   if (isoOrEpoch instanceof Date) {
@@ -37,6 +131,9 @@ export function parseTimestamp(isoOrEpoch) {
   }
   // Truncate sub-millisecond fractional digits (e.g. RFC3339 nanoseconds) so Safari/WebKit parses cleanly.
   s = s.replace(/(\.\d{3})\d+/, "$1");
+  // Normalize "YYYY-MM-DD HH:MM:SS(.mmm) UTC" or "+00:00" into strict ISO-8601.
+  s = s.replace(/^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2}(?:\.\d+)?)\s+UTC$/i, "$1T$2Z");
+  s = s.replace(/^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2}(?:\.\d+)?)\s*([+-]\d{2}:?\d{2})$/, "$1T$2$3");
   // Treat naive "YYYY-MM-DD HH:MM:SS" or "YYYY-MM-DDTHH:MM:SS" without offset as UTC.
   if (/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(\.\d+)?$/.test(s)) {
     s = `${s.replace(" ", "T")}Z`;
@@ -46,36 +143,46 @@ export function parseTimestamp(isoOrEpoch) {
 }
 
 export function getBrowserTimeZoneLabel() {
+  const tz = resolveActiveTimeZone();
+  try {
+    const offsetPart = new Intl.DateTimeFormat("en-US", {
+      timeZone: tz,
+      timeZoneName: "shortOffset",
+    })
+      .formatToParts(new Date())
+      .find((p) => p.type === "timeZoneName")?.value;
+    const cleanOffset = offsetPart ? offsetPart.replace("GMT", "UTC") : "";
+    if (tz && cleanOffset && cleanOffset !== tz) return `${tz} (${cleanOffset})`;
+    if (tz) return tz;
+  } catch {}
   const offsetMins = -new Date().getTimezoneOffset();
   const sign = offsetMins >= 0 ? "+" : "-";
   const absMins = Math.abs(offsetMins);
   const hh = Math.floor(absMins / 60);
   const mm = absMins % 60;
-  const utcOffset = mm ? `UTC${sign}${hh}:${String(mm).padStart(2, "0")}` : `UTC${sign}${hh}`;
-  try {
-    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
-    if (tz) return `${tz} (${utcOffset})`;
-  } catch {}
-  return utcOffset;
+  return mm ? `UTC${sign}${hh}:${String(mm).padStart(2, "0")}` : `UTC${sign}${hh}`;
 }
 
 export function formatMinute(epochSec) {
   const d = parseTimestamp(epochSec);
   if (!d) return "-";
-  const hh = String(d.getHours()).padStart(2, "0");
-  const mm = String(d.getMinutes()).padStart(2, "0");
+  const { hh, mm } = extractParts(d);
   return `${hh}:${mm}`;
+}
+
+export function formatTimeOnly(isoOrEpoch) {
+  if (!isoOrEpoch) return "-";
+  const d = parseTimestamp(isoOrEpoch);
+  if (!d) return String(isoOrEpoch);
+  const { hh, mm, ss } = extractParts(d);
+  return `${hh}:${mm}:${ss}`;
 }
 
 export function formatDateTime(isoOrEpoch) {
   if (!isoOrEpoch) return "-";
   const d = parseTimestamp(isoOrEpoch);
   if (!d) return String(isoOrEpoch);
-  const mo = String(d.getMonth() + 1).padStart(2, "0");
-  const da = String(d.getDate()).padStart(2, "0");
-  const hh = String(d.getHours()).padStart(2, "0");
-  const mm = String(d.getMinutes()).padStart(2, "0");
-  const ss = String(d.getSeconds()).padStart(2, "0");
+  const { mo, da, hh, mm, ss } = extractParts(d);
   return `${mo}-${da} ${hh}:${mm}:${ss}`;
 }
 
