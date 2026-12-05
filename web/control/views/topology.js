@@ -52,6 +52,36 @@ function rectAnchor(rect, target) {
   return { x: cx + dx * k, y: cy + dy * k };
 }
 
+const LINK_TRANSPORT_SCHEMES = [
+  ["tcp", "TCP (default)"],
+  ["tls", "TLS"],
+  ["quic", "QUIC (UDP)"],
+  ["ws", "WebSocket (ws://)"],
+  ["wss", "WebSocket TLS (wss://)"],
+  ["h2c", "HTTP/2 Clear (h2c://)"],
+  ["h2", "HTTP/2 TLS (h2://)"],
+  ["unix", "Unix Socket (unix://)"],
+];
+
+function splitTransportAddr(raw) {
+  const s = String(raw || "").trim();
+  const m = s.match(/^([a-z0-9]+):\/\/(.*)$/i);
+  if (m) {
+    const scheme = m[1].toLowerCase();
+    if (LINK_TRANSPORT_SCHEMES.some(([k]) => k === scheme)) {
+      return { scheme, rest: m[2] };
+    }
+  }
+  return { scheme: "tcp", rest: s };
+}
+
+function joinTransportAddr(scheme, rest) {
+  const cleanRest = String(rest || "").trim();
+  if (!cleanRest) return "";
+  if (!scheme || scheme === "tcp") return cleanRest;
+  return `${scheme}://${cleanRest}`;
+}
+
 export function createTopologyView({ api, store, navigate }) {
   const state = {
     positions: loadPositions(),
@@ -422,8 +452,7 @@ export function createTopologyView({ api, store, navigate }) {
         stroke = traced.hasErr ? tc.danger : tc.accent;
       }
 
-      const isBidi =
-        link.mode === "on-demand" && link.bidirectional !== false && (link.reverse_endpoints || []).length > 0;
+      const isBidi = link.mode === "on-demand";
 
       patchAttr(entry.g, "opacity", isDimmed ? "0.22" : null);
       patchAttr(entry.hit, "d", d);
@@ -878,24 +907,42 @@ export function createTopologyView({ api, store, navigate }) {
   function renderEpCardsHtml(eps, kind) {
     if (!eps || !eps.length) {
       return `<div class="muted-sm">${
-        kind === "fwd" ? "At least one dial endpoint required." : "Specify address for target to dial source back."
+        kind === "fwd"
+          ? esc(t("At least one dial endpoint required."))
+          : esc(t("Optional: add address for target node to initiate dialing back."))
       }</div>`;
     }
     return eps
-      .map(
-        (ep, i) => `
+      .map((ep, i) => {
+        const parsed = splitTransportAddr(ep.address || "");
+        const placeholder =
+          parsed.scheme === "unix"
+            ? "/run/exposure/link.sock"
+            : ["ws", "wss", "h2", "h2c"].includes(parsed.scheme)
+              ? "host:10802/exposure-tunnel"
+              : "host:10802";
+        return `
       <div class="subcard">
         <div class="subcard-head">
           <span>${kind === "fwd" ? "Endpoint" : "Reverse Endpoint"} #${i + 1}</span>
           <button type="button" class="btn sm danger icon-only" data-lk-del-ep="${kind}:${i}" aria-label="Remove">×</button>
         </div>
-        <label><span>Address (host:port)</span><input type="text" data-lk-ep-addr="${kind}:${i}" value="${esc(ep.address || "")}" /></label>
+        <div class="inspector-row">
+          <label style="flex:0.85;"><span>${esc(t("Transport"))}</span>
+            <select data-lk-ep-scheme="${kind}:${i}">
+              ${LINK_TRANSPORT_SCHEMES.map(([k, lbl]) => `<option value="${k}" ${parsed.scheme === k ? "selected" : ""}>${esc(lbl)}</option>`).join("")}
+            </select>
+          </label>
+          <label style="flex:1.4;"><span>${esc(t("Endpoint Address"))}</span>
+            <input type="text" data-lk-ep-addr="${kind}:${i}" value="${esc(parsed.rest)}" placeholder="${esc(placeholder)}" />
+          </label>
+        </div>
         <div class="inspector-row">
           <label><span>Priority</span><input type="number" data-lk-ep-prio="${kind}:${i}" value="${ep.priority ?? 10}" /></label>
           <label><span>Weight</span><input type="number" data-lk-ep-wt="${kind}:${i}" value="${ep.weight ?? 100}" /></label>
         </div>
-      </div>`
-      )
+      </div>`;
+      })
       .join("");
   }
 
@@ -908,7 +955,7 @@ export function createTopologyView({ api, store, navigate }) {
       <div class="inspector-header" style="display:flex;align-items:center;justify-content:space-between;gap:10px;">
         <div style="min-width:0;">
           <div class="inspector-title">${esc(t("Mesh Link"))}</div>
-          <div class="inspector-sub" id="lk-pair-sub"><code>${esc(link.from)}</code> → <code>${esc(link.to)}</code></div>
+          <div class="inspector-sub" id="lk-pair-sub"><code>${esc(link.from)}</code> ${link.mode === "on-demand" ? "↔" : "→"} <code>${esc(link.to)}</code></div>
         </div>
         <button type="button" id="lk-del" class="btn sm danger">${esc(t("Delete Link"))}</button>
       </div>
@@ -917,7 +964,7 @@ export function createTopologyView({ api, store, navigate }) {
           <div class="inspector-row">
             <label><span>Link Mode</span>
               <select id="lk-mode">
-                <option value="on-demand" ${link.mode === "on-demand" ? "selected" : ""}>on-demand</option>
+                <option value="on-demand" ${link.mode === "on-demand" ? "selected" : ""}>on-demand (bidirectional)</option>
                 <option value="tunnel" ${link.mode === "tunnel" ? "selected" : ""}>tunnel (NAT outbound)</option>
               </select>
             </label>
@@ -927,14 +974,8 @@ export function createTopologyView({ api, store, navigate }) {
           </div>
           ${
             link.mode === "on-demand"
-              ? `<label class="check-inline"><input type="checkbox" id="lk-bidi" ${link.bidirectional ? "checked" : ""} /> Bidirectional (requires reverse endpoints)</label>`
+              ? `<div class="muted-sm">${esc(t("On-demand links operate in bidirectional mode. Supports tcp, tls, quic, ws, wss, h2c, h2, and unix transports."))}</div>`
               : `<div class="inspector-row">
-                  <label><span>Mode</span>
-                    <select id="lk-tdir">
-                      <option value="outbound" ${(link.tunnel_direction || "outbound") === "outbound" ? "selected" : ""}>outbound (from → to)</option>
-                      <option value="inbound" ${link.tunnel_direction === "inbound" ? "selected" : ""}>inbound (to → from)</option>
-                    </select>
-                  </label>
                   <label><span>Expected Client IP/CIDR (optional)</span>
                     <input id="lk-exp-ip" type="text" value="${esc(link.expected_client_addr || "")}" placeholder="203.0.113.5" />
                   </label>
@@ -944,24 +985,26 @@ export function createTopologyView({ api, store, navigate }) {
             <input id="lk-max-bw" type="number" min="0" step="0.1" value="${esc(maxMbps)}" placeholder="Unlimited" />
           </label>
           <div id="lk-live-health" class="muted-sm hidden"></div>
-          <div class="btn-row">
-            <button type="button" id="lk-swap" class="btn sm">${esc(t("Reverse Direction"))}</button>
-          </div>
+          ${
+            link.mode === "tunnel"
+              ? `<div class="btn-row"><button type="button" id="lk-swap" class="btn sm">${esc(t("Swap Dialer / Target"))}</button></div>`
+              : ""
+          }
         </div>
 
         <div class="inspector-sec">
           <div class="inspector-sec-head">
-            <span id="lk-fwd-head">Forward Endpoints (${(link.endpoints || []).length})</span>
+            <span id="lk-fwd-head">${esc(link.from)} → ${esc(link.to)} Endpoints (${(link.endpoints || []).length})</span>
             <button type="button" id="lk-add-fwd" class="btn sm">+ Endpoint</button>
           </div>
           ${renderEpCardsHtml(link.endpoints, "fwd")}
         </div>
 
         ${
-          link.mode === "on-demand" && link.bidirectional
+          link.mode === "on-demand"
             ? `<div class="inspector-sec">
                 <div class="inspector-sec-head">
-                  <span id="lk-rev-head">Reverse Endpoints (${(link.reverse_endpoints || []).length})</span>
+                  <span id="lk-rev-head">${esc(link.to)} → ${esc(link.from)} Reverse Endpoints (${(link.reverse_endpoints || []).length})</span>
                   <button type="button" id="lk-add-rev" class="btn sm">+ Reverse EP</button>
                 </div>
                 ${renderEpCardsHtml(link.reverse_endpoints, "rev")}
@@ -993,6 +1036,7 @@ export function createTopologyView({ api, store, navigate }) {
       store.mutate((s) => {
         s.links[idx].mode = ev.target.value;
         s.links[idx].tunnel_direction = ev.target.value === "tunnel" ? "outbound" : null;
+        s.links[idx].bidirectional = ev.target.value === "on-demand";
       });
       update("mutate");
     });
@@ -1052,12 +1096,34 @@ export function createTopologyView({ api, store, navigate }) {
         update("mutate");
       });
     });
+    const syncEpAddr = (kind, i) => {
+      const schEl = box.querySelector(`[data-lk-ep-scheme="${kind}:${i}"]`);
+      const addrEl = box.querySelector(`[data-lk-ep-addr="${kind}:${i}"]`);
+      const raw = addrEl?.value.trim() || "";
+      // If user pasted a full URI with scheme:// into the address box, extract its scheme automatically.
+      const parsed = splitTransportAddr(raw);
+      let scheme = schEl?.value || "tcp";
+      let rest = raw;
+      if (/^[a-z0-9]+:\/\//i.test(raw)) {
+        scheme = parsed.scheme;
+        rest = parsed.rest;
+        if (schEl) schEl.value = scheme;
+        if (addrEl) addrEl.value = rest;
+      }
+      store.mutate((s) => {
+        epListFor(s, kind)[Number(i)].address = joinTransportAddr(scheme, rest);
+      }, false);
+    };
+    box.querySelectorAll("[data-lk-ep-scheme]").forEach((sel) => {
+      sel.addEventListener("change", () => {
+        const [kind, i] = sel.dataset.lkEpScheme.split(":");
+        syncEpAddr(kind, i);
+      });
+    });
     box.querySelectorAll("[data-lk-ep-addr]").forEach((inp) => {
       inp.addEventListener("input", () => {
         const [kind, i] = inp.dataset.lkEpAddr.split(":");
-        store.mutate((s) => {
-          epListFor(s, kind)[Number(i)].address = inp.value.trim();
-        }, false);
+        syncEpAddr(kind, i);
       });
     });
     box.querySelectorAll("[data-lk-ep-prio]").forEach((inp) => {
@@ -1081,15 +1147,14 @@ export function createTopologyView({ api, store, navigate }) {
   function patchLinkInspector(idx) {
     const link = store.spec.links?.[idx];
     if (!link) return;
-    patchHtml(el("lk-pair-sub"), `<code>${esc(link.from)}</code> → <code>${esc(link.to)}</code>`, {
-      guardFocus: false,
-    });
+    patchHtml(
+      el("lk-pair-sub"),
+      `<code>${esc(link.from)}</code> ${link.mode === "on-demand" ? "↔" : "→"} <code>${esc(link.to)}</code>`,
+      { guardFocus: false }
+    );
     syncInputValue(el("lk-mode"), link.mode);
     syncInputValue(el("lk-ptag"), link.peer_tag || "");
-    if (link.mode === "on-demand") {
-      syncInputValue(el("lk-bidi"), Boolean(link.bidirectional));
-    } else {
-      syncInputValue(el("lk-tdir"), link.tunnel_direction || "outbound");
+    if (link.mode !== "on-demand") {
       syncInputValue(el("lk-exp-ip"), link.expected_client_addr || "");
     }
     const maxMbps = link.max_bandwidth_bps ? (link.max_bandwidth_bps / 125000).toFixed(2).replace(/\.?0+$/, "") : "";
@@ -1115,7 +1180,9 @@ export function createTopologyView({ api, store, navigate }) {
     for (const kind of ["fwd", "rev"]) {
       const eps = kind === "fwd" ? link.endpoints || [] : link.reverse_endpoints || [];
       eps.forEach((ep, i) => {
-        syncInputValue(box.querySelector(`[data-lk-ep-addr="${kind}:${i}"]`), ep.address || "");
+        const parsed = splitTransportAddr(ep.address || "");
+        syncInputValue(box.querySelector(`[data-lk-ep-scheme="${kind}:${i}"]`), parsed.scheme);
+        syncInputValue(box.querySelector(`[data-lk-ep-addr="${kind}:${i}"]`), parsed.rest);
         syncInputValue(box.querySelector(`[data-lk-ep-prio="${kind}:${i}"]`), ep.priority ?? 10);
         syncInputValue(box.querySelector(`[data-lk-ep-wt="${kind}:${i}"]`), ep.weight ?? 100);
       });

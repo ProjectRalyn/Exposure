@@ -33,6 +33,32 @@ import {
   wireTriSliders,
 } from "../ui.js";
 
+const HOST_LINK_SCHEMES = [
+  ["tcp", "TCP (default)"],
+  ["tls", "TLS"],
+  ["quic", "QUIC (UDP)"],
+  ["ws", "WebSocket (ws://)"],
+  ["wss", "WebSocket TLS (wss://)"],
+  ["h2c", "HTTP/2 Clear (h2c://)"],
+  ["h2", "HTTP/2 TLS (h2://)"],
+  ["unix", "Unix Socket (unix://)"],
+];
+
+function splitListenScheme(raw) {
+  const s = String(raw || "").trim();
+  const m = s.match(/^([a-z0-9]+):\/\/(.*)$/i);
+  if (m && HOST_LINK_SCHEMES.some(([k]) => k === m[1].toLowerCase())) {
+    return { scheme: m[1].toLowerCase(), rest: m[2] };
+  }
+  return { scheme: "tcp", rest: s };
+}
+
+function joinListenScheme(scheme, rest) {
+  const clean = String(rest || "").trim();
+  if (!clean) return "";
+  return !scheme || scheme === "tcp" ? clean : `${scheme}://${clean}`;
+}
+
 export function createHostsView({ api, store, navigate }) {
   let subTab = "nodes"; // nodes | links | onboarding
   let searchQ = "";
@@ -427,30 +453,47 @@ export function createHostsView({ api, store, navigate }) {
       }
     }
 
+    const allServiceNames = Object.keys(store.spec.services || {}).sort();
     const listenersHtml = (node.ingress.listeners || [])
       .map(
         (l, i) => `
       <div class="subcard">
         <div class="subcard-head">
-          <span>Listener #${i + 1}</span>
+          <span>Listener #${i + 1} ${l.l4_tcp ? `<span class="pill info">L4 TCP${l.tls_passthrough ? " · SNI" : ""}</span>` : `<span class="pill">${l.tls ? "HTTPS" : "HTTP"}</span>`}</span>
           <button type="button" class="btn sm danger" data-hd-del-lis="${i}">${esc(t("Remove"))}</button>
         </div>
         <div class="inspector-row">
           <label><span>${esc(t("Listen Address (host:port)"))}</span>
-            <input data-hd-lis-addr="${i}" value="${esc(l.listen_addr || "")}" placeholder="0.0.0.0:443" />
+            <input data-hd-lis-addr="${i}" value="${esc(l.listen_addr || "")}" placeholder="${l.l4_tcp ? "0.0.0.0:2222" : "0.0.0.0:443"}" />
           </label>
-          <div style="align-self:end;">
-            ${renderBinSlider({ attrName: "data-hd-lis-tls", attrVal: String(i), label: "TLS (HTTPS + h2)", val: l.tls })}
-          </div>
+          <label><span>${esc(t("Listener Mode"))}</span>
+            <select data-hd-lis-mode="${i}">
+              <option value="l7" ${!l.l4_tcp ? "selected" : ""}>${esc(t("L7 HTTP / HTTPS"))}</option>
+              <option value="l4" ${l.l4_tcp ? "selected" : ""}>${esc(t("L4 Raw TCP"))}</option>
+            </select>
+          </label>
         </div>
         ${
-          l.tls
-            ? `<div style="display:flex;flex-direction:column;gap:6px;">
-                ${renderBinSlider({ attrName: "data-hd-lis-tls13", attrVal: String(i), label: "TLS 1.3 (PQC)", val: l.tls13 !== false })}
-                ${renderBinSlider({ attrName: "data-hd-lis-tls12", attrVal: String(i), label: "TLS 1.2 (Legacy)", val: Boolean(l.tls12) })}
-                ${renderBinSlider({ attrName: "data-hd-lis-h3", attrVal: String(i), label: "HTTP/3 (QUIC)", val: Boolean(l.http3) })}
+          l.l4_tcp
+            ? `<div style="display:flex;flex-direction:column;gap:8px;margin-top:8px;">
+                ${renderBinSlider({ attrName: "data-hd-lis-sni", attrVal: String(i), label: t("TLS SNI Passthrough (route by SNI without decrypting)"), val: Boolean(l.tls_passthrough) })}
+                <label><span>${esc(t("Default L4 Service"))}</span>
+                  <select data-hd-lis-defsvc="${i}">
+                    <option value="">${esc(l.tls_passthrough ? t("(None — match by SNI host)") : t("(Select target service)"))}</option>
+                    ${allServiceNames.map((sn) => `<option value="${esc(sn)}" ${l.default_service === sn ? "selected" : ""}>${esc(sn)}</option>`).join("")}
+                  </select>
+                </label>
               </div>`
-            : renderBinSlider({ attrName: "data-hd-lis-redir", attrVal: String(i), label: "Redirect HTTP → HTTPS", val: l.redirect_https })
+            : `<div style="display:flex;flex-direction:column;gap:6px;margin-top:8px;">
+                ${renderBinSlider({ attrName: "data-hd-lis-tls", attrVal: String(i), label: "TLS (HTTPS + h2)", val: l.tls })}
+                ${
+                  l.tls
+                    ? `${renderBinSlider({ attrName: "data-hd-lis-tls13", attrVal: String(i), label: "TLS 1.3 (PQC)", val: l.tls13 !== false })}
+                       ${renderBinSlider({ attrName: "data-hd-lis-tls12", attrVal: String(i), label: "TLS 1.2 (Legacy)", val: Boolean(l.tls12) })}
+                       ${renderBinSlider({ attrName: "data-hd-lis-h3", attrVal: String(i), label: "HTTP/3 (QUIC)", val: Boolean(l.http3) })}`
+                    : renderBinSlider({ attrName: "data-hd-lis-redir", attrVal: String(i), label: "Redirect HTTP → HTTPS", val: l.redirect_https })
+                }
+              </div>`
         }
       </div>`
       )
@@ -476,14 +519,31 @@ export function createHostsView({ api, store, navigate }) {
         </div>
         ${
           node.link_listener
-            ? `<label><span>${esc(t("Listen Address (host:port)"))}</span>
-                <input id="hd-ll-addr" value="${esc(node.link_listener.listen_addr || "")}" placeholder="0.0.0.0:10802" />
-              </label>
-              <div class="tri-list" style="margin-top:8px;">
-                ${renderTriSlider({ attrName: "data-hd-ll-tri", attrVal: "allow_on_demand", label: "Allow On-Demand", val: node.link_listener.allow_on_demand, inherited: llDefs.allow_on_demand })}
-                ${renderTriSlider({ attrName: "data-hd-ll-tri", attrVal: "allow_tunnel", label: "Allow Reverse Tunnel", val: node.link_listener.allow_tunnel, inherited: llDefs.allow_tunnel })}
-                ${renderTriSlider({ attrName: "data-hd-ll-tri", attrVal: "allow_bootstrap", label: "Allow Bootstrap", val: node.link_listener.allow_bootstrap, inherited: llDefs.allow_bootstrap })}
-              </div>`
+            ? (() => {
+                const llParsed = splitListenScheme(node.link_listener.listen_addr || "");
+                const llPh =
+                  llParsed.scheme === "unix"
+                    ? "/run/exposure/link.sock"
+                    : ["ws", "wss", "h2", "h2c"].includes(llParsed.scheme)
+                      ? "0.0.0.0:10802/exposure-tunnel"
+                      : "0.0.0.0:10802";
+                return `<div class="inspector-row">
+                  <label style="flex:0.85;"><span>${esc(t("Transport"))}</span>
+                    <select id="hd-ll-scheme">
+                      ${HOST_LINK_SCHEMES.map(([k, lbl]) => `<option value="${k}" ${llParsed.scheme === k ? "selected" : ""}>${esc(lbl)}</option>`).join("")}
+                    </select>
+                  </label>
+                  <label style="flex:1.4;"><span>${esc(t("Listen Address"))}</span>
+                    <input id="hd-ll-addr" value="${esc(llParsed.rest)}" placeholder="${esc(llPh)}" />
+                  </label>
+                </div>
+                <div class="muted-sm" style="margin-top:4px;">${esc(t("Optional params: ?cert=/path/cert.pem&key=/path/key.pem (TLS/QUIC/WSS/H2 auto-generates self-signed if omitted)"))}</div>
+                <div class="tri-list" style="margin-top:8px;">
+                  ${renderTriSlider({ attrName: "data-hd-ll-tri", attrVal: "allow_on_demand", label: "Allow On-Demand", val: node.link_listener.allow_on_demand, inherited: llDefs.allow_on_demand })}
+                  ${renderTriSlider({ attrName: "data-hd-ll-tri", attrVal: "allow_tunnel", label: "Allow Reverse Tunnel", val: node.link_listener.allow_tunnel, inherited: llDefs.allow_tunnel })}
+                  ${renderTriSlider({ attrName: "data-hd-ll-tri", attrVal: "allow_bootstrap", label: "Allow Bootstrap", val: node.link_listener.allow_bootstrap, inherited: llDefs.allow_bootstrap })}
+                </div>`;
+              })()
             : `<div class="muted-sm">Outbound-only mesh host (dials relays via reverse tunnel).</div>`
         }
       </div>
@@ -492,7 +552,7 @@ export function createHostsView({ api, store, navigate }) {
         node.roles.ingress
           ? `<div class="step-card">
               <div class="step-card-head">
-                <span>${esc(t("Ingress HTTP/HTTPS Listeners"))} (${node.ingress.listeners.length})</span>
+                <span>${esc(t("Ingress Listeners (L7 HTTP/HTTPS & L4 TCP)"))} (${node.ingress.listeners.length})</span>
                 <button type="button" id="hd-add-lis" class="btn sm">+ Listener</button>
               </div>
               <div style="display:flex;flex-direction:column;gap:8px;">
@@ -649,9 +709,25 @@ export function createHostsView({ api, store, navigate }) {
       });
       openHostDrawer(tag);
     });
-    el("hd-ll-addr")?.addEventListener("input", (ev) => {
-      store.mutate((s) => { if (s.nodes[tag].link_listener) s.nodes[tag].link_listener.listen_addr = ev.target.value.trim(); }, false);
-    });
+    const syncHostListenAddr = () => {
+      const schEl = el("hd-ll-scheme");
+      const addrEl = el("hd-ll-addr");
+      const raw = addrEl?.value.trim() || "";
+      let scheme = schEl?.value || "tcp";
+      let rest = raw;
+      if (/^[a-z0-9]+:\/\//i.test(raw)) {
+        const parsed = splitListenScheme(raw);
+        scheme = parsed.scheme;
+        rest = parsed.rest;
+        if (schEl) schEl.value = scheme;
+        if (addrEl) addrEl.value = rest;
+      }
+      store.mutate((s) => {
+        if (s.nodes[tag].link_listener) s.nodes[tag].link_listener.listen_addr = joinListenScheme(scheme, rest);
+      }, false);
+    };
+    el("hd-ll-scheme")?.addEventListener("change", syncHostListenAddr);
+    el("hd-ll-addr")?.addEventListener("input", syncHostListenAddr);
     wireTriSliders(drawer.body, "data-hd-ll-tri", (field, val) => {
       store.mutate((s) => { if (s.nodes[tag].link_listener) s.nodes[tag].link_listener[field] = val; }, false);
     });
@@ -671,6 +747,38 @@ export function createHostsView({ api, store, navigate }) {
     drawer.body.querySelectorAll("[data-hd-lis-addr]").forEach((inp) => {
       inp.addEventListener("input", () => {
         store.mutate((s) => { s.nodes[tag].ingress.listeners[Number(inp.dataset.hdLisAddr)].listen_addr = inp.value.trim(); }, false);
+      });
+    });
+    drawer.body.querySelectorAll("[data-hd-lis-mode]").forEach((sel) => {
+      sel.addEventListener("change", () => {
+        const idx = Number(sel.dataset.hdLisMode);
+        const isL4 = sel.value === "l4";
+        store.mutate((s) => {
+          const l = s.nodes[tag].ingress.listeners[idx];
+          if (!l) return;
+          l.l4_tcp = isL4;
+          if (isL4) {
+            l.tls = false;
+            l.http3 = false;
+            l.redirect_https = false;
+          } else {
+            l.tls_passthrough = false;
+            l.default_service = null;
+          }
+        });
+        openHostDrawer(tag);
+      });
+    });
+    wireBinSliders(drawer.body, "data-hd-lis-sni", (idx, val) => {
+      store.mutate((s) => { s.nodes[tag].ingress.listeners[Number(idx)].tls_passthrough = val; });
+      openHostDrawer(tag);
+    });
+    drawer.body.querySelectorAll("[data-hd-lis-defsvc]").forEach((sel) => {
+      sel.addEventListener("change", () => {
+        const idx = Number(sel.dataset.hdLisDefsvc);
+        store.mutate((s) => {
+          s.nodes[tag].ingress.listeners[idx].default_service = sel.value || null;
+        }, false);
       });
     });
     wireBinSliders(drawer.body, "data-hd-lis-tls", (idx, val) => {

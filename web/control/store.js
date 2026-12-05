@@ -544,6 +544,7 @@ export function defaultServiceSpec(egressNode = "") {
       timeout_ms: 0,
       intercept_errors: null,
       local_health_check: null,
+      proxy_protocol_v2: null,
     },
     routing: { mode: "auto", pinned_paths: {} },
     auto_tls: false,
@@ -599,6 +600,7 @@ export function normalizeServiceSpec(raw) {
       timeout_ms: Number(src.egress?.timeout_ms ?? 0) || 0,
       intercept_errors: normalizeTri(src.egress?.intercept_errors),
       local_health_check: src.egress?.local_health_check || null,
+      proxy_protocol_v2: normalizeTri(src.egress?.proxy_protocol_v2),
     },
     routing: {
       mode: src.routing?.mode || "auto",
@@ -700,6 +702,9 @@ export function normalizeNode(n) {
         http3: Boolean(l.http3),
         tls12: l.tls12 === undefined || l.tls12 === null ? false : Boolean(l.tls12),
         tls13: l.tls13 === undefined || l.tls13 === null ? true : Boolean(l.tls13),
+        l4_tcp: Boolean(l.l4_tcp),
+        tls_passthrough: Boolean(l.tls_passthrough),
+        default_service: l.default_service || null,
       }))
     : [];
   out.ingress.rules = Array.isArray(out.ingress.rules)

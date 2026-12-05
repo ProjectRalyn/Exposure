@@ -48,7 +48,41 @@ pub struct CompileReport {
 
 fn validate_endpoint_address(raw: &str, label: &str, errors: &mut Vec<String>) {
     let trimmed = raw.trim();
-    match trimmed.rsplit_once(':') {
+    if trimmed.is_empty() {
+        errors.push(format!("{label} has empty endpoint"));
+        return;
+    }
+    let (scheme, rest) = match trimmed.split_once("://") {
+        Some((s, r)) => {
+            let lower = s.to_ascii_lowercase();
+            if !matches!(
+                lower.as_str(),
+                "tcp" | "tls" | "quic" | "ws" | "wss" | "h2c" | "h2" | "unix"
+            ) {
+                errors.push(format!(
+                    "{label} uses unsupported transport scheme '{s}' in '{raw}' (supported: tcp, tls, quic, ws, wss, h2c, h2, unix)"
+                ));
+                return;
+            }
+            (lower, r)
+        }
+        None => ("tcp".to_string(), trimmed),
+    };
+    let main_part = rest.split_once('?').map(|(m, _)| m).unwrap_or(rest);
+    if scheme == "unix" {
+        if main_part.trim().is_empty() {
+            errors.push(format!(
+                "{label} has invalid unix endpoint '{raw}' (expected unix:///path/to/socket.sock)"
+            ));
+        }
+        return;
+    }
+    let authority = if matches!(scheme.as_str(), "ws" | "wss" | "h2c" | "h2") {
+        main_part.split_once('/').map(|(a, _)| a).unwrap_or(main_part)
+    } else {
+        main_part.trim_end_matches('/')
+    };
+    match authority.rsplit_once(':') {
         Some((host, port_str))
             if !host.is_empty() && port_str.parse::<u16>().map(|p| p > 0).unwrap_or(false) =>
         {
@@ -72,7 +106,7 @@ fn validate_endpoint_address(raw: &str, label: &str, errors: &mut Vec<String>) {
         }
         _ => {
             errors.push(format!(
-                "{label} has invalid endpoint '{raw}' (expected host:port)"
+                "{label} has invalid endpoint '{raw}' (expected [scheme://]host:port[/path])"
             ));
         }
     }
@@ -1229,9 +1263,16 @@ fn expand_declarative_services(
             .map(|h| h.trim().to_string())
             .filter(|h| !h.is_empty())
             .collect();
-        if hosts.is_empty() {
+        let is_l4_default_svc = svc.egress.protocol == exposure_core::config::BackendProtocol::RawTcp
+            && src.nodes.values().any(|n| {
+                n.roles.ingress
+                    && n.ingress.listeners.iter().any(|l| {
+                        l.l4_tcp && l.default_service.as_deref() == Some(svc_name.as_str())
+                    })
+            });
+        if hosts.is_empty() && !is_l4_default_svc {
             errors.push(format!(
-                "service '{svc_name}' must specify at least one host (use '*' explicitly for wildcard)"
+                "service '{svc_name}' must specify at least one host (use '*' explicitly for wildcard, or attach as default_service on an L4 TCP listener)"
             ));
             continue;
         }
@@ -1344,7 +1385,7 @@ fn expand_declarative_services(
                     timeout_ms: svc.egress.timeout_ms,
                     intercept_errors: svc.egress.intercept_errors,
                     local_health_check: svc.egress.local_health_check.clone(),
-                    proxy_protocol_v2: None,
+                    proxy_protocol_v2: svc.egress.proxy_protocol_v2,
 },
             );
         }
@@ -2338,31 +2379,48 @@ pub fn compile_topology_full(
         }
 
         if link.mode == LinkMode::OnDemand && link.bidirectional {
-            let source_listener = resolved_listeners.get(&link.from);
-            if !source_listener
-                .map(|l| l.effective_allow_on_demand())
-                .unwrap_or(false)
-            {
-                errors.push(format!(
-                    "bidirectional on-demand link '{} -> {}' source '{}' does not enable link_listener.allow_on_demand",
-                    link.from, link.to, link.from
-                ));
-            }
-            for ep in &link.reverse_endpoints {
-                validate_endpoint_address(
-                    &ep.address,
-                    &format!("link '{} -> {}' reverse", link.from, link.to),
-                    &mut errors,
-                );
-            }
-            let rev_list = peer_map.entry(link.to.clone()).or_default();
-            if !rev_list.iter().any(|p| p.peer_tag == link.from) {
-                if link.reverse_endpoints.is_empty() {
+            if link.reverse_endpoints.is_empty() {
+                if link_direction_valid {
+                    let rev_list = peer_map.entry(link.to.clone()).or_default();
+                    if !rev_list.iter().any(|p| p.node_tag == link.from) {
+                        let rev_peer_tag = if rev_list.iter().any(|p| p.peer_tag == link.from) {
+                            format!("{}-inbound", link.from)
+                        } else {
+                            link.from.clone()
+                        };
+                        rev_list.push(PeerConfig {
+                            peer_tag: rev_peer_tag,
+                            node_tag: link.from.clone(),
+                            public_key: source_pk.clone(),
+                            pubkey_fingerprint: None,
+                            mode: LinkMode::OnDemand,
+                            tunnel_direction: None,
+                            expected_client_addr: link.expected_client_addr.clone(),
+                            endpoints: vec![],
+                            max_bandwidth_bps: link.max_bandwidth_bps,
+                        });
+                    }
+                }
+            } else {
+                let source_listener = resolved_listeners.get(&link.from);
+                if !source_listener
+                    .map(|l| l.effective_allow_on_demand())
+                    .unwrap_or(false)
+                {
                     errors.push(format!(
-                        "bidirectional on-demand link '{} -> {}' requires reverse_endpoints (address for '{}' to dial '{}'), or uncheck Bidirectional",
-                        link.from, link.to, link.to, link.from
+                        "bidirectional on-demand link '{} -> {}' source '{}' does not enable link_listener.allow_on_demand",
+                        link.from, link.to, link.from
                     ));
-                } else {
+                }
+                for ep in &link.reverse_endpoints {
+                    validate_endpoint_address(
+                        &ep.address,
+                        &format!("link '{} -> {}' reverse", link.from, link.to),
+                        &mut errors,
+                    );
+                }
+                let rev_list = peer_map.entry(link.to.clone()).or_default();
+                if !rev_list.iter().any(|p| p.peer_tag == link.from) {
                     adj.entry(link.to.clone())
                         .or_default()
                         .insert(link.from.clone());
@@ -2377,11 +2435,11 @@ pub fn compile_topology_full(
                         endpoints: link.reverse_endpoints.clone(),
                         max_bandwidth_bps: link.max_bandwidth_bps,
                     });
+                } else {
+                    adj.entry(link.to.clone())
+                        .or_default()
+                        .insert(link.from.clone());
                 }
-            } else {
-                adj.entry(link.to.clone())
-                    .or_default()
-                    .insert(link.from.clone());
             }
         }
 

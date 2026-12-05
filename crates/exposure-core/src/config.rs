@@ -2577,6 +2577,8 @@ pub struct ServiceEgressTarget {
     pub intercept_errors: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_health_check: Option<LocalHealthCheckConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_protocol_v2: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]

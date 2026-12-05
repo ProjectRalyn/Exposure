@@ -435,6 +435,7 @@ export function createServicesView({ store, navigate }) {
               <option value="auto" ${draft.egress.protocol === "auto" ? "selected" : ""}>auto (TLS: ALPN h2/h1; plaintext: h1)</option>
               <option value="http1" ${draft.egress.protocol === "http1" ? "selected" : ""}>http1</option>
               <option value="h2" ${draft.egress.protocol === "h2" ? "selected" : ""}>h2</option>
+              <option value="raw_tcp" ${draft.egress.protocol === "raw_tcp" ? "selected" : ""}>raw_tcp (L4 Raw TCP / TLS SNI Passthrough)</option>
             </select>
           </label>
           <label><span>${esc(t("Timeout (ms, 0 = default)"))}</span>
@@ -447,6 +448,9 @@ export function createServicesView({ store, navigate }) {
             ${renderTriSlider({ attrName: "data-sd-eg-tri", attrVal: "insecure_skip_verify", label: "Skip Backend Cert Verify", val: draft.egress.insecure_skip_verify, inherited: defs.egress.insecure_skip_verify })}
           </div>
           ${renderTriSlider({ attrName: "data-sd-eg-tri", attrVal: "intercept_errors", label: "Egress Error Page (5xx)", val: draft.egress.intercept_errors, inherited: defs.egress.intercept_errors })}
+          <div id="sd-ppv2-wrap" class="${draft.egress.protocol === "raw_tcp" ? "" : "hidden"}">
+            ${renderTriSlider({ attrName: "data-sd-eg-tri", attrVal: "proxy_protocol_v2", label: t("PROXY Protocol v2 (pass real client IP to L4 backend)"), val: draft.egress.proxy_protocol_v2, inherited: false })}
+          </div>
         </div>
       </div>
 
@@ -744,7 +748,10 @@ export function createServicesView({ store, navigate }) {
       draft.egress.backend = ev.target.value.trim();
       patchText(el("drawer-subtitle"), `${resolveServiceTargetIngresses(store.spec, draft).length} Ingress → ${draft.egress.node || "?"} (${draft.egress.backend || "?"})`);
     });
-    el("sd-eg-proto")?.addEventListener("change", (ev) => { draft.egress.protocol = ev.target.value; });
+    el("sd-eg-proto")?.addEventListener("change", (ev) => {
+      draft.egress.protocol = ev.target.value;
+      el("sd-ppv2-wrap")?.classList.toggle("hidden", draft.egress.protocol !== "raw_tcp");
+    });
     el("sd-eg-timeout")?.addEventListener("input", (ev) => { draft.egress.timeout_ms = parseNum(ev.target.value, 0, 0); });
     wireTriSliders(drawer.body, "data-sd-eg-tri", (f, val) => {
       draft.egress[f] = val;
@@ -961,7 +968,7 @@ export function createServicesView({ store, navigate }) {
         showToast("Invalid service tag", true);
         return;
       }
-      if (!draft.hosts.length) {
+      if (!draft.hosts.length && draft.egress.protocol !== "raw_tcp") {
         showToast("Enter at least one Host (e.g. app.example.com or *)", true);
         return;
       }
