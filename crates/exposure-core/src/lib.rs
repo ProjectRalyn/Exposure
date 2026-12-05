@@ -1,3 +1,4 @@
+#[cfg(feature = "bench-timing")]
 pub mod bench_timing;
 pub mod assets;
 pub mod config;

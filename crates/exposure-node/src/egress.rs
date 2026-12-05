@@ -1377,10 +1377,13 @@ impl EgressHandler {
             );
         }
 
+        #[cfg(feature = "bench-timing")]
         let bench_trace = req.headers().contains_key(exposure_core::bench_timing::BENCH_TRACE_HEADER);
+        #[cfg(feature = "bench-timing")]
         let bench_prep_us: u32 = if bench_trace {
             start.elapsed().as_micros().min(u32::MAX as u128) as u32
         } else { 0 };
+        #[cfg(feature = "bench-timing")]
         let bench_up_start = Instant::now();
         let timeout = Duration::from_millis(svc.timeout_ms.max(1000));
         let mut upstream_proto: &'static str = proto_hint;
@@ -1475,6 +1478,7 @@ impl EgressHandler {
             None
         };
 
+        #[cfg(feature = "bench-timing")]
         let bench_pool_hit: u8 = u8::from(pooled_res.is_some());
         let resp_res: std::result::Result<Response<ProxyBody>, (StatusCode, String)> =
             if let Some(res) = pooled_res {
@@ -1652,12 +1656,14 @@ impl EgressHandler {
 
         drop(h2_dial_guard);
 
+        #[cfg(feature = "bench-timing")]
         let bench_up_us: u32 = if bench_trace {
             bench_up_start.elapsed().as_micros().min(u32::MAX as u128) as u32
         } else { 0 };
         let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
         match resp_res {
             Ok(mut resp) => {
+                #[cfg(feature = "bench-timing")]
                 if bench_trace {
                     let hdr_val = format!("prep={bench_prep_us},up={bench_up_us},pool={bench_pool_hit}");
                     if let Ok(hv) = HeaderValue::from_str(&hdr_val) {

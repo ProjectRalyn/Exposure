@@ -7,6 +7,9 @@ edition.workspace = true
 name = "exposure"
 path = "src/main.rs"
 
+[features]
+bench-timing = ["exposure-core/bench-timing", "exposure-node/bench-timing"]
+
 [dependencies]
 exposure-core.workspace = true
 exposure-link.workspace = true

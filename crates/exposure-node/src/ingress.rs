@@ -1959,7 +1959,9 @@ impl IngressServer {
         h3_enabled: bool,
     ) -> Response<ProxyBody> {
         let start = Instant::now();
+        #[cfg(feature = "bench-timing")]
         let bench_trace = req.headers().contains_key(exposure_core::bench_timing::BENCH_TRACE_HEADER);
+        #[cfg(feature = "bench-timing")]
         let mut bench_timer = exposure_core::bench_timing::StageTimer::new(bench_trace);
         let ray_id: String = fast_ray_id();
 
@@ -2057,7 +2059,8 @@ impl IngressServer {
             })
             .unwrap_or(false);
 
-        bench_timer.data.route_us = bench_timer.step_us();
+        #[cfg(feature = "bench-timing")]
+        { bench_timer.data.route_us = bench_timer.step_us(); }
         // Zero-cost early rejection for confirmed-banned IPs, JS fingerprints, and attacker-exclusive
         // composite TLS+UA fingerprints (catches keep-alive connections and rotating-IP attackers).
         if !is_api_bypassed && !is_allowlisted_cidr && !is_exempt {
@@ -3058,7 +3061,8 @@ impl IngressServer {
                         return canary_resp;
                     }
 
-                    bench_timer.data.guard_us = bench_timer.step_us();
+                    #[cfg(feature = "bench-timing")]
+                    { bench_timer.data.guard_us = bench_timer.step_us(); }
                     // 2. WAF inspection (pure linear-time OWASP CRS ruleset)
                     let crs_engine = Arc::clone(&*self.crs.read().await);
                     let mut verdict =
@@ -3852,6 +3856,7 @@ impl IngressServer {
             None
         };
 
+        #[cfg(feature = "bench-timing")]
         if bench_timer.data.guard_us == 0 {
             bench_timer.data.guard_us = bench_timer.step_us();
         } else {
@@ -3947,9 +3952,11 @@ impl IngressServer {
                             },
                         );
                         let mut resp = Response::from_parts(resp_parts, logged_body);
+                        #[cfg(feature = "bench-timing")]
                         if bench_timer.enabled {
                             bench_timer.data.cache_hit = true;
-                            bench_timer.data.cache_us = bench_timer.step_us();
+                            #[cfg(feature = "bench-timing")]
+        { bench_timer.data.cache_us = bench_timer.step_us(); }
                             let b = bench_timer.finish();
                             if let Ok(hv) = HeaderValue::from_str(&b.to_server_timing()) {
                                 resp.headers_mut().insert(exposure_core::bench_timing::SERVER_TIMING_HEADER, hv);
@@ -4099,7 +4106,8 @@ impl IngressServer {
         };
 
         let mut req_opt = Some(req);
-        bench_timer.data.cache_us = bench_timer.step_us();
+        #[cfg(feature = "bench-timing")]
+        { bench_timer.data.cache_us = bench_timer.step_us(); }
         let mut pooled_mesh_res: Option<
             std::result::Result<Response<ProxyBody>, (StatusCode, String)>,
         > = None;
@@ -4544,6 +4552,7 @@ impl IngressServer {
         let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
         match proxy_res {
             Ok(mut resp) => {
+                #[cfg(feature = "bench-timing")]
                 if bench_timer.enabled {
                     bench_timer.data.mesh_total_us = bench_timer.step_us();
                     if let Some(ev) = resp.headers_mut().remove(exposure_core::bench_timing::EGRESS_TIMING_HEADER) {
@@ -4764,6 +4773,7 @@ impl IngressServer {
                     w_category,
                 ));
                 if self.logger.is_telemetry_silent() && logged_err.is_none() {
+                    #[cfg(feature = "bench-timing")]
                     if bench_timer.enabled {
                         bench_timer.data.resp_post_us = bench_timer.step_us();
                         let b = bench_timer.finish();
@@ -4795,7 +4805,9 @@ impl IngressServer {
                         meta,
                     },
                 );
+                #[allow(unused_mut)]
                 let mut resp = Response::from_parts(resp_parts, logged_body);
+                #[cfg(feature = "bench-timing")]
                 if bench_timer.enabled {
                     bench_timer.data.resp_post_us = bench_timer.step_us();
                     let b = bench_timer.finish();

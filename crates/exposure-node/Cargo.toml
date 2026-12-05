@@ -3,6 +3,9 @@ name = "exposure-node"
 version.workspace = true
 edition.workspace = true
 
+[features]
+bench-timing = ["exposure-core/bench-timing"]
+
 [dependencies]
 exposure-core.workspace = true
 exposure-link.workspace = true
