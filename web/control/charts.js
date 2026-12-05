@@ -217,8 +217,9 @@ export function themeColors() {
     ok: cssVar("--ok", "#36a87d"),
     warn: cssVar("--warn", "#d4a24c"),
     danger: cssVar("--danger", "#d65a65"),
-    purple: cssVar("--purple", "#8b7ec8"),
-    cyan: cssVar("--cyan", "#4ea8b8"),
+    purple: cssVar("--purple", "#a78bfa"),
+    cyan: cssVar("--cyan", "#38bdf8"),
+    orange: cssVar("--orange", "#fb923c"),
     muted: cssVar("--muted", "#71717a"),
     text: cssVar("--text", "#fafafa"),
   };
@@ -385,7 +386,7 @@ export function renderAreaLineChart(
               <stop offset="100%" stop-color="${color}" stop-opacity="0.35" />
             </linearGradient>`;
         }
-        pathsSvg += `<rect x="${bx.toFixed(1)}" y="${(padT + plotH - bh).toFixed(1)}" width="${barW.toFixed(1)}" height="${bh.toFixed(1)}" rx="5" fill="url(#${gid})" />`;
+        pathsSvg += `<rect class="chart-bar-rect" style="animation-delay:${(li * 40 + si * 30)}ms" x="${bx.toFixed(1)}" y="${(padT + plotH - bh).toFixed(1)}" width="${barW.toFixed(1)}" height="${bh.toFixed(1)}" rx="5" fill="url(#${gid})" />`;
         if (v > 0) {
           const fv =
             unit === "ms"
@@ -406,16 +407,16 @@ export function renderAreaLineChart(
       if (s.area) {
         defs += `
           <linearGradient id="${gid}" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stop-color="${color}" stop-opacity="0.34" />
-            <stop offset="100%" stop-color="${color}" stop-opacity="0.02" />
+            <stop offset="0%" stop-color="${color}" stop-opacity="0.22" />
+            <stop offset="100%" stop-color="${color}" stop-opacity="0.0" />
           </linearGradient>`;
         const areaD = `${lineD} L ${pts[pts.length - 1].x.toFixed(1)} ${(padT + plotH).toFixed(1)} L ${pts[0].x.toFixed(1)} ${(padT + plotH).toFixed(1)} Z`;
-        pathsSvg += `<path d="${areaD}" fill="url(#${gid})" />`;
+        pathsSvg += `<path class="chart-area-path" d="${areaD}" fill="url(#${gid})" />`;
       }
-      pathsSvg += `<path d="${lineD}" fill="none" stroke="${color}" stroke-width="2.2" ${s.dashed ? 'stroke-dasharray="5 4"' : ""} stroke-linecap="round" />`;
+      pathsSvg += `<path class="chart-line-path${s.dashed ? " is-dashed" : ""}" ${s.dashed ? "" : 'pathLength="1"'} d="${lineD}" fill="none" stroke="${color}" stroke-width="2.2" ${s.dashed ? 'stroke-dasharray="5 4"' : ""} stroke-linecap="round" stroke-linejoin="round" />`;
       if (pts.length <= 28) {
         pts.forEach((p) => {
-          pathsSvg += `<circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="2.8" fill="${color}" opacity="0.9" />`;
+          pathsSvg += `<circle class="chart-point" cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="2.6" fill="${color}" />`;
         });
       }
     });
@@ -609,7 +610,7 @@ export function renderDonutChart(container, { slices = [], centerValue = "0", ce
       if (val <= 0) continue;
       const frac = val / total;
       const dash = frac * c;
-      rings += `<circle cx="64" cy="64" r="${r}" fill="none" stroke="${safeColor(s.color)}" stroke-width="12"
+      rings += `<circle class="donut-ring" cx="64" cy="64" r="${r}" fill="none" stroke="${safeColor(s.color)}" stroke-width="11"
         stroke-dasharray="${dash.toFixed(2)} ${(c - dash).toFixed(2)}"
         stroke-dashoffset="${(-offset).toFixed(2)}"
         transform="rotate(-90 64 64)" />`;
@@ -805,7 +806,7 @@ export function renderMiniTopo(container, { spec, liveNodes = [], liveLinks = []
     const dash = lk.mode === "tunnel" ? 'stroke-dasharray="5 4"' : "";
     const mx = (a.x + b.x) / 2;
     const my = (a.y + b.y) / 2 - 12;
-    edgesSvg += `<path d="M ${a.x} ${a.y} Q ${mx} ${my} ${b.x} ${b.y}" fill="none" stroke="${stroke}" stroke-width="1.75" ${dash} opacity="0.85" />`;
+    edgesSvg += `<path class="mini-edge${lk.mode === "tunnel" ? " is-tunnel" : ""}" d="M ${a.x} ${a.y} Q ${mx} ${my} ${b.x} ${b.y}" fill="none" stroke="${stroke}" stroke-width="1.75" ${dash} opacity="0.88" />`;
     if (h?.rtt_ms != null && Number.isFinite(Number(h.rtt_ms))) {
       edgesSvg += `<text x="${mx}" y="${my - 2}" text-anchor="middle" class="mini-edge-lbl">${esc(Math.round(Number(h.rtt_ms)))}ms</text>`;
     }
@@ -826,7 +827,7 @@ export function renderMiniTopo(container, { spec, liveNodes = [], liveLinks = []
       .join("/") || "N";
     nodesSvg += `
       <g class="mini-node" data-mini-node="${esc(tag)}" transform="translate(${p.x - 56}, ${p.y - 20})">
-        <rect width="112" height="40" rx="4" fill="${cSurf}" stroke="${online ? cAcc : cBorderHi}" stroke-width="1.25" />
+        <rect width="112" height="40" rx="8" fill="${cSurf}" stroke="${online ? cAcc : cBorderHi}" stroke-width="1.25" />
         <circle cx="13" cy="14" r="3.5" fill="${dotColor}" />
         <text x="23" y="17" class="mini-node-title">${esc(tag.slice(0, 12))}</text>
         <text x="13" y="31" class="mini-node-sub">${esc(roleLabel)} · ${online ? "ONLINE" : live ? "OFFLINE" : "DRAFT"}</text>

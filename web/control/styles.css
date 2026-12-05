@@ -2808,6 +2808,123 @@ input[type="radio"] {
   text-transform: none;
 }
 
+
+/* ==================== CHART POLISH & ANIMATIONS ==================== */
+
+@keyframes chart-draw {
+  from { stroke-dashoffset: 1; }
+  to { stroke-dashoffset: 0; }
+}
+
+@keyframes chart-fade {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes chart-bar-rise {
+  from { opacity: 0; transform: scaleY(0); }
+  to { opacity: 1; transform: scaleY(1); }
+}
+
+@keyframes bar-grow-x {
+  from { transform: scaleX(0); opacity: 0.4; }
+  to { transform: scaleX(1); opacity: 1; }
+}
+
+@keyframes donut-reveal {
+  from { opacity: 0; transform: scale(0.92); }
+  to { opacity: 1; transform: scale(1); }
+}
+
+@keyframes tunnel-dash-flow {
+  from { stroke-dashoffset: 18; }
+  to { stroke-dashoffset: 0; }
+}
+
+.chart-legend-item i,
+.donut-legend-name i {
+  border-radius: 999px;
+}
+
+.chart-line-path {
+  stroke-dasharray: 1;
+  stroke-dashoffset: 0;
+  animation: chart-draw 0.55s var(--ease-out);
+}
+
+.chart-line-path.is-dashed {
+  stroke-dasharray: 5 4;
+  animation: chart-fade 0.4s var(--ease-out);
+}
+
+.chart-area-path {
+  animation: chart-fade 0.45s var(--ease-out);
+}
+
+.chart-bar-rect {
+  transform-box: fill-box;
+  transform-origin: bottom center;
+  animation: chart-bar-rise 0.38s var(--ease-out) both;
+}
+
+.chart-point {
+  opacity: 0.92;
+  transition: r 0.14s var(--ease-std), opacity 0.14s var(--ease-std);
+  animation: chart-fade 0.5s var(--ease-out);
+}
+
+.chart-crosshair {
+  stroke: var(--border-hi);
+  stroke-width: 1;
+  stroke-dasharray: 3 3;
+}
+
+.chart-tooltip {
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border-hi);
+  background: color-mix(in srgb, var(--surface) 92%, transparent);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  box-shadow: var(--shadow-md);
+  transition: left 0.08s linear, opacity 0.12s var(--ease-std);
+}
+
+.donut-svg {
+  animation: donut-reveal 0.36s var(--ease-out);
+}
+
+.donut-ring {
+  transition: stroke-dasharray 0.45s var(--ease-out), stroke-dashoffset 0.45s var(--ease-out);
+}
+
+.bar-track,
+.funnel-track,
+.cert-bar-track {
+  border-radius: 999px;
+  height: 6px;
+}
+
+.bar-fill,
+.funnel-bar {
+  border-radius: 999px;
+  transform-origin: left center;
+  animation: bar-grow-x 0.42s var(--ease-out);
+  transition: width 0.35s var(--ease-out);
+}
+
+.mini-edge.is-tunnel {
+  animation: tunnel-dash-flow 1.4s linear infinite;
+}
+
+.mini-node rect {
+  transition: stroke 0.16s var(--ease-std), fill 0.16s var(--ease-std);
+}
+
+.mini-node:hover rect {
+  stroke: var(--accent-hi);
+  fill: var(--surface-2);
+}
+
 /* Reduced motion support */
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {

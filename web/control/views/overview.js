@@ -225,7 +225,7 @@ export function createOverviewView({ api, store, navigate, getTimeRangeParams })
       logScale: true,
       series: [
         { name: "Requests", color: tc.accent, values: ts.map((b) => b.requests), area: true },
-        { name: "Blocked", color: "#e07a3c", values: ts.map((b) => b.blocked || 0) },
+        { name: "Blocked", color: tc.orange, values: ts.map((b) => b.blocked || 0) },
         { name: "Challenged", color: tc.purple, values: ts.map((b) => b.challenges_issued) },
         { name: "Rate-Limited", color: tc.warn, values: ts.map((b) => b.rate_limited) },
         { name: "Errors", color: tc.danger, values: ts.map((b) => b.errors) },

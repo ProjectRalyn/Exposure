@@ -637,7 +637,7 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
       guard: {
         unit: "",
         series: [
-          { name: "Blocked", color: "#e07a3c", values: pts.map((p) => p.blocked || 0), area: true },
+          { name: "Blocked", color: tc.orange, values: pts.map((p) => p.blocked || 0), area: true },
           { name: "PoW Issued", color: tc.purple, values: pts.map((p) => p.challenges_issued), area: true },
           { name: "PoW Passed", color: tc.ok, values: pts.map((p) => p.challenges_passed) },
           { name: "429", color: tc.warn, values: pts.map((p) => p.rate_limited) },
@@ -740,7 +740,7 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
       centerLabel: "Requests",
       slices: [
         { label: "Clean / Passed", value: Math.min(totalReq, cleanReqs + totalChP), color: tc.ok },
-        { label: "Blocked", value: totalBlocked, color: "#e07a3c" },
+        { label: "Blocked", value: totalBlocked, color: tc.orange },
         { label: "PoW Pending/Drop", value: Math.max(0, totalChI - totalChP), color: tc.purple },
         { label: "429", value: totalRl, color: tc.warn },
         { label: "5xx", value: totalErr, color: tc.danger },
