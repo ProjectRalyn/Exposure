@@ -1,3 +1,4 @@
+pub mod bench_timing;
 pub mod assets;
 pub mod config;
 pub mod crs;

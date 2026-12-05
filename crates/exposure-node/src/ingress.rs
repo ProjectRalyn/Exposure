@@ -1949,6 +1949,8 @@ impl IngressServer {
         h3_enabled: bool,
     ) -> Response<ProxyBody> {
         let start = Instant::now();
+        let bench_trace = req.headers().contains_key(exposure_core::bench_timing::BENCH_TRACE_HEADER);
+        let mut bench_timer = exposure_core::bench_timing::StageTimer::new(bench_trace);
         let ray_id: String = Uuid::new_v4().simple().to_string()[..16].to_string();
 
         // Reject requests where HTTP Host header and URI :authority disagree (prevents vhost confusion)
@@ -2045,6 +2047,7 @@ impl IngressServer {
             })
             .unwrap_or(false);
 
+        bench_timer.data.route_us = bench_timer.step_us();
         // Zero-cost early rejection for confirmed-banned IPs, JS fingerprints, and attacker-exclusive
         // composite TLS+UA fingerprints (catches keep-alive connections and rotating-IP attackers).
         if !is_api_bypassed && !is_allowlisted_cidr && !is_exempt {
@@ -3045,6 +3048,7 @@ impl IngressServer {
                         return canary_resp;
                     }
 
+                    bench_timer.data.guard_us = bench_timer.step_us();
                     // 2. WAF inspection (pure linear-time OWASP CRS ruleset)
                     let crs_engine = Arc::clone(&*self.crs.read().await);
                     let mut verdict =
@@ -3838,6 +3842,11 @@ impl IngressServer {
             None
         };
 
+        if bench_timer.data.guard_us == 0 {
+            bench_timer.data.guard_us = bench_timer.step_us();
+        } else {
+            bench_timer.data.waf_us = bench_timer.step_us();
+        }
         // Evaluate Edge HTTP Cache AFTER Entry Guard (so ACL/RateLimit/PoW/WAF are never bypassed)
         let cache_policy = EffectiveCachePolicy::resolve(&cfg.cache, rule.cache.as_ref());
         let orig_method = req.method().clone();
@@ -3928,6 +3937,14 @@ impl IngressServer {
                             },
                         );
                         let mut resp = Response::from_parts(resp_parts, logged_body);
+                        if bench_timer.enabled {
+                            bench_timer.data.cache_hit = true;
+                            bench_timer.data.cache_us = bench_timer.step_us();
+                            let b = bench_timer.finish();
+                            if let Ok(hv) = HeaderValue::from_str(&b.to_server_timing()) {
+                                resp.headers_mut().insert(exposure_core::bench_timing::SERVER_TIMING_HEADER, hv);
+                            }
+                        }
                         self.logger
                             .record_fingerprint_with_extras(
                                 &rule.service_tag,
@@ -4071,10 +4088,39 @@ impl IngressServer {
         };
 
         let mut req_opt = Some(req);
+        bench_timer.data.cache_us = bench_timer.step_us();
         let mut pooled_mesh_res: Option<
             std::result::Result<Response<ProxyBody>, (StatusCode, String)>,
         > = None;
-        if use_h2_mesh {
+
+        // Direct in-process fast path for co-located local Egress (avoids duplex + H2 re-framing bottleneck)
+        if !is_upgrade && is_local_mesh_peer(&rule.next_peer, &self.node_tag) {
+            let local_hdr = ServiceStreamHeader {
+                service_tag: rule.service_tag.clone(),
+                origin_node_tag: self.node_tag.clone(),
+                ttl: self.default_ttl.load(Ordering::Relaxed),
+                hop_count: 0,
+                request_id: ray_id.clone(),
+                client_ip: Some(client_ip.to_string()),
+                is_tls,
+                sni: auth_sni.map(|s| s.to_string()),
+                protocol: ServiceStreamProtocol::Http1,
+                visited: vec![self.node_tag.clone()],
+                timestamp: Utc::now().timestamp(),
+                origin_signature: None,
+                qos: rule.qos,
+            };
+            let local_req = req_opt.take().unwrap();
+            if let Some(res) = self
+                .forwarder
+                .handle_local_http(&rule.next_peer, &local_hdr, local_req)
+                .await
+            {
+                pooled_mesh_res = Some(res);
+            }
+        }
+
+        if use_h2_mesh && pooled_mesh_res.is_none() {
             let pooled_sender = self
                 .mesh_h2_pool
                 .get(&mesh_key)
@@ -4487,6 +4533,14 @@ impl IngressServer {
         let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
         match proxy_res {
             Ok(mut resp) => {
+                if bench_timer.enabled {
+                    bench_timer.data.mesh_total_us = bench_timer.step_us();
+                    if let Some(ev) = resp.headers_mut().remove(exposure_core::bench_timing::EGRESS_TIMING_HEADER) {
+                        if let Ok(s) = ev.to_str() {
+                            bench_timer.data.merge_egress_header(s);
+                        }
+                    }
+                }
                 // Always strip internal mesh header and spoofable edge headers before caching or returning to external clients.
                 resp.headers_mut().remove(CACHE_STATUS_HEADER);
                 resp.headers_mut().remove("x-waf");
@@ -4720,7 +4774,14 @@ impl IngressServer {
                         meta,
                     },
                 );
-                let resp = Response::from_parts(resp_parts, logged_body);
+                let mut resp = Response::from_parts(resp_parts, logged_body);
+                if bench_timer.enabled {
+                    bench_timer.data.resp_post_us = bench_timer.step_us();
+                    let b = bench_timer.finish();
+                    if let Ok(hv) = HeaderValue::from_str(&b.to_server_timing()) {
+                        resp.headers_mut().insert(exposure_core::bench_timing::SERVER_TIMING_HEADER, hv);
+                    }
+                }
                 self.logger
                     .record_fingerprint_with_extras(
                         &rule.service_tag,

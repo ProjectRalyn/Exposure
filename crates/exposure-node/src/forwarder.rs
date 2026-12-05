@@ -113,6 +113,28 @@ impl Forwarder {
     /// local `EgressHandler` via an in-memory duplex pipe using the exact same ServiceTag + ACL path.
     /// Open a service stream to `next_peer` with optional `fallback_peers` for automatic
     /// congestion/degraded offload across alternate mesh paths.
+    /// Fast-path direct in-process HTTP handoff when `next_peer` resolves to local Egress.
+    pub async fn handle_local_http(
+        &self,
+        next_peer: &str,
+        header: &ServiceStreamHeader,
+        req: http::Request<crate::egress::ProxyBody>,
+    ) -> Option<std::result::Result<http::Response<crate::egress::ProxyBody>, (http::StatusCode, String)>> {
+        if next_peer == self.node_tag || next_peer.eq_ignore_ascii_case("local") {
+            if !self.roles.read().await.egress {
+                return Some(Err((
+                    http::StatusCode::BAD_GATEWAY,
+                    format!(
+                        "node {} does not have egress role enabled for local service {}",
+                        self.node_tag, header.service_tag
+                    ),
+                )));
+            }
+            return Some(self.egress.handle_local_http_request(header, req).await);
+        }
+        None
+    }
+
     pub async fn open_service_stream_with_fallbacks(
         &self,
         next_peer: &str,

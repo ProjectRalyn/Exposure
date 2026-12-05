@@ -1157,7 +1157,7 @@ impl EgressHandler {
             async move {
                 Ok::<_, hyper::Error>(
                     this2
-                        .proxy_http_request(req, &svc2, &hdr2, tpl2.as_deref())
+                        .proxy_http_request(req.map(|b| b.boxed()), &svc2, &hdr2, tpl2.as_deref())
                         .await,
                 )
             }
@@ -1185,9 +1185,69 @@ impl EgressHandler {
         Ok(())
     }
 
+    /// Fast in-process path for co-located Ingress -> Egress HTTP requests (bypasses duplex + H2 re-framing).
+    pub async fn handle_local_http_request(
+        self: &Arc<Self>,
+        header: &ServiceStreamHeader,
+        req: Request<ProxyBody>,
+    ) -> std::result::Result<Response<ProxyBody>, (StatusCode, String)> {
+        let (svc, error_html_tpl) = {
+            let cfg = self.cfg.read().await;
+            (
+                cfg.services.get(&header.service_tag).cloned(),
+                cfg.resolved_pages.error.clone(),
+            )
+        };
+        let svc = match svc {
+            Some(s) => s,
+            None => {
+                let msg = format!(
+                    "egress {} unknown service_tag {}",
+                    self.node_tag, header.service_tag
+                );
+                warn!("{msg}");
+                self.logger.emit_alert("warn", msg.clone()).await;
+                self.record_stream_rejection(header, 502, "upstream_error", msg.clone())
+                    .await;
+                return Err((StatusCode::BAD_GATEWAY, msg));
+            }
+        };
+        if !svc.effective_allow_any_origin() {
+            if !svc
+                .allow_from
+                .iter()
+                .any(|allowed| allowed == &header.origin_node_tag)
+            {
+                let msg = format!(
+                    "egress {} ACL denied service={} from origin={}",
+                    self.node_tag, header.service_tag, header.origin_node_tag
+                );
+                warn!("{msg}");
+                self.logger.emit_alert("warn", msg.clone()).await;
+                self.record_stream_rejection(header, 403, "guard_reject", msg.clone())
+                    .await;
+                return Err((StatusCode::FORBIDDEN, msg));
+            }
+            if let Err(e) = self
+                .verify_origin_authenticity(header, Some(self.node_tag.as_str()))
+                .await
+            {
+                let msg = e.to_string();
+                warn!("{msg}");
+                self.logger.emit_alert("warn", msg.clone()).await;
+                self.record_stream_rejection(header, 403, "guard_reject", msg.clone())
+                    .await;
+                return Err((StatusCode::FORBIDDEN, msg));
+            }
+        }
+        Ok(self
+            .proxy_http_request(req, &svc, header, error_html_tpl.as_deref())
+            .await)
+    }
+
     async fn proxy_http_request(
         &self,
-        req: Request<Incoming>,
+        req: Request<ProxyBody>,
         svc: &EgressServiceConfig,
         hdr: &ServiceStreamHeader,
         error_html_tpl: Option<&str>,
@@ -1320,12 +1380,17 @@ impl EgressHandler {
             );
         }
 
+        let bench_trace = req.headers().contains_key(exposure_core::bench_timing::BENCH_TRACE_HEADER);
+        let bench_prep_us: u32 = if bench_trace {
+            start.elapsed().as_micros().min(u32::MAX as u128) as u32
+        } else { 0 };
+        let bench_up_start = Instant::now();
         let timeout = Duration::from_millis(svc.timeout_ms.max(1000));
         let mut upstream_proto: &'static str = proto_hint;
         let pool_key = BackendPoolKey::from_svc(svc, backend_tls);
 
         let (req_parts, req_body) = req.into_parts();
-        let (counted_req_body, req_bytes_in) = CountingBody::new(req_body.boxed());
+        let (counted_req_body, req_bytes_in) = CountingBody::new(req_body);
         let mut req_opt = Some(Request::from_parts(req_parts, counted_req_body.boxed()));
         let mut pooled_res: Option<std::result::Result<Response<ProxyBody>, (StatusCode, String)>> =
             None;
@@ -1413,6 +1478,7 @@ impl EgressHandler {
             None
         };
 
+        let bench_pool_hit: u8 = u8::from(pooled_res.is_some());
         let resp_res: std::result::Result<Response<ProxyBody>, (StatusCode, String)> =
             if let Some(res) = pooled_res {
                 res
@@ -1589,9 +1655,18 @@ impl EgressHandler {
 
         drop(h2_dial_guard);
 
+        let bench_up_us: u32 = if bench_trace {
+            bench_up_start.elapsed().as_micros().min(u32::MAX as u128) as u32
+        } else { 0 };
         let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
         match resp_res {
             Ok(mut resp) => {
+                if bench_trace {
+                    let hdr_val = format!("prep={bench_prep_us},up={bench_up_us},pool={bench_pool_hit}");
+                    if let Ok(hv) = HeaderValue::from_str(&hdr_val) {
+                        resp.headers_mut().insert(exposure_core::bench_timing::EGRESS_TIMING_HEADER, hv);
+                    }
+                }
                 // Never allow an origin response to forge the internal mesh upstream-error header.
                 resp.headers_mut().remove(INTERNAL_UPSTREAM_ERR_HEADER);
                 let status = resp.status().as_u16();
