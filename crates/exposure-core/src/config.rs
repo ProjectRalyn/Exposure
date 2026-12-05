@@ -2583,6 +2583,32 @@ pub struct ServiceRoutingSpec {
 }
 
 /// Service-centric declarative specification: define once, compile to all selected Ingress/Relay/Egress nodes.
+/// Per-URL path rule within a single `ServiceSpec`, supporting template refs or inline overrides.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ServicePathRule {
+    pub url_prefix: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bucket: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub antibot: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waf: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inline_bucket: Option<RateLimitBucket>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inline_antibot: Option<AntibotProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inline_waf: Option<WafConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_cidrs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intercept_errors: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub js_fp_beacon: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache: Option<RuleCacheConfig>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServiceSpec {
     #[serde(default)]
@@ -2601,6 +2627,18 @@ pub struct ServiceSpec {
     pub antibot: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waf: Option<String>,
+    /// Optional inline rate-limit bucket for this service without creating a named template.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inline_bucket: Option<RateLimitBucket>,
+    /// Optional inline antibot profile for this service without creating a named template.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inline_antibot: Option<AntibotProfile>,
+    /// Optional inline WAF config for this service without creating a named template.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inline_waf: Option<WafConfig>,
+    /// Optional URL path-specific rules (matched by longest prefix before the base service rule).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub path_rules: Vec<ServicePathRule>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub intercept_errors: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2633,6 +2671,10 @@ impl Default for ServiceSpec {
             bucket: None,
             antibot: None,
             waf: None,
+            inline_bucket: None,
+            inline_antibot: None,
+            inline_waf: None,
+            path_rules: Vec::new(),
             intercept_errors: None,
             js_fp_beacon: None,
             cache: None,

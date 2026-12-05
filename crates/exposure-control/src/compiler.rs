@@ -1419,6 +1419,102 @@ fn expand_declarative_services(
                 .or_else(|| svc.cache.clone());
 
             if let Some(ig_spec) = out.nodes.get_mut(ig_tag) {
+                // Materialize service-level inline overrides into per-ingress local sets
+                let mut svc_eff_bucket = eff_bucket.clone();
+                if ov.and_then(|o| o.bucket.as_ref()).is_none() {
+                    if let Some(ib) = svc.inline_bucket.clone() {
+                        let key = format!("__inline:svc:{svc_name}");
+                        ig_spec.ingress.rate_limit_buckets.insert(key.clone(), ib);
+                        svc_eff_bucket = Some(key);
+                    }
+                }
+                let mut svc_eff_antibot = eff_antibot.clone();
+                if ov.and_then(|o| o.antibot.as_ref()).is_none() {
+                    if let Some(ia) = svc.inline_antibot.clone() {
+                        let key = format!("__inline:svc:{svc_name}");
+                        ig_spec.ingress.antibot_sets.insert(key.clone(), ia);
+                        svc_eff_antibot = Some(key);
+                    }
+                }
+                let mut svc_eff_waf = eff_waf.clone();
+                if ov.and_then(|o| o.waf.as_ref()).is_none() {
+                    if let Some(iw) = svc.inline_waf.clone() {
+                        let key = format!("__inline:svc:{svc_name}");
+                        ig_spec.ingress.waf_sets.insert(key.clone(), iw);
+                        svc_eff_waf = Some(key);
+                    }
+                }
+
+                // Emit URL path_rules sorted by longest prefix first so specific paths win
+                let mut sorted_paths: Vec<(usize, &exposure_core::config::ServicePathRule)> = svc
+                    .path_rules
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, pr)| !pr.url_prefix.trim().is_empty())
+                    .collect();
+                sorted_paths.sort_by(|a, b| b.1.url_prefix.trim().len().cmp(&a.1.url_prefix.trim().len()));
+
+                for (pi, pr) in sorted_paths {
+                    let pr_bucket = if let Some(ib) = pr.inline_bucket.clone() {
+                        let key = format!("__inline:svc:{svc_name}:p{pi}");
+                        ig_spec.ingress.rate_limit_buckets.insert(key.clone(), ib);
+                        Some(key)
+                    } else {
+                        pr.bucket.clone().or_else(|| svc_eff_bucket.clone())
+                    };
+                    let pr_antibot = if let Some(ia) = pr.inline_antibot.clone() {
+                        let key = format!("__inline:svc:{svc_name}:p{pi}");
+                        ig_spec.ingress.antibot_sets.insert(key.clone(), ia);
+                        Some(key)
+                    } else {
+                        pr.antibot.clone().or_else(|| svc_eff_antibot.clone())
+                    };
+                    let pr_waf = if let Some(iw) = pr.inline_waf.clone() {
+                        let key = format!("__inline:svc:{svc_name}:p{pi}");
+                        ig_spec.ingress.waf_sets.insert(key.clone(), iw);
+                        Some(key)
+                    } else {
+                        pr.waf.clone().or_else(|| svc_eff_waf.clone())
+                    };
+                    let pr_cidrs = if !pr.source_cidrs.is_empty() {
+                        pr.source_cidrs.clone()
+                    } else {
+                        eff_cidrs.clone()
+                    };
+                    let pr_cache = pr.cache.clone().or_else(|| eff_cache.clone());
+                    let pr_intercept = pr.intercept_errors.or(eff_intercept);
+                    let pr_beacon = pr.js_fp_beacon.or(eff_beacon);
+                    let prefix = pr.url_prefix.trim().to_string();
+
+                    for (hi, host) in hosts.iter().enumerate() {
+                        let rule_name = if hosts.len() == 1 {
+                            format!("svc:{svc_name}:path:{}", pi + 1)
+                        } else {
+                            format!("svc:{svc_name}#{}:path:{}", hi + 1, pi + 1)
+                        };
+                        ig_spec.ingress.rules.push(IngressRule {
+                            name: Some(rule_name),
+                            r#match: RuleMatch {
+                                host: Some(host.clone()),
+                                url_prefix: Some(prefix.clone()),
+                                source_cidrs: pr_cidrs.clone(),
+                                sni: svc.sni.clone().filter(|s| !s.trim().is_empty()),
+                            },
+                            service_tag: svc_name.clone(),
+                            next_peer: next_peer.clone(),
+                            fallback_peers: fallback_peers.clone(),
+                            qos: eff_qos,
+                            guard: None,
+                            bucket: pr_bucket.clone(),
+                            antibot: pr_antibot.clone(),
+                            waf: pr_waf.clone(),
+                            intercept_errors: pr_intercept,
+                            js_fp_beacon: pr_beacon,
+                            cache: pr_cache.clone(),
+                        });
+                    }
+                }
+
                 for (hi, host) in hosts.iter().enumerate() {
                     let rule_name = if hosts.len() == 1 {
                         format!("svc:{svc_name}")
@@ -1438,9 +1534,9 @@ fn expand_declarative_services(
                         fallback_peers: fallback_peers.clone(),
                         qos: eff_qos,
                         guard: None,
-                        bucket: eff_bucket.clone(),
-                        antibot: eff_antibot.clone(),
-                        waf: eff_waf.clone(),
+                        bucket: svc_eff_bucket.clone(),
+                        antibot: svc_eff_antibot.clone(),
+                        waf: svc_eff_waf.clone(),
                         intercept_errors: eff_intercept,
                         js_fp_beacon: eff_beacon,
                         cache: eff_cache.clone(),

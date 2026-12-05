@@ -878,6 +878,7 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
         ${ipKey ? `<button type="button" id="dr-log-fp" class="btn sm ghost">${esc(t("Inspect Visitor & Fingerprints →"))}</button>` : ""}
         ${r.ray_id ? `<button type="button" id="dr-log-ray" class="btn sm ghost">${esc(t("Filter Ray ID"))}</button>` : ""}
         ${r.path ? `<button type="button" id="dr-log-path" class="btn sm ghost">${esc(t("Filter this Path"))}</button>` : ""}
+        ${r.service_tag && r.path && store.spec?.services?.[r.service_tag] ? `<button type="button" id="dr-log-exempt-path" class="btn sm accent-outline">${esc(t("Exempt Path in WAF"))}</button>` : ""}
         <button type="button" id="dr-log-close" class="btn sm primary">${esc(t("Close"))}</button>`,
     });
     if (!drawer) return;
@@ -911,6 +912,33 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
       drawer.close();
       refreshLogs();
     });
+    el("dr-log-exempt-path")?.addEventListener("click", () => {
+      const cleanPath = String(r.path || "").split("?")[0].trim();
+      if (!cleanPath || !store.spec?.services?.[r.service_tag]) return;
+      store.mutate((s) => {
+        const svc = s.services[r.service_tag];
+        if (!svc) return;
+        if (!Array.isArray(svc.path_rules)) svc.path_rules = [];
+        const existing = svc.path_rules.find((pr) => pr.url_prefix === cleanPath);
+        if (existing) {
+          existing.waf = null;
+          existing.inline_waf = { mode: "off", paranoia_level: 1, anomaly_threshold: 5, exempt_paths: [] };
+        } else {
+          svc.path_rules.push({
+            url_prefix: cleanPath,
+            bucket: null,
+            antibot: null,
+            waf: null,
+            inline_bucket: null,
+            inline_antibot: null,
+            inline_waf: { mode: "off", paranoia_level: 1, anomaly_threshold: 5, exempt_paths: [] },
+            source_cidrs: [],
+          });
+        }
+      });
+      drawer.close();
+      showToast(t("Added WAF exemption for {path} on {svc} (deploy draft to apply)", { path: cleanPath, svc: r.service_tag }));
+    });
   }
 
   function mountLogsShell(body) {
@@ -936,41 +964,48 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
 
           <div class="panel">
             <div class="fp-search-bar" style="margin-bottom:10px;">
-              <label style="flex:2;min-width:220px;"><span>URL / Search</span><input id="log-search-q" type="search" placeholder="${esc(t("Path, ?query, host, country, ray_id, UA, WAF, reason…"))}" /></label>
-              <label style="flex:1;min-width:150px;"><span>IP / HMAC</span><input id="log-search-ip" type="search" placeholder="${esc(t("203.0.113.5 or HMAC"))}" /></label>
-              <label style="flex:1;min-width:140px;"><span>Host</span><input id="log-search-host" type="search" placeholder="${esc(t("example.com"))}" /></label>
+              <label style="flex:2;min-width:260px;"><span>${esc(t("Search Logs"))}</span><input id="log-search-q" type="search" placeholder="${esc(t("Path, host, ray_id, IP/HMAC, WAF rule, UA…"))}" /></label>
               <div class="btn-row" style="align-self:flex-end;">
-                <button type="button" id="btn-log-search" class="btn primary">${esc(t("Search…"))}</button>
+                <button type="button" id="btn-log-search" class="btn primary">${esc(t("Search"))}</button>
                 <button type="button" id="btn-log-clear" class="btn ghost">${esc(t("Reset"))}</button>
                 <button type="button" id="btn-log-export" class="btn sm">${esc(t("Export JSON"))}</button>
               </div>
             </div>
             <div class="fp-filter-row">
               <div class="fp-chip-group">
-                ${["all", "2xx", "3xx", "4xx", "5xx"].map((st) => `<button type="button" class="fp-chip" data-log-st="${st}">${st.toUpperCase()}</button>`).join("")}
-              </div>
-              <div class="fp-chip-group">
                 ${actionBuckets.map(([k, lbl]) => `<button type="button" class="fp-chip" data-log-act="${k}">${esc(lbl)}</button>`).join("")}
               </div>
-              <div class="btn-row">
-                <select id="log-action-filter" class="select-sm">
-                  <option value="all">${esc(t("Exact Action…"))}</option>
-                  ${EXACT_LOG_ACTIONS.map((a) => `<option value="${esc(a)}">${esc(a)}</option>`).join("")}
-                </select>
-                <select id="log-method-filter" class="select-sm">
-                  <option value="all">All Methods</option>
-                  ${["GET", "POST", "PUT", "DELETE", "HEAD", "OPTIONS", "PATCH"].map((m) => `<option value="${m}">${m}</option>`).join("")}
-                </select>
-                <select id="log-role-filter" class="select-sm">
-                  <option value="all">All Roles</option>
-                  <option value="ingress">ingress</option>
-                  <option value="egress">egress</option>
-                </select>
-                <select id="log-node-filter" class="select-sm"></select>
-                <select id="log-svc-filter" class="select-sm"></select>
-                <select id="log-country-filter" class="select-sm"></select>
+              <div class="fp-chip-group">
+                ${["all", "2xx", "3xx", "4xx", "5xx"].map((st) => `<button type="button" class="fp-chip" data-log-st="${st}">${st.toUpperCase()}</button>`).join("")}
               </div>
             </div>
+            <details class="ef-advanced" style="margin-top:10px;">
+              <summary>${esc(t("More Filters (IP / Host / Service / Node / Method / Action)"))}</summary>
+              <div class="ef-advanced-body" style="display:flex;flex-direction:column;gap:10px;">
+                <div class="fp-search-bar">
+                  <label style="flex:1;min-width:150px;"><span>${esc(t("IP / HMAC (HMAC when privacy mode is on)"))}</span><input id="log-search-ip" type="search" placeholder="${esc(t("IP or HMAC hash"))}" /></label>
+                  <label style="flex:1;min-width:140px;"><span>${esc(t("Host"))}</span><input id="log-search-host" type="search" placeholder="${esc(t("example.com"))}" /></label>
+                </div>
+                <div class="btn-row" style="flex-wrap:wrap;">
+                  <select id="log-svc-filter" class="select-sm"></select>
+                  <select id="log-node-filter" class="select-sm"></select>
+                  <select id="log-country-filter" class="select-sm"></select>
+                  <select id="log-method-filter" class="select-sm">
+                    <option value="all">All Methods</option>
+                    ${["GET", "POST", "PUT", "DELETE", "HEAD", "OPTIONS", "PATCH"].map((m) => `<option value="${m}">${m}</option>`).join("")}
+                  </select>
+                  <select id="log-role-filter" class="select-sm">
+                    <option value="all">All Roles</option>
+                    <option value="ingress">ingress</option>
+                    <option value="egress">egress</option>
+                  </select>
+                  <select id="log-action-filter" class="select-sm">
+                    <option value="all">${esc(t("Exact Action…"))}</option>
+                    ${EXACT_LOG_ACTIONS.map((a) => `<option value="${esc(a)}">${esc(a)}</option>`).join("")}
+                  </select>
+                </div>
+              </div>
+            </details>
           </div>
 
           <div id="log-top-paths-panel" class="panel hidden">
@@ -1413,30 +1448,39 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
 
           <div class="panel">
             <div class="fp-search-bar" style="margin-bottom:10px;">
-              <label style="flex:2;min-width:220px;"><span>${esc(t("Visitor Search"))}</span><input id="fp-search-q" type="search" placeholder="${esc(t("IP, FP hash, JA3, UA, ISP, GPU, host…"))}" /></label>
-              <label style="flex:1;min-width:150px;"><span>${esc(t("IP / Prefix / WebRTC"))}</span><input id="fp-search-ip" type="search" placeholder="203.0.113.5" /></label>
+              <label style="flex:2;min-width:240px;"><span>${esc(t("Search Visitors"))}</span><input id="fp-search-q" type="search" placeholder="${esc(t("Browser, OS, ISP, host, IP/HMAC, JA3, FP hash…"))}" /></label>
+              <label style="flex:0.8;min-width:150px;"><span>${esc(t("Sort By"))}</span>
+                <select id="fp-sort-select" class="select-sm">
+                  ${sortOptions.map(([k, lbl]) => `<option value="${k}">${esc(lbl)}</option>`).join("")}
+                </select>
+              </label>
               <div class="btn-row" style="align-self:flex-end;">
-                <button type="button" id="btn-fp-search" class="btn primary">${esc(t("Search…"))}</button>
+                <button type="button" id="btn-fp-search" class="btn primary">${esc(t("Search"))}</button>
                 <button type="button" id="btn-fp-clear" class="btn ghost">${esc(t("Reset"))}</button>
                 <button type="button" id="btn-fp-export" class="btn sm">${esc(t("Export JSON"))}</button>
               </div>
             </div>
             <div class="fp-filter-row">
               <div class="fp-chip-group">
-                ${["all", "js", "pow", "beacon", "ua"].map((v) => `<button type="button" class="fp-chip" data-fp-ver="${v}">${v.toUpperCase()}</button>`).join("")}
-              </div>
-              <div class="fp-chip-group">
                 ${riskOptions.map(([k, lbl]) => `<button type="button" class="fp-chip" data-fp-risk="${k}">${esc(lbl)}</button>`).join("")}
               </div>
-              <div class="btn-row">
-                <select id="fp-sort-select" class="select-sm">
-                  ${sortOptions.map(([k, lbl]) => `<option value="${k}">${esc(lbl)}</option>`).join("")}
-                </select>
-                <select id="fp-node-filter" class="select-sm"></select>
-                <select id="fp-svc-filter" class="select-sm"></select>
-                <select id="fp-country-filter" class="select-sm"></select>
-              </div>
             </div>
+            <details class="ef-advanced" style="margin-top:10px;">
+              <summary>${esc(t("More Filters (IP / Verification Method / Service / Node / Country)"))}</summary>
+              <div class="ef-advanced-body" style="display:flex;flex-direction:column;gap:10px;">
+                <div class="fp-search-bar">
+                  <label style="flex:1;min-width:160px;"><span>${esc(t("IP / Prefix / WebRTC"))}</span><input id="fp-search-ip" type="search" placeholder="${esc(t("IP or HMAC hash"))}" /></label>
+                  <div class="fp-chip-group" style="align-self:flex-end;">
+                    ${["all", "js", "pow", "beacon", "ua"].map((v) => `<button type="button" class="fp-chip" data-fp-ver="${v}">${v.toUpperCase()}</button>`).join("")}
+                  </div>
+                </div>
+                <div class="btn-row" style="flex-wrap:wrap;">
+                  <select id="fp-svc-filter" class="select-sm"></select>
+                  <select id="fp-node-filter" class="select-sm"></select>
+                  <select id="fp-country-filter" class="select-sm"></select>
+                </div>
+              </div>
+            </details>
           </div>
 
           <div class="panel">

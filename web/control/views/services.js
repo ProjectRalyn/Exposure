@@ -255,7 +255,8 @@ export function createServicesView({ store, navigate }) {
           tds[4].querySelector("[data-edit-svc]")?.addEventListener("click", () => openServiceDrawer(name));
           tds[4].querySelector("[data-trace-svc]")?.addEventListener("click", () => navigate("topology", { traceService: name }));
           tds[4].querySelector("[data-del-svc]")?.addEventListener("click", () => {
-            store.mutate((s) => { delete s.services[name]; });
+            draft.path_rules = (draft.path_rules || []).filter((pr) => pr && (pr.url_prefix || "").trim().length > 0);
+      store.mutate((s) => { delete s.services[name]; });
             update("mutate");
             showToast(`Deleted service '${name}' from draft`);
           });
@@ -343,6 +344,10 @@ export function createServicesView({ store, navigate }) {
           bucket: null,
           antibot: null,
           waf: null,
+          inline_bucket: null,
+          inline_antibot: null,
+          inline_waf: null,
+          path_rules: [],
           source_cidrs: [],
           intercept_errors: null,
           js_fp_beacon: null,
@@ -445,24 +450,39 @@ export function createServicesView({ store, navigate }) {
       <div class="step-card">
         <div class="step-card-head"><span>${esc(t("4. Routing, Guard & Auto-TLS"))}</span></div>
         <div class="inspector-row">
-          <label><span>${esc(t("Bucket Set"))}</span>
+          <label><span>${esc(t("Rate Limit"))}</span>
             <select id="sd-bucket">
               <option value="">(Default: ${esc(defs.ingress.default_bucket || "none")})</option>
-              ${bucketNames.map((b) => `<option value="${esc(b)}" ${draft.bucket === b ? "selected" : ""}>${esc(b)}</option>`).join("")}
+              <option value="__inline__" ${draft.inline_bucket ? "selected" : ""}>★ Custom Inline (this service)</option>
+              ${bucketNames.map((b) => `<option value="${esc(b)}" ${!draft.inline_bucket && draft.bucket === b ? "selected" : ""}>Template: ${esc(b)}</option>`).join("")}
             </select>
           </label>
-          <label><span>${esc(t("Antibot Set"))}</span>
+          <label><span>${esc(t("Antibot"))}</span>
             <select id="sd-antibot">
               <option value="">(Default: ${esc(defs.ingress.default_antibot || "none")})</option>
-              ${antibotNames.map((a) => `<option value="${esc(a)}" ${draft.antibot === a ? "selected" : ""}>${esc(a)}</option>`).join("")}
+              <option value="__inline__" ${draft.inline_antibot ? "selected" : ""}>★ Custom Inline (this service)</option>
+              ${antibotNames.map((a) => `<option value="${esc(a)}" ${!draft.inline_antibot && draft.antibot === a ? "selected" : ""}>Template: ${esc(a)}</option>`).join("")}
             </select>
           </label>
         </div>
+        <div id="sd-inline-bucket-box" class="inspector-row ${draft.inline_bucket ? "" : "hidden"}" style="margin-top:8px;padding:8px 10px;border:1px solid var(--border);background:var(--surface-2);">
+          <label><span>Burst Capacity</span><input id="sd-ib-cap" type="number" min="1" value="${draft.inline_bucket?.capacity ?? 60}" /></label>
+          <label><span>Refill / sec</span><input id="sd-ib-refill" type="number" min="0.1" step="0.5" value="${draft.inline_bucket?.refill_per_sec ?? 10}" /></label>
+        </div>
+        <div id="sd-inline-antibot-box" class="inspector-row ${draft.inline_antibot ? "" : "hidden"}" style="margin-top:8px;padding:8px 10px;border:1px solid var(--border);background:var(--surface-2);">
+          <label><span>Antibot Mode</span>
+            <select id="sd-ia-mode">
+              ${["off", "silent", "challenge", "always"].map((m) => `<option value="${m}" ${(draft.inline_antibot?.antibot || "challenge") === m ? "selected" : ""}>${m}</option>`).join("")}
+            </select>
+          </label>
+          <label><span>PoW Difficulty (bits)</span><input id="sd-ia-pow" type="number" min="8" max="24" value="${draft.inline_antibot?.pow_difficulty ?? 16}" /></label>
+        </div>
         <div class="inspector-row" style="margin-top:10px;">
-          <label><span>${esc(t("WAF Set"))}</span>
+          <label><span>${esc(t("WAF"))}</span>
             <select id="sd-waf">
               <option value="">(Default: ${esc(defs.ingress.default_waf || "none")})</option>
-              ${wafNames.map((w) => `<option value="${esc(w)}" ${draft.waf === w ? "selected" : ""}>${esc(w)}</option>`).join("")}
+              <option value="__inline__" ${draft.inline_waf ? "selected" : ""}>★ Custom Inline (this service)</option>
+              ${wafNames.map((w) => `<option value="${esc(w)}" ${!draft.inline_waf && draft.waf === w ? "selected" : ""}>Template: ${esc(w)}</option>`).join("")}
             </select>
           </label>
           <label><span>Service QoS</span>
@@ -472,6 +492,23 @@ export function createServicesView({ store, navigate }) {
               <option value="high" ${draft.qos === "high" ? "selected" : ""}>high</option>
               <option value="critical" ${draft.qos === "critical" ? "selected" : ""}>critical</option>
             </select>
+          </label>
+        </div>
+        <div id="sd-inline-waf-box" class="${draft.inline_waf ? "" : "hidden"}" style="margin-top:8px;padding:8px 10px;border:1px solid var(--border);background:var(--surface-2);">
+          <div class="inspector-row">
+            <label><span>WAF Mode</span>
+              <select id="sd-iw-mode">
+                ${["off", "monitor", "block", "evilpot"].map((m) => `<option value="${m}" ${(draft.inline_waf?.mode || "block") === m ? "selected" : ""}>${m}</option>`).join("")}
+              </select>
+            </label>
+            <label><span>Paranoia Level</span>
+              <select id="sd-iw-pl">
+                ${[1, 2, 3, 4].map((pl) => `<option value="${pl}" ${(draft.inline_waf?.paranoia_level ?? 1) === pl ? "selected" : ""}>PL${pl}</option>`).join("")}
+              </select>
+            </label>
+          </div>
+          <label style="margin-top:8px;"><span>Exempt Path Prefixes (CSV)</span>
+            <input id="sd-iw-exempt" type="text" placeholder="/api/upload, /webhooks/" value="${esc((draft.inline_waf?.exempt_paths || []).join(", "))}" />
           </label>
         </div>
         <div class="inspector-row" style="margin-top:10px;">
@@ -497,6 +534,16 @@ export function createServicesView({ store, navigate }) {
             ${renderTriSlider({ attrName: "data-sd-ca-tri", attrVal: "respect_cache_control", label: "Respect Cache-Control", val: draft.cache?.respect_cache_control ?? null, inherited: defs.ingress.cache?.respect_cache_control !== false })}
             ${renderTriSlider({ attrName: "data-sd-ca-tri", attrVal: "ignore_query_string", label: "Ignore Query String", val: draft.cache?.ignore_query_string ?? null, inherited: Boolean(defs.ingress.cache?.ignore_query_string) })}
           </div>
+        </div>
+        <div style="margin-top:14px;padding-top:12px;border-top:1px solid var(--border);">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;">
+            <div>
+              <div style="font-size:12px;font-weight:800;text-transform:uppercase;letter-spacing:.04em;">${esc(t("URL Path Rules"))}</div>
+              <div class="muted-sm">${esc(t("Override rate limit, WAF, antibot, or cache for specific URL prefixes without creating extra services or templates."))}</div>
+            </div>
+            <button type="button" id="sd-add-path-rule" class="btn sm primary">+ ${esc(t("Add URL Rule"))}</button>
+          </div>
+          <div id="sd-path-rules-list" style="display:flex;flex-direction:column;gap:8px;"></div>
         </div>
         <div style="margin-top:12px;">
           <div class="muted-sm" style="margin-bottom:6px;font-weight:700;">${esc(t("Compiled Route Preview"))}</div>
@@ -681,9 +728,172 @@ export function createServicesView({ store, navigate }) {
       if (f === "tls") syncDynamicSections();
     });
 
-    el("sd-bucket")?.addEventListener("change", (ev) => { draft.bucket = ev.target.value || null; });
-    el("sd-antibot")?.addEventListener("change", (ev) => { draft.antibot = ev.target.value || null; });
-    el("sd-waf")?.addEventListener("change", (ev) => { draft.waf = ev.target.value || null; });
+    function syncInlineBoxes() {
+      el("sd-inline-bucket-box")?.classList.toggle("hidden", !draft.inline_bucket);
+      el("sd-inline-antibot-box")?.classList.toggle("hidden", !draft.inline_antibot);
+      el("sd-inline-waf-box")?.classList.toggle("hidden", !draft.inline_waf);
+    }
+    el("sd-bucket")?.addEventListener("change", (ev) => {
+      if (ev.target.value === "__inline__") {
+        draft.bucket = null;
+        draft.inline_bucket = draft.inline_bucket || { capacity: 60, refill_per_sec: 10, per_ip: true };
+      } else {
+        draft.inline_bucket = null;
+        draft.bucket = ev.target.value || null;
+      }
+      syncInlineBoxes();
+    });
+    el("sd-ib-cap")?.addEventListener("input", (ev) => {
+      if (draft.inline_bucket) draft.inline_bucket.capacity = parseNum(ev.target.value, 60, 1);
+    });
+    el("sd-ib-refill")?.addEventListener("input", (ev) => {
+      if (draft.inline_bucket) draft.inline_bucket.refill_per_sec = Math.max(0.1, Number(ev.target.value) || 10);
+    });
+
+    el("sd-antibot")?.addEventListener("change", (ev) => {
+      if (ev.target.value === "__inline__") {
+        draft.antibot = null;
+        draft.inline_antibot = draft.inline_antibot || { antibot: "challenge", pow_difficulty: 16 };
+      } else {
+        draft.inline_antibot = null;
+        draft.antibot = ev.target.value || null;
+      }
+      syncInlineBoxes();
+    });
+    el("sd-ia-mode")?.addEventListener("change", (ev) => {
+      if (draft.inline_antibot) draft.inline_antibot.antibot = ev.target.value;
+    });
+    el("sd-ia-pow")?.addEventListener("input", (ev) => {
+      if (draft.inline_antibot) draft.inline_antibot.pow_difficulty = parseNum(ev.target.value, 16, 8, 24);
+    });
+
+    el("sd-waf")?.addEventListener("change", (ev) => {
+      if (ev.target.value === "__inline__") {
+        draft.waf = null;
+        draft.inline_waf = draft.inline_waf || { mode: "block", paranoia_level: 1, anomaly_threshold: 5, exempt_paths: [] };
+      } else {
+        draft.inline_waf = null;
+        draft.waf = ev.target.value || null;
+      }
+      syncInlineBoxes();
+    });
+    el("sd-iw-mode")?.addEventListener("change", (ev) => {
+      if (draft.inline_waf) draft.inline_waf.mode = ev.target.value;
+    });
+    el("sd-iw-pl")?.addEventListener("change", (ev) => {
+      if (draft.inline_waf) draft.inline_waf.paranoia_level = parseNum(ev.target.value, 1, 1, 4);
+    });
+    el("sd-iw-exempt")?.addEventListener("input", (ev) => {
+      if (draft.inline_waf) draft.inline_waf.exempt_paths = parseCsv(ev.target.value);
+    });
+
+    function renderPathRules() {
+      const box = el("sd-path-rules-list");
+      if (!box) return;
+      if (!draft.path_rules.length) {
+        box.innerHTML = `<div class="muted-sm" style="padding:8px 10px;border:1px dashed var(--border);">No path-specific rules yet. All paths inherit the service-level settings above.</div>`;
+        return;
+      }
+      box.innerHTML = draft.path_rules.map((pr, idx) => {
+        const wafMode = pr.inline_waf ? pr.inline_waf.mode : (pr.waf ? `tpl:${pr.waf}` : "");
+        const abMode = pr.inline_antibot ? pr.inline_antibot.antibot : (pr.antibot ? `tpl:${pr.antibot}` : "");
+        const capVal = pr.inline_bucket ? pr.inline_bucket.capacity : "";
+        const refVal = pr.inline_bucket ? pr.inline_bucket.refill_per_sec : "";
+        return `
+          <div class="pr-card" data-pr-idx="${idx}" style="padding:10px;border:1px solid var(--border);background:var(--surface-2);">
+            <div style="display:flex;gap:8px;align-items:flex-end;margin-bottom:8px;">
+              <label style="flex:1;"><span>URL Prefix</span>
+                <input type="text" data-pr-prefix="${idx}" placeholder="/api/login" value="${esc(pr.url_prefix || "")}" />
+              </label>
+              <button type="button" class="btn sm danger" data-pr-del="${idx}">Remove</button>
+            </div>
+            <div class="inspector-row">
+              <label><span>WAF Override</span>
+                <select data-pr-waf="${idx}">
+                  <option value="" ${wafMode === "" ? "selected" : ""}>(Inherit service)</option>
+                  <option value="off" ${wafMode === "off" ? "selected" : ""}>Inline: off</option>
+                  <option value="monitor" ${wafMode === "monitor" ? "selected" : ""}>Inline: monitor</option>
+                  <option value="block" ${wafMode === "block" ? "selected" : ""}>Inline: block</option>
+                  <option value="evilpot" ${wafMode === "evilpot" ? "selected" : ""}>Inline: evilpot</option>
+                  ${wafNames.map((w) => `<option value="tpl:${esc(w)}" ${wafMode === `tpl:${w}` ? "selected" : ""}>Template: ${esc(w)}</option>`).join("")}
+                </select>
+              </label>
+              <label><span>Antibot Override</span>
+                <select data-pr-ab="${idx}">
+                  <option value="" ${abMode === "" ? "selected" : ""}>(Inherit service)</option>
+                  <option value="off" ${abMode === "off" ? "selected" : ""}>Inline: off</option>
+                  <option value="silent" ${abMode === "silent" ? "selected" : ""}>Inline: silent</option>
+                  <option value="challenge" ${abMode === "challenge" ? "selected" : ""}>Inline: challenge</option>
+                  <option value="always" ${abMode === "always" ? "selected" : ""}>Inline: always (Under Attack)</option>
+                  ${antibotNames.map((a) => `<option value="tpl:${esc(a)}" ${abMode === `tpl:${a}` ? "selected" : ""}>Template: ${esc(a)}</option>`).join("")}
+                </select>
+              </label>
+            </div>
+            <div class="inspector-row" style="margin-top:8px;">
+              <label><span>Inline Burst Cap (empty = inherit)</span>
+                <input type="number" min="1" data-pr-cap="${idx}" placeholder="e.g. 20" value="${capVal}" />
+              </label>
+              <label><span>Inline Refill / sec</span>
+                <input type="number" min="0.1" step="0.5" data-pr-ref="${idx}" placeholder="e.g. 2" value="${refVal}" />
+              </label>
+            </div>
+          </div>`;
+      }).join("");
+
+      box.querySelectorAll("[data-pr-del]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          draft.path_rules.splice(Number(btn.dataset.prDel), 1);
+          renderPathRules();
+        });
+      });
+      box.querySelectorAll("[data-pr-prefix]").forEach((inp) => {
+        inp.addEventListener("input", () => {
+          draft.path_rules[Number(inp.dataset.prPrefix)].url_prefix = inp.value.trim();
+        });
+      });
+      box.querySelectorAll("[data-pr-waf]").forEach((sel) => {
+        sel.addEventListener("change", () => {
+          const pr = draft.path_rules[Number(sel.dataset.prWaf)];
+          const v = sel.value;
+          if (!v) { pr.waf = null; pr.inline_waf = null; }
+          else if (v.startsWith("tpl:")) { pr.waf = v.slice(4); pr.inline_waf = null; }
+          else { pr.waf = null; pr.inline_waf = { mode: v, paranoia_level: 1, anomaly_threshold: 5, exempt_paths: [] }; }
+        });
+      });
+      box.querySelectorAll("[data-pr-ab]").forEach((sel) => {
+        sel.addEventListener("change", () => {
+          const pr = draft.path_rules[Number(sel.dataset.prAb)];
+          const v = sel.value;
+          if (!v) { pr.antibot = null; pr.inline_antibot = null; }
+          else if (v.startsWith("tpl:")) { pr.antibot = v.slice(4); pr.inline_antibot = null; }
+          else { pr.antibot = null; pr.inline_antibot = { antibot: v, pow_difficulty: 16 }; }
+        });
+      });
+      box.querySelectorAll("[data-pr-cap], [data-pr-ref]").forEach((inp) => {
+        inp.addEventListener("input", () => {
+          const idx = Number(inp.dataset.prCap ?? inp.dataset.prRef);
+          const card = box.querySelector(`.pr-card[data-pr-idx="${idx}"]`);
+          const cRaw = card.querySelector(`[data-pr-cap="${idx}"]`).value.trim();
+          const rRaw = card.querySelector(`[data-pr-ref="${idx}"]`).value.trim();
+          const pr = draft.path_rules[idx];
+          if (!cRaw && !rRaw) {
+            pr.inline_bucket = null;
+          } else {
+            pr.bucket = null;
+            pr.inline_bucket = {
+              capacity: parseNum(cRaw, 20, 1),
+              refill_per_sec: Math.max(0.1, Number(rRaw) || 2),
+              per_ip: true,
+            };
+          }
+        });
+      });
+    }
+    el("sd-add-path-rule")?.addEventListener("click", () => {
+      draft.path_rules.push({ url_prefix: "/api/", bucket: null, antibot: null, waf: null, inline_bucket: null, inline_antibot: null, inline_waf: null, source_cidrs: [] });
+      renderPathRules();
+    });
+    renderPathRules();
     el("sd-qos")?.addEventListener("change", (ev) => { draft.qos = ev.target.value || "normal"; });
     el("sd-route-mode")?.addEventListener("change", (ev) => {
       draft.routing.mode = ev.target.value;

@@ -282,26 +282,26 @@ export function createSecurityView({ api, store }) {
 
   function renderScopeCardHtml(kind, titleKey) {
     return `
-      <div class="panel">
-        <div class="panel-header">
-          <h3>${esc(t(titleKey))}</h3>
-          <div class="btn-row">
+      <div class="panel" style="padding:12px 14px;">
+        <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;">
+          <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;">
             <label class="filter-inline">
-              <span>${esc(t("Edit Scope"))}</span>
-              <select id="sec-scope-${kind}" class="select-sm"></select>
+              <span>${esc(t("Cluster Default"))}</span>
+              <select id="sec-def-cluster-${kind}" class="select-sm"></select>
             </label>
+            <span class="muted-sm">${esc(t("You can also configure inline or per-URL rules directly inside any Service."))}</span>
           </div>
-        </div>
-        <div class="inspector-row" style="margin-bottom:12px;">
-          <label>
-            <span>${esc(t("Cluster Default Set"))}</span>
-            <select id="sec-def-cluster-${kind}"></select>
+          <label class="filter-inline">
+            <span>${esc(t("Edit Scope"))}</span>
+            <select id="sec-scope-${kind}" class="select-sm"></select>
           </label>
-          <div style="display:flex;align-items:flex-end;">
-            <div class="muted-sm">${esc(t("Configure sets globally or per-Ingress node; override individually on any Service."))}</div>
-          </div>
         </div>
-        <div id="sec-node-defs-${kind}" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:10px;"></div>
+        <details class="ef-advanced" style="margin-top:10px;">
+          <summary>${esc(t(titleKey))} (${esc(t("Per-Ingress Overrides"))})</summary>
+          <div class="ef-advanced-body">
+            <div id="sec-node-defs-${kind}" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:10px;"></div>
+          </div>
+        </details>
       </div>`;
   }
 
@@ -999,6 +999,9 @@ export function createSecurityView({ api, store }) {
           ${renderScopeCardHtml("waf", "Per-Ingress WAF Set Assignment")}
           <div id="sec-waf-grid" class="tpl-card-grid"></div>
 
+          <details class="ef-advanced" style="margin-top:4px;">
+            <summary>${esc(t("Cluster OWASP CRS Rule Library & Global Exclusions"))}</summary>
+            <div class="ef-advanced-body" style="display:flex;flex-direction:column;gap:12px;">
           <div class="kpi-grid">
             ${renderKpiCard({ id: "waf-kpi-ver", label: t("Active CRS Version"), value: "…", sub: "coreruleset.org" })}
             ${renderKpiCard({ id: "waf-kpi-active", label: t("Active Rules"), value: "0 / 0" })}
@@ -1062,6 +1065,8 @@ export function createSecurityView({ api, store }) {
             </div>
             <div id="waf-rules-trunc" class="muted-sm hidden" style="margin-top:8px;"></div>
           </div>
+            </div>
+          </details>
         </div>`,
       onMount: (root) => {
         wireScopeCard("waf");
@@ -1517,32 +1522,7 @@ export function createSecurityView({ api, store }) {
             </div>
           </div>
 
-          <div class="panel">
-            <div class="panel-header"><h3>${esc(t("Evilpot Honeypot Engine Defaults"))}</h3></div>
-            <div class="inspector-row">
-              <label><span>${esc(t("Persona Rotation (s)"))}</span><input id="sd-ep-rot" type="number" min="60" /></label>
-              <label><span>${esc(t("Persona Slots"))}</span><input id="sd-ep-slots" type="number" min="1" max="32" /></label>
-              <label><span>${esc(t("Max Tarpit Conns"))}</span><input id="sd-ep-tconns" type="number" min="1" max="256" /></label>
-              <label><span>${esc(t("Tarpit Drip (B/s)"))}</span><input id="sd-ep-drip" type="number" min="16" max="16384" /></label>
-            </div>
-            <div class="inspector-row" style="margin-top:10px;">
-              <label><span>${esc(t("SQLi Blind Delay (ms)"))}</span><input id="sd-ep-sqli" type="number" min="100" max="5000" /></label>
-              <label><span>${esc(t("Max Tracked Sessions"))}</span><input id="sd-ep-maxs" type="number" min="16" max="4096" /></label>
-            </div>
-            <label style="margin-top:10px;"><span>${esc(t("Canary Webhook Base URL"))}</span>
-              <input id="sd-ep-curl" placeholder="https://canary.internal.example.com/t" />
-            </label>
-            <div class="inspector-row" style="margin-top:10px;">
-              <label><span>${esc(t("Identical-Payload Decoy Hits"))}</span><input id="sd-ep-decoys" type="number" min="0" max="100" /></label>
-              <label><span>${esc(t("Distinct Attacks Before Escalation"))}</span><input id="sd-ep-distinct" type="number" min="2" max="64" /></label>
-            </div>
-            <p class="muted-sm" style="margin-top:8px;">
-              ${esc(t("How many times the exact same blocked payload still gets the fake decoy. The payload is matched by its content only — resending it with another URL, method or field still counts as a repeat. After that budget, every repeated submission returns a real 403 with the Ray ID, so a user who tripped a false positive can quote it to an administrator (the 5-minute window restarts once the client goes idle). Different payloads are unaffected and still reach the honeypot and auto-ban — but a client that comes back with a different payload after it has already been answered with that 403 is treated as a decoy-aware attacker and banned after (Distinct Attacks − 1) switches."))}
-            </p>
-            <p class="muted-sm" style="margin:6px 0 0;">
-              ${esc(t("How many different attack requests (different payload, path or method) one client must submit before Evilpot escalates its session to multi-step exploitation and Exposure bans it. Identical retries never count; minimum 2. The same value sets the payload-switch tolerance above: 2 bans on the first switch after the Ray-ID 403, 3 tolerates one switch."))}
-            </p>
-          </div>
+
         </div>`,
       onMount: (root) => {
         wireBinSliders(root, "data-sd-ab-bin", (f, v) => store.mutate((s) => { ensureAb(s)[f] = v; }, false));
@@ -1588,15 +1568,7 @@ export function createSecurityView({ api, store }) {
           }
         });
 
-        el("sd-ep-rot")?.addEventListener("input", (ev) => store.mutate((s) => { ensureEp(s).rotation_interval_secs = parseNum(ev.target.value, 300, 60); }, false));
-        el("sd-ep-slots")?.addEventListener("input", (ev) => store.mutate((s) => { ensureEp(s).persona_slots = parseNum(ev.target.value, 16, 1, 32); }, false));
-        el("sd-ep-tconns")?.addEventListener("input", (ev) => store.mutate((s) => { ensureEp(s).max_tarpit_connections = parseNum(ev.target.value, 256, 1, 256); }, false));
-        el("sd-ep-drip")?.addEventListener("input", (ev) => store.mutate((s) => { ensureEp(s).tarpit_drip_bytes_per_sec = parseNum(ev.target.value, 256, 16, 16384); }, false));
-        el("sd-ep-sqli")?.addEventListener("input", (ev) => store.mutate((s) => { ensureEp(s).sqli_time_delay_ms = parseNum(ev.target.value, 2500, 100, 5000); }, false));
-        el("sd-ep-maxs")?.addEventListener("input", (ev) => store.mutate((s) => { ensureEp(s).max_tracked_sessions = parseNum(ev.target.value, 2048, 16, 4096); }, false));
-        el("sd-ep-curl")?.addEventListener("input", (ev) => store.mutate((s) => { ensureEp(s).canary_webhook_url = ev.target.value.trim().slice(0, 256); }, false));
-        el("sd-ep-decoys")?.addEventListener("input", (ev) => store.mutate((s) => { ensureEp(s).identical_payload_decoy_hits = parseNum(ev.target.value, 3, 0, 100); }, false));
-        el("sd-ep-distinct")?.addEventListener("input", (ev) => store.mutate((s) => { ensureEp(s).multi_step_min_distinct_requests = parseNum(ev.target.value, 2, 2, 64); }, false));
+
       },
     });
   }
@@ -1813,6 +1785,36 @@ export function createSecurityView({ api, store }) {
       key: "bans",
       html: `
         <div class="defaults-workspace">
+          <div class="panel">
+            <div class="panel-header">
+              <h3>${esc(t("Evilpot Honeypot Engine"))}</h3>
+              <span class="muted-sm">${esc(t("Active when a WAF or AbuseIPDB policy routes traffic to evilpot"))}</span>
+            </div>
+            <div class="inspector-row">
+              <label><span>${esc(t("Identical-Payload Decoy Hits"))}</span><input id="sd-ep-decoys" type="number" min="0" max="100" /></label>
+              <label><span>${esc(t("Distinct Attacks Before Ban"))}</span><input id="sd-ep-distinct" type="number" min="2" max="64" /></label>
+              <label><span>${esc(t("Canary Webhook Base URL"))}</span><input id="sd-ep-curl" placeholder="https://canary.internal.example.com/t" /></label>
+            </div>
+            <p class="muted-sm" style="margin-top:6px;">
+              ${esc(t("Repeated identical payloads receive a decoy up to the decoy limit, then return a real 403 with Ray ID for false-positive review. Distinct attack payloads escalate to an automatic ban."))}
+            </p>
+            <details class="ef-advanced" style="margin-top:10px;">
+              <summary>${esc(t("Advanced Honeypot Persona & Tarpit Tuning"))}</summary>
+              <div class="ef-advanced-body">
+                <div class="inspector-row">
+                  <label><span>${esc(t("Persona Rotation (s)"))}</span><input id="sd-ep-rot" type="number" min="60" /></label>
+                  <label><span>${esc(t("Persona Slots"))}</span><input id="sd-ep-slots" type="number" min="1" max="32" /></label>
+                  <label><span>${esc(t("Max Tarpit Conns"))}</span><input id="sd-ep-tconns" type="number" min="1" max="256" /></label>
+                  <label><span>${esc(t("Tarpit Drip (B/s)"))}</span><input id="sd-ep-drip" type="number" min="16" max="16384" /></label>
+                </div>
+                <div class="inspector-row" style="margin-top:10px;">
+                  <label><span>${esc(t("SQLi Blind Delay (ms)"))}</span><input id="sd-ep-sqli" type="number" min="100" max="5000" /></label>
+                  <label><span>${esc(t("Max Tracked Sessions"))}</span><input id="sd-ep-maxs" type="number" min="16" max="4096" /></label>
+                </div>
+              </div>
+            </details>
+          </div>
+
           <div class="dashboard-grid-2">
             <div class="panel">
               <div class="panel-header"><h3>${esc(t("Automatic Ban Policy"))}</h3></div>
@@ -1828,7 +1830,7 @@ export function createSecurityView({ api, store }) {
                 </label>
               </div>
               <p class="muted-sm" style="margin-bottom:10px;">
-                ${esc(t("Confirm Hits counts distinct WAF / scanner probe payloads per IP within 5 minutes before auto-banning. It does not gate honeypot-confirmed attacks: Evilpot canary replay, RCE, sustained tarpit, multi-step exploitation and payload switches ban immediately. Repeat handling inside the honeypot is configured in Threat Intel → Evilpot Honeypot Engine Defaults."))}
+                ${esc(t("Confirm Hits counts distinct WAF or scanner payloads per IP within 5 minutes before banning. Honeypot-confirmed exploits ban immediately."))}
               </p>
               <div class="tri-list">
                 ${renderBinSlider({ attrName: "data-ban-policy-bin", attrVal: "enabled", label: t("Enable Automatic Banning"), val: true })}
@@ -1971,6 +1973,15 @@ export function createSecurityView({ api, store }) {
           const mins = autoBanMaxMinutes(currentAutoBan());
           ev.target.value = String(mins);
         });
+        el("sd-ep-rot")?.addEventListener("input", (ev) => store.mutate((s) => { ensureEp(s).rotation_interval_secs = parseNum(ev.target.value, 300, 60); }, false));
+        el("sd-ep-slots")?.addEventListener("input", (ev) => store.mutate((s) => { ensureEp(s).persona_slots = parseNum(ev.target.value, 16, 1, 32); }, false));
+        el("sd-ep-tconns")?.addEventListener("input", (ev) => store.mutate((s) => { ensureEp(s).max_tarpit_connections = parseNum(ev.target.value, 256, 1, 256); }, false));
+        el("sd-ep-drip")?.addEventListener("input", (ev) => store.mutate((s) => { ensureEp(s).tarpit_drip_bytes_per_sec = parseNum(ev.target.value, 256, 16, 16384); }, false));
+        el("sd-ep-sqli")?.addEventListener("input", (ev) => store.mutate((s) => { ensureEp(s).sqli_time_delay_ms = parseNum(ev.target.value, 2500, 100, 5000); }, false));
+        el("sd-ep-maxs")?.addEventListener("input", (ev) => store.mutate((s) => { ensureEp(s).max_tracked_sessions = parseNum(ev.target.value, 2048, 16, 4096); }, false));
+        el("sd-ep-curl")?.addEventListener("input", (ev) => store.mutate((s) => { ensureEp(s).canary_webhook_url = ev.target.value.trim().slice(0, 256); }, false));
+        el("sd-ep-decoys")?.addEventListener("input", (ev) => store.mutate((s) => { ensureEp(s).identical_payload_decoy_hits = parseNum(ev.target.value, 3, 0, 100); }, false));
+        el("sd-ep-distinct")?.addEventListener("input", (ev) => store.mutate((s) => { ensureEp(s).multi_step_min_distinct_requests = parseNum(ev.target.value, 2, 2, 64); }, false));
         el("ab-policy-hits")?.addEventListener("input", (ev) => {
           const hits = parseNum(ev.target.value, 4, 1, 50);
           store.mutate((s) => { ensureAutoBan(s).confirm_hits = hits; }, false);
@@ -2049,6 +2060,17 @@ export function createSecurityView({ api, store }) {
   }
 
   function updateBansSubTab() {
+    const ig = store.spec.defaults?.ingress || defaultTopologyDefaults().ingress;
+    const ep = ig.evilpot || defaultEvilpotConfig();
+    syncInputValue(el("sd-ep-rot"), ep.rotation_interval_secs ?? 300);
+    syncInputValue(el("sd-ep-slots"), ep.persona_slots ?? 16);
+    syncInputValue(el("sd-ep-tconns"), ep.max_tarpit_connections ?? 256);
+    syncInputValue(el("sd-ep-drip"), ep.tarpit_drip_bytes_per_sec ?? 256);
+    syncInputValue(el("sd-ep-sqli"), ep.sqli_time_delay_ms ?? 2500);
+    syncInputValue(el("sd-ep-maxs"), ep.max_tracked_sessions ?? 2048);
+    syncInputValue(el("sd-ep-curl"), ep.canary_webhook_url || "");
+    syncInputValue(el("sd-ep-decoys"), ep.identical_payload_decoy_hits ?? 3);
+    syncInputValue(el("sd-ep-distinct"), ep.multi_step_min_distinct_requests ?? 2);
     const ab = currentAutoBan();
     const nodes = ingressNodes();
     const body = el("sec-sub-body");
@@ -2503,7 +2525,7 @@ export function createSecurityView({ api, store }) {
             <div class="ef-subtab-group">
               <span class="ef-group-tag">02 // ${esc(t("Engines"))}</span>
               <button type="button" class="subtab-btn" data-sec-sub="intel">
-                ${esc(t("Threat Intel & Honeypot"))}
+                ${esc(t("AbuseIPDB"))}
               </button>
               <button type="button" class="subtab-btn" data-sec-sub="geoip">
                 ${esc(t("GeoIP DB"))}
@@ -2512,7 +2534,7 @@ export function createSecurityView({ api, store }) {
             <div class="ef-subtab-group">
               <span class="ef-group-tag">03 // ${esc(t("Enforcement"))}</span>
               <button type="button" class="subtab-btn" data-sec-sub="bans">
-                ${esc(t("Bans"))}
+                ${esc(t("Honeypot & Bans"))}
               </button>
               <button type="button" class="subtab-btn" data-sec-sub="exempt">
                 ${esc(t("IP Exemption List"))}
