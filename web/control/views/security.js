@@ -79,7 +79,7 @@ const QUICK_GEO_TOKENS = [
   "CONTINENT:OC",
 ];
 
-const SUB_TABS = ["buckets", "antibot", "waf", "intel", "exempt", "bans", "geoip", "pages"];
+const SUB_TABS = ["buckets", "antibot", "geoblock", "waf", "intel", "exempt", "bans", "geoip", "pages"];
 
 function syncSelectOptions(selectEl, options, selectedVal) {
   if (!selectEl) return;
@@ -179,9 +179,9 @@ export function createSecurityView({ api, store }) {
 
   function getSetConfig(kind) {
     validateScope();
-    const mapKey = kind === "bucket" ? "rate_limit_buckets" : kind === "antibot" ? "antibot_sets" : "waf_sets";
-    const tplKey = kind === "bucket" ? "bucket_templates" : kind === "antibot" ? "antibot_templates" : "waf_templates";
-    const defField = kind === "bucket" ? "default_bucket" : kind === "antibot" ? "default_antibot" : "default_waf";
+    const mapKey = kind === "bucket" ? "rate_limit_buckets" : kind === "antibot" ? "antibot_sets" : kind === "geo" ? "geo_sets" : "waf_sets";
+    const tplKey = kind === "bucket" ? "bucket_templates" : kind === "antibot" ? "antibot_templates" : kind === "geo" ? "geo_templates" : "waf_templates";
+    const defField = kind === "bucket" ? "default_bucket" : kind === "antibot" ? "default_antibot" : kind === "geo" ? "default_geo" : "default_waf";
     const isNodeScope = setScope !== "cluster";
 
     const getMap = (spec) => {
@@ -199,8 +199,8 @@ export function createSecurityView({ api, store }) {
   }
 
   function listKeysForNode(kind, nodeTag = null) {
-    const tplKey = kind === "bucket" ? "bucket_templates" : kind === "antibot" ? "antibot_templates" : "waf_templates";
-    const mapKey = kind === "bucket" ? "rate_limit_buckets" : kind === "antibot" ? "antibot_sets" : "waf_sets";
+    const tplKey = kind === "bucket" ? "bucket_templates" : kind === "antibot" ? "antibot_templates" : kind === "geo" ? "geo_templates" : "waf_templates";
+    const mapKey = kind === "bucket" ? "rate_limit_buckets" : kind === "antibot" ? "antibot_sets" : kind === "geo" ? "geo_sets" : "waf_sets";
     const clusterKeys = Object.keys(store.spec[tplKey] || {});
     if (!nodeTag) return clusterKeys.sort();
     const nodeKeys = Object.keys(store.spec.nodes?.[nodeTag]?.ingress?.[mapKey] || {});
@@ -325,7 +325,7 @@ export function createSecurityView({ api, store }) {
     validateScope();
     const ingNodes = ingressNodes();
     const defField = `default_${kind}`;
-    const mapKey = kind === "bucket" ? "rate_limit_buckets" : kind === "antibot" ? "antibot_sets" : "waf_sets";
+    const mapKey = kind === "bucket" ? "rate_limit_buckets" : kind === "antibot" ? "antibot_sets" : kind === "geo" ? "geo_sets" : "waf_sets";
     const clusterOpts = listKeysForNode(kind, null);
     const clusterDef = store.spec.defaults?.ingress?.[defField] || "";
 
@@ -553,62 +553,7 @@ export function createSecurityView({ api, store }) {
         ${renderTriSlider({ attrName: "data-ab-tri", attrVal: "js_fp_beacon", label: "Passive JS FP Beacon", val: null, inherited: gDefs.js_fp_beacon })}
       </div>
 
-      <div style="margin-top:4px;padding-top:10px;border-top:1px solid var(--border);">
-        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;">
-          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-            <strong style="font-size:12px;letter-spacing:.03em;">${esc(t("GeoIP Region-Targeting"))}</strong>
-            <span class="pill" data-geo-state-pill></span>
-            <span class="pill info hidden" data-geo-rules-pill></span>
-          </div>
-          <button type="button" class="btn sm ghost" data-geo-toggle></button>
-        </div>
-        <div data-geo-body class="hidden" style="display:flex;flex-direction:column;gap:10px;padding:12px;background:var(--surface);border:1px solid var(--border);border-radius:var(--r-md);">
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
-            <div style="flex:1;min-width:190px;">
-              ${renderBinSlider({ attrName: "data-ab-geo-bin", attrVal: "enabled", label: t("Enable GeoIP Region Policy"), val: false })}
-            </div>
-            <div class="btn-row">
-              <span class="muted-sm">${esc(t("Chip adds to"))}:</span>
-              <button type="button" class="btn sm" data-geo-qtarget="deny">${esc(t("Deny List"))}</button>
-              <button type="button" class="btn sm" data-geo-qtarget="allow">${esc(t("Allow List"))}</button>
-            </div>
-          </div>
-          <div>
-            <div class="muted-sm" style="margin-bottom:5px;">${esc(t("Quick-Pick Country / Continent Codes (click to toggle)"))}</div>
-            <div style="display:flex;flex-wrap:wrap;gap:4px;" data-geo-chips>
-              ${QUICK_GEO_TOKENS.map((tok) => `<button type="button" class="btn sm ghost" data-geo-chip="${esc(tok)}">${esc(tok)}</button>`).join("")}
-            </div>
-          </div>
-          <div class="inspector-row">
-            <label><span>${esc(t("Allow Regions CSV (non-matching trigger Deny Action if non-empty)"))}</span><input data-geo-csv="allow_regions" placeholder="CN, HK, CONTINENT:AS" /></label>
-            <label><span>${esc(t("Deny Regions CSV (e.g. CN, RU, CONTINENT:AF)"))}</span><input data-geo-csv="deny_regions" placeholder="RU, CONTINENT:AF" /></label>
-          </div>
-          <div class="inspector-row">
-            <label><span>${esc(t("Deny Action"))}</span>
-              <select data-geo-act="deny_action">
-                ${GEO_RULE_ACTIONS.map((a) => `<option value="${a}">${a}</option>`).join("")}
-              </select>
-            </label>
-            <label><span>${esc(t("Default Action"))}</span>
-              <select data-geo-act="default_action">
-                ${GEO_RULE_ACTIONS.map((a) => `<option value="${a}">${a}</option>`).join("")}
-              </select>
-            </label>
-            <label><span>${esc(t("Unknown / Unallocated IP Action"))}</span>
-              <select data-geo-act="unknown_action">
-                ${GEO_RULE_ACTIONS.map((a) => `<option value="${a}">${a}</option>`).join("")}
-              </select>
-            </label>
-          </div>
-          <div>
-            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
-              <span class="muted-sm"><strong>${esc(t("Ordered Region Override Rules"))}</strong> (<span data-geo-rules-cnt>0</span>)</span>
-              <button type="button" class="btn sm" data-geo-add-rule>+ ${esc(t("Add Rule"))}</button>
-            </div>
-            <div data-geo-rules-list style="display:flex;flex-direction:column;gap:6px;"></div>
-          </div>
-        </div>
-      </div>`;
+`;
 
     // Wire events once per card
     const renameInp = card.querySelector("[data-ab-rename]");
@@ -989,6 +934,163 @@ export function createSecurityView({ api, store }) {
       updateSubtabBar();
       if (subTab === "waf") updateWafLiveSection();
     }
+  }
+
+  // Standalone GeoBlock Policy Sets
+  function mountGeoBlockShell(body) {
+    createViewShell(body, {
+      key: "geoblock",
+      html: `
+        <div class="defaults-workspace">
+          <div id="sec-geoblock-db-warn" class="panel hidden" style="border-left:3px solid var(--warn);padding:10px 14px;display:flex;align-items:center;justify-content:space-between;gap:10px;">
+            <span class="muted-sm">${esc(t("Local GeoIP database is currently disabled. Enable it in GeoIP DB for region rules to take effect."))}</span>
+            <button type="button" id="btn-geoblock-open-db" class="btn sm ghost">${esc(t("Open GeoIP DB →"))}</button>
+          </div>
+          ${renderScopeCardHtml("geo", "Per-Ingress GeoBlock Set Assignment")}
+          <div id="sec-geoblock-grid" class="tpl-card-grid"></div>
+        </div>`,
+      onMount: () => {
+        wireScopeCard("geo");
+        el("btn-geoblock-open-db")?.addEventListener("click", () => switchSubTab("geoip"));
+      },
+    });
+  }
+
+  function createGeoBlockCard(gName) {
+    const card = document.createElement("div");
+    card.className = "tpl-card";
+    card.dataset.geoCard = gName;
+    card.innerHTML = `
+      <div class="tpl-card-head">
+        <div class="tpl-card-title-row">
+          <input class="tpl-rename-input mono" data-gb-rename type="text" value="${esc(gName)}" />
+          <span class="pill" data-gb-state-pill>OFF</span>
+          <span class="pill info" data-gb-usage>0 svc</span>
+        </div>
+        <button type="button" class="btn sm danger" data-gb-del>${esc(t("Delete"))}</button>
+      </div>
+      <div>
+        ${renderBinSlider({ attrName: "data-gb-bin", attrVal: "enabled", label: t("Enable GeoBlock Policy"), val: true })}
+      </div>
+      <div style="margin-top:8px;">
+        <div class="muted-sm" style="margin-bottom:4px;">${esc(t("Quick-Pick Country / Continent Codes (click to toggle in Deny List)"))}</div>
+        <div style="display:flex;flex-wrap:wrap;gap:4px;">
+          ${QUICK_GEO_TOKENS.map((tok) => `<button type="button" class="btn sm ghost" data-gb-chip="${esc(tok)}">${esc(tok)}</button>`).join("")}
+        </div>
+      </div>
+      <div class="inspector-row" style="margin-top:8px;">
+        <label><span>${esc(t("Allow Regions CSV (if set, others trigger Deny Action)"))}</span><input data-gb-csv="allow_regions" placeholder="US, JP, CONTINENT:EU" /></label>
+        <label><span>${esc(t("Deny Regions CSV"))}</span><input data-gb-csv="deny_regions" placeholder="CN, RU, KP" /></label>
+      </div>
+      <div class="inspector-row" style="margin-top:8px;">
+        <label><span>${esc(t("Deny Action"))}</span>
+          <select data-gb-act="deny_action">
+            ${GEO_RULE_ACTIONS.map((a) => `<option value="${a}">${a}</option>`).join("")}
+          </select>
+        </label>
+        <label><span>${esc(t("Default Action"))}</span>
+          <select data-gb-act="default_action">
+            ${GEO_RULE_ACTIONS.map((a) => `<option value="${a}">${a}</option>`).join("")}
+          </select>
+        </label>
+        <label><span>${esc(t("Unknown IP Action"))}</span>
+          <select data-gb-act="unknown_action">
+            ${GEO_RULE_ACTIONS.map((a) => `<option value="${a}">${a}</option>`).join("")}
+          </select>
+        </label>
+      </div>`;
+
+    const renameInp = card.querySelector("[data-gb-rename]");
+    renameInp.addEventListener("change", () => tryRenameSet(renameInp, getSetConfig("geo"), "geo", gName));
+    card.querySelector("[data-gb-del]").addEventListener("click", () => {
+      store.mutate((s) => {
+        delete getSetConfig("geo").getMap(s)[gName];
+        renameSetReferences(s, "geo", gName, null);
+      });
+      update("mutate");
+    });
+    wireBinSliders(card, "data-gb-bin", (f, val) => {
+      store.mutate((s) => {
+        const g = getSetConfig("geo").getMap(s)[gName];
+        if (g) g[f] = val;
+      });
+      update("mutate");
+    });
+    card.querySelectorAll("[data-gb-chip]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const tok = btn.dataset.gbChip;
+        store.mutate((s) => {
+          const g = getSetConfig("geo").getMap(s)[gName];
+          if (!g) return;
+          if (!Array.isArray(g.deny_regions)) g.deny_regions = [];
+          const idx = g.deny_regions.indexOf(tok);
+          if (idx >= 0) g.deny_regions.splice(idx, 1);
+          else g.deny_regions.push(tok);
+          g.enabled = true;
+        });
+        update("mutate");
+      });
+    });
+    card.querySelectorAll("[data-gb-csv]").forEach((inp) => {
+      inp.addEventListener("input", () => {
+        const field = inp.dataset.gbCsv;
+        const vals = parseCsv(inp.value).map((v) => v.toUpperCase());
+        store.mutate((s) => {
+          const g = getSetConfig("geo").getMap(s)[gName];
+          if (g) g[field] = vals;
+        }, false);
+      });
+    });
+    card.querySelectorAll("[data-gb-act]").forEach((sel) => {
+      sel.addEventListener("change", () => {
+        const field = sel.dataset.gbAct;
+        store.mutate((s) => {
+          const g = getSetConfig("geo").getMap(s)[gName];
+          if (g) g[field] = sel.value;
+        }, false);
+      });
+    });
+    return card;
+  }
+
+  function updateGeoBlockSubTab() {
+    const dbEnabled = store.spec.defaults?.ingress?.geoip?.enabled !== false;
+    patchClass(el("sec-geoblock-db-warn"), "hidden", dbEnabled);
+    updateScopeCard("geo");
+    const grid = el("sec-geoblock-grid");
+    if (!grid) return;
+    const cfg = getSetConfig("geo");
+    const geoMap = cfg.getMap(store.spec);
+    const geoKeys = Object.keys(geoMap).sort();
+    const usage = countSetUsage("geo");
+
+    reconcileList(grid, geoKeys, {
+      emptyHtml: renderEmptyState({
+        icon: "◎",
+        title: t("No GeoBlock policy sets in this scope yet."),
+        desc: t("Create a GeoBlock set to allow or block countries/continents independently from Antibot."),
+      }),
+      create: (k) => createGeoBlockCard(k),
+      update: (card, k) => {
+        const g = geoMap[k] || {};
+        const pill = card.querySelector("[data-gb-state-pill]");
+        if (pill) {
+          patchText(pill, g.enabled ? "ACTIVE" : "OFF");
+          pill.className = `pill ${g.enabled ? "ok" : ""}`;
+        }
+        patchText(card.querySelector("[data-gb-usage]"), `${usage[k] || 0} svc`);
+        syncBinSliderUI(card, "data-gb-bin", "enabled", Boolean(g.enabled));
+        syncInputValue(card.querySelector('[data-gb-csv="allow_regions"]'), (g.allow_regions || []).join(", "));
+        syncInputValue(card.querySelector('[data-gb-csv="deny_regions"]'), (g.deny_regions || []).join(", "));
+        syncInputValue(card.querySelector('[data-gb-act="deny_action"]'), g.deny_action || "block");
+        syncInputValue(card.querySelector('[data-gb-act="default_action"]'), g.default_action || "off");
+        syncInputValue(card.querySelector('[data-gb-act="unknown_action"]'), g.unknown_action || "off");
+        const denySet = new Set((g.deny_regions || []).map((v) => String(v).toUpperCase()));
+        card.querySelectorAll("[data-gb-chip]").forEach((btn) => {
+          btn.className = `btn sm ${denySet.has(btn.dataset.gbChip) ? "primary" : "ghost"}`;
+        });
+      },
+    });
   }
 
   function mountWafShell(body) {
@@ -2578,6 +2680,7 @@ export function createSecurityView({ api, store }) {
 
     patchClass(el("btn-sec-add-bucket"), "hidden", subTab !== "buckets");
     patchClass(el("btn-sec-add-antibot"), "hidden", subTab !== "antibot");
+    patchClass(el("btn-sec-add-geo"), "hidden", subTab !== "geoblock");
     patchClass(el("btn-sec-add-waf"), "hidden", subTab !== "waf");
     patchClass(el("btn-sec-crs-sync"), "hidden", subTab !== "waf");
     patchClass(el("btn-sec-geoip-sync"), "hidden", subTab !== "geoip");
@@ -2621,7 +2724,10 @@ export function createSecurityView({ api, store }) {
                 ${esc(t("Buckets"))} <span id="sec-cnt-buckets" class="subtab-count">0</span>
               </button>
               <button type="button" class="subtab-btn" data-sec-sub="antibot">
-                ${esc(t("Antibot & Geo"))} <span id="sec-cnt-antibot" class="subtab-count">0</span>
+                ${esc(t("Antibot"))} <span id="sec-cnt-antibot" class="subtab-count">0</span>
+              </button>
+              <button type="button" class="subtab-btn" data-sec-sub="geoblock">
+                ${esc(t("GeoBlock"))} <span id="sec-cnt-geoblock" class="subtab-count">0</span>
               </button>
               <button type="button" class="subtab-btn" data-sec-sub="waf">
                 ${esc(t("WAF (OWASP CRS)"))} <span id="sec-cnt-waf" class="subtab-count">0</span>
@@ -2655,6 +2761,7 @@ export function createSecurityView({ api, store }) {
           <div class="btn-row">
             <button type="button" id="btn-sec-add-bucket" class="btn sm primary hidden">${esc(t("+ New Bucket Set"))}</button>
             <button type="button" id="btn-sec-add-antibot" class="btn sm primary hidden">${esc(t("+ New Antibot Set"))}</button>
+            <button type="button" id="btn-sec-add-geo" class="btn sm primary hidden">${esc(t("+ New GeoBlock Set"))}</button>
             <button type="button" id="btn-sec-add-waf" class="btn sm primary hidden">${esc(t("+ New WAF Set"))}</button>
             <button type="button" id="btn-sec-crs-sync" class="btn sm hidden">${esc(t("Sync OWASP CRS Now"))}</button>
             <button type="button" id="btn-sec-geoip-sync" class="btn sm primary hidden">${esc(t("Sync GeoIP DB Now"))}</button>
@@ -2679,6 +2786,26 @@ export function createSecurityView({ api, store }) {
           update("mutate");
         });
 
+        el("btn-sec-add-geo")?.addEventListener("click", () => {
+          const cfg = getSetConfig("geo");
+          const existing = cfg.getMap(store.spec);
+          let idx = Object.keys(existing).length + 1;
+          while (existing[`geoblock-${idx}`]) idx++;
+          const name = `geoblock-${idx}`;
+          store.mutate((s) => {
+            cfg.getMap(s)[name] = {
+              enabled: true,
+              allow_regions: [],
+              deny_regions: [],
+              deny_action: "block",
+              default_action: "off",
+              unknown_action: "off",
+              rules: [],
+            };
+          });
+          update("mutate");
+          showToast(t("Created GeoBlock set '{name}'", { name }));
+        });
         el("btn-sec-add-antibot")?.addEventListener("click", () => {
           const cfg = getSetConfig("antibot");
           const gDefs = store.spec.defaults?.guard || defaultTopologyDefaults().guard;
@@ -2743,6 +2870,9 @@ export function createSecurityView({ api, store }) {
     } else if (subTab === "antibot") {
       mountAntibotShell(body);
       updateAntibotSubTab();
+    } else if (subTab === "geoblock") {
+      mountGeoBlockShell(body);
+      updateGeoBlockSubTab();
     } else if (subTab === "waf") {
       mountWafShell(body);
       updateWafSubTab();

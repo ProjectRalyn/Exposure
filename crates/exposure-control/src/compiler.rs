@@ -126,6 +126,7 @@ fn synthesize_guard_from_sets(
     antibot_set: Option<&AntibotProfile>,
     eff_bucket: Option<&str>,
     waf_set: Option<&WafConfig>,
+    geo_set: Option<&GeoPolicyConfig>,
     defs: &GuardDefaults,
 ) -> GuardProfile {
     let mut out = if let Some(ab) = antibot_set {
@@ -192,6 +193,9 @@ fn synthesize_guard_from_sets(
             mode: WafMode::Off,
             ..Default::default()
         });
+    }
+    if let Some(g) = geo_set {
+        out.geo = Some(g.clone());
     }
     out
 }
@@ -709,6 +713,7 @@ fn resolve_ingress_config(
     global_buckets: &BTreeMap<String, RateLimitBucket>,
     global_antibots: &BTreeMap<String, AntibotProfile>,
     global_wafs: &BTreeMap<String, WafConfig>,
+    global_geos: &BTreeMap<String, GeoPolicyConfig>,
 ) -> IngressConfig {
     let mut out = src.clone();
 
@@ -741,6 +746,13 @@ fn resolve_ingress_config(
         eff_wafs.insert(k.clone(), normalize_waf_config(v.clone()));
     }
     out.waf_sets = eff_wafs;
+
+    // Merge global GeoBlock templates + node-local overrides
+    let mut eff_geos: BTreeMap<String, GeoPolicyConfig> = global_geos.clone();
+    for (k, v) in &src.geo_sets {
+        eff_geos.insert(k.clone(), v.clone());
+    }
+    out.geo_sets = eff_geos;
     out.guards = BTreeMap::new();
 
     if out
@@ -820,11 +832,13 @@ fn resolve_ingress_config(
         let eff_bucket = opt_non_empty(&rule.bucket).or_else(|| out.default_bucket.clone());
         let eff_antibot = opt_non_empty(&rule.antibot).or_else(|| out.default_antibot.clone());
         let eff_waf = opt_non_empty(&rule.waf).or_else(|| out.default_waf.clone());
+        let eff_geo = opt_non_empty(&rule.geo).or_else(|| out.default_geo.clone());
 
-        if eff_bucket.is_some() || eff_antibot.is_some() || eff_waf.is_some() {
+        if eff_bucket.is_some() || eff_antibot.is_some() || eff_waf.is_some() || eff_geo.is_some() {
             rule.bucket = eff_bucket.clone();
             rule.antibot = eff_antibot.clone();
             rule.waf = eff_waf.clone();
+            rule.geo = eff_geo.clone();
 
             let ab_ok = eff_antibot
                 .as_deref()
@@ -838,21 +852,28 @@ fn resolve_ingress_config(
                 .as_deref()
                 .map(|k| out.rate_limit_buckets.contains_key(k))
                 .unwrap_or(true);
+            let geo_ok = eff_geo
+                .as_deref()
+                .map(|k| out.geo_sets.contains_key(k))
+                .unwrap_or(true);
 
-            if ab_ok && waf_ok && bk_ok {
+            if ab_ok && waf_ok && bk_ok && geo_ok {
                 let synth_key = format!(
-                    "__sec:b={}|a={}|w={}",
+                    "__sec:b={}|a={}|w={}|g={}",
                     eff_bucket.as_deref().unwrap_or("-"),
                     eff_antibot.as_deref().unwrap_or("-"),
-                    eff_waf.as_deref().unwrap_or("-")
+                    eff_waf.as_deref().unwrap_or("-"),
+                    eff_geo.as_deref().unwrap_or("-")
                 );
                 if !out.guards.contains_key(&synth_key) {
                     let ab_ref = eff_antibot.as_deref().and_then(|k| out.antibot_sets.get(k));
                     let waf_ref = eff_waf.as_deref().and_then(|k| out.waf_sets.get(k));
+                    let geo_ref = eff_geo.as_deref().and_then(|k| out.geo_sets.get(k));
                     let synth = synthesize_guard_from_sets(
                         ab_ref,
                         eff_bucket.as_deref(),
                         waf_ref,
+                        geo_ref,
                         guard_defs,
                     );
                     out.guards.insert(synth_key.clone(), synth);
@@ -1419,6 +1440,7 @@ fn expand_declarative_services(
                 .and_then(|o| o.antibot.clone())
                 .or_else(|| svc.antibot.clone());
             let eff_waf = ov.and_then(|o| o.waf.clone()).or_else(|| svc.waf.clone());
+            let eff_geo = ov.and_then(|o| o.geo.clone()).or_else(|| svc.geo.clone());
             let eff_cidrs = ov
                 .filter(|o| !o.source_cidrs.is_empty())
                 .map(|o| o.source_cidrs.clone())
@@ -1455,6 +1477,14 @@ fn expand_declarative_services(
                         svc_eff_waf = Some(key);
                     }
                 }
+                let mut svc_eff_geo = eff_geo.clone();
+                if ov.and_then(|o| o.geo.as_ref()).is_none() {
+                    if let Some(ig) = svc.inline_geo.clone() {
+                        let key = format!("__inline-svc-{svc_name}");
+                        ig_spec.ingress.geo_sets.insert(key.clone(), ig);
+                        svc_eff_geo = Some(key);
+                    }
+                }
 
                 // Emit URL path_rules sorted by longest prefix first so specific paths win
                 let mut sorted_paths: Vec<(usize, &exposure_core::config::ServicePathRule)> = svc
@@ -1486,6 +1516,13 @@ fn expand_declarative_services(
                         Some(key)
                     } else {
                         pr.waf.clone().or_else(|| svc_eff_waf.clone())
+                    };
+                    let pr_geo = if let Some(ig) = pr.inline_geo.clone() {
+                        let key = format!("__inline-svc-{svc_name}-p{pi}");
+                        ig_spec.ingress.geo_sets.insert(key.clone(), ig);
+                        Some(key)
+                    } else {
+                        pr.geo.clone().or_else(|| svc_eff_geo.clone())
                     };
                     let pr_cidrs = if !pr.source_cidrs.is_empty() {
                         pr.source_cidrs.clone()
@@ -1519,6 +1556,7 @@ fn expand_declarative_services(
                             bucket: pr_bucket.clone(),
                             antibot: pr_antibot.clone(),
                             waf: pr_waf.clone(),
+                            geo: pr_geo.clone(),
                             intercept_errors: pr_intercept,
                             js_fp_beacon: pr_beacon,
                             cache: pr_cache.clone(),
@@ -1548,6 +1586,7 @@ fn expand_declarative_services(
                         bucket: svc_eff_bucket.clone(),
                         antibot: svc_eff_antibot.clone(),
                         waf: svc_eff_waf.clone(),
+                        geo: svc_eff_geo.clone(),
                         intercept_errors: eff_intercept,
                         js_fp_beacon: eff_beacon,
                         cache: eff_cache.clone(),
@@ -1712,6 +1751,7 @@ pub fn compile_topology_full(
                     &topo.bucket_templates,
                     &topo.antibot_templates,
                     &topo.waf_templates,
+                    &topo.geo_templates,
                 ),
             )
         })

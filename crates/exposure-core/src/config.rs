@@ -1153,6 +1153,8 @@ pub struct IngressRule {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waf: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub intercept_errors: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub js_fp_beacon: Option<bool>,
@@ -1325,12 +1327,17 @@ pub struct IngressConfig {
     /// Per-Ingress reusable OWASP CRS WAF sets (overrides/extends `waf_templates`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub waf_sets: BTreeMap<String, WafConfig>,
+    /// Per-Ingress reusable GeoBlock policy sets (overrides/extends `geo_templates`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub geo_sets: BTreeMap<String, GeoPolicyConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_bucket: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_antibot: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_waf: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_geo: Option<String>,
     #[serde(default)]
     pub tls_certs: Vec<TlsCertEntry>,
     /// HMAC signing secret for Entry Guard challenges & clearance cookies (must be high-entropy random).
@@ -1413,9 +1420,11 @@ impl Default for IngressConfig {
             rate_limit_buckets: BTreeMap::new(),
             antibot_sets: BTreeMap::new(),
             waf_sets: BTreeMap::new(),
+            geo_sets: BTreeMap::new(),
             default_bucket: None,
             default_antibot: None,
             default_waf: None,
+            default_geo: None,
             tls_certs: Vec::new(),
             clearance_secret: String::new(),
             cert_store_dir: None,
@@ -2526,6 +2535,8 @@ pub struct ServiceIngressOverride {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waf: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub qos: Option<ServiceQos>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub source_cidrs: Vec<String>,
@@ -2602,7 +2613,11 @@ pub struct ServicePathRule {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inline_antibot: Option<AntibotProfile>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inline_waf: Option<WafConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inline_geo: Option<GeoPolicyConfig>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub source_cidrs: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2637,9 +2652,14 @@ pub struct ServiceSpec {
     /// Optional inline antibot profile for this service without creating a named template.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inline_antibot: Option<AntibotProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geo: Option<String>,
     /// Optional inline WAF config for this service without creating a named template.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inline_waf: Option<WafConfig>,
+    /// Optional inline GeoBlock policy for this service without creating a named template.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inline_geo: Option<GeoPolicyConfig>,
     /// Optional URL path-specific rules (matched by longest prefix before the base service rule).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub path_rules: Vec<ServicePathRule>,
@@ -2677,7 +2697,9 @@ impl Default for ServiceSpec {
             waf: None,
             inline_bucket: None,
             inline_antibot: None,
+            geo: None,
             inline_waf: None,
+            inline_geo: None,
             path_rules: Vec::new(),
             intercept_errors: None,
             js_fp_beacon: None,
@@ -2705,6 +2727,8 @@ pub struct TopologySpec {
     /// Globally reusable OWASP CRS WAF templates selectable per Ingress or Service.
     #[serde(default)]
     pub waf_templates: BTreeMap<String, WafConfig>,
+    #[serde(default)]
+    pub geo_templates: BTreeMap<String, GeoPolicyConfig>,
     /// Separated DNS provider credentials (supports multiple accounts per provider).
     #[serde(default)]
     pub dns_providers: BTreeMap<String, DnsProviderAccountConfig>,

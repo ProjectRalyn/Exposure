@@ -328,6 +328,7 @@ export function createServicesView({ store, navigate }) {
     const bucketNames = Object.keys(store.spec.bucket_templates || {}).sort();
     const antibotNames = Object.keys(store.spec.antibot_templates || {}).sort();
     const wafNames = Object.keys(store.spec.waf_templates || {}).sort();
+    const geoNames = Object.keys(store.spec.geo_templates || {}).sort();
     const defs = store.spec.defaults || defaultTopologyDefaults();
 
     let workingName = existingName || "";
@@ -344,9 +345,11 @@ export function createServicesView({ store, navigate }) {
           bucket: null,
           antibot: null,
           waf: null,
+          geo: null,
           inline_bucket: null,
           inline_antibot: null,
           inline_waf: null,
+          inline_geo: null,
           path_rules: [],
           source_cidrs: [],
           intercept_errors: null,
@@ -485,6 +488,26 @@ export function createServicesView({ store, navigate }) {
               ${wafNames.map((w) => `<option value="${esc(w)}" ${!draft.inline_waf && draft.waf === w ? "selected" : ""}>Template: ${esc(w)}</option>`).join("")}
             </select>
           </label>
+          <label><span>${esc(t("GeoBlock"))}</span>
+            <select id="sd-geo">
+              <option value="">(Default: ${esc(defs.ingress.default_geo || "none")})</option>
+              <option value="__inline__" ${draft.inline_geo ? "selected" : ""}>★ Custom Inline (this service)</option>
+              ${geoNames.map((g) => `<option value="${esc(g)}" ${!draft.inline_geo && draft.geo === g ? "selected" : ""}>Template: ${esc(g)}</option>`).join("")}
+            </select>
+          </label>
+        </div>
+        <div id="sd-inline-geo-box" class="${draft.inline_geo ? "" : "hidden"}" style="margin-top:8px;padding:8px 10px;border:1px solid var(--border);background:var(--surface-2);">
+          <div class="inspector-row">
+            <label><span>Allow Regions (CSV)</span><input id="sd-ig-allow" type="text" placeholder="US, JP" value="${esc((draft.inline_geo?.allow_regions || []).join(", "))}" /></label>
+            <label><span>Deny Regions (CSV)</span><input id="sd-ig-deny" type="text" placeholder="CN, RU" value="${esc((draft.inline_geo?.deny_regions || []).join(", "))}" /></label>
+            <label><span>Action</span>
+              <select id="sd-ig-act">
+                ${["block", "challenge", "evilpot", "off"].map((a) => `<option value="${a}" ${(draft.inline_geo?.deny_action || "block") === a ? "selected" : ""}>${a}</option>`).join("")}
+              </select>
+            </label>
+          </div>
+        </div>
+        <div class="inspector-row" style="margin-top:10px;">
           <label><span>Service QoS</span>
             <select id="sd-qos">
               <option value="low" ${draft.qos === "low" ? "selected" : ""}>low</option>
@@ -732,6 +755,7 @@ export function createServicesView({ store, navigate }) {
       el("sd-inline-bucket-box")?.classList.toggle("hidden", !draft.inline_bucket);
       el("sd-inline-antibot-box")?.classList.toggle("hidden", !draft.inline_antibot);
       el("sd-inline-waf-box")?.classList.toggle("hidden", !draft.inline_waf);
+      el("sd-inline-geo-box")?.classList.toggle("hidden", !draft.inline_geo);
     }
     el("sd-bucket")?.addEventListener("change", (ev) => {
       if (ev.target.value === "__inline__") {
@@ -785,6 +809,25 @@ export function createServicesView({ store, navigate }) {
     });
     el("sd-iw-exempt")?.addEventListener("input", (ev) => {
       if (draft.inline_waf) draft.inline_waf.exempt_paths = parseCsv(ev.target.value);
+    });
+    el("sd-geo")?.addEventListener("change", (ev) => {
+      if (ev.target.value === "__inline__") {
+        draft.geo = null;
+        draft.inline_geo = draft.inline_geo || { enabled: true, allow_regions: [], deny_regions: [], deny_action: "block", default_action: "off", unknown_action: "off", rules: [] };
+      } else {
+        draft.inline_geo = null;
+        draft.geo = ev.target.value || null;
+      }
+      syncInlineBoxes();
+    });
+    el("sd-ig-allow")?.addEventListener("input", (ev) => {
+      if (draft.inline_geo) draft.inline_geo.allow_regions = parseCsv(ev.target.value).map((v) => v.toUpperCase());
+    });
+    el("sd-ig-deny")?.addEventListener("input", (ev) => {
+      if (draft.inline_geo) draft.inline_geo.deny_regions = parseCsv(ev.target.value).map((v) => v.toUpperCase());
+    });
+    el("sd-ig-act")?.addEventListener("change", (ev) => {
+      if (draft.inline_geo) draft.inline_geo.deny_action = ev.target.value;
     });
 
     function renderPathRules() {
