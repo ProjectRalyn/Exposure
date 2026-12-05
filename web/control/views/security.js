@@ -999,6 +999,17 @@ export function createSecurityView({ api, store }) {
           ${renderScopeCardHtml("waf", "Per-Ingress WAF Set Assignment")}
           <div id="sec-waf-grid" class="tpl-card-grid"></div>
 
+          <div class="panel">
+            <div class="panel-header">
+              <div>
+                <h3>${esc(t("Custom WAF Rules (Pushed to Nodes)"))}</h3>
+                <span class="muted-sm">${esc(t("Regex rules compiled alongside OWASP CRS and pushed to every Ingress node on Deploy."))}</span>
+              </div>
+              <button type="button" id="btn-waf-add-custom" class="btn sm primary">+ ${esc(t("Add Custom Rule"))}</button>
+            </div>
+            <div id="waf-custom-rules-list" style="display:flex;flex-direction:column;gap:8px;"></div>
+          </div>
+
           <details class="ef-advanced" style="margin-top:4px;">
             <summary>${esc(t("Cluster OWASP CRS Rule Library & Global Exclusions"))}</summary>
             <div class="ef-advanced-body" style="display:flex;flex-direction:column;gap:12px;">
@@ -1070,6 +1081,27 @@ export function createSecurityView({ api, store }) {
         </div>`,
       onMount: (root) => {
         wireScopeCard("waf");
+        el("btn-waf-add-custom")?.addEventListener("click", () => {
+          store.mutate((s) => {
+            const crs = ensureCrs(s);
+            if (!Array.isArray(crs.custom_rules)) crs.custom_rules = [];
+            const maxId = crs.custom_rules.reduce((m, r) => Math.max(m, Number(r.id) || 100000), 100000);
+            crs.custom_rules.push({
+              id: maxId + 1,
+              source: "custom",
+              file: "custom",
+              category: "custom",
+              paranoia_level: 1,
+              severity: "CRITICAL",
+              msg: "Custom block rule",
+              targets: ["REQUEST_URI", "ARGS", "REQUEST_BODY"],
+              operator: "rx",
+              pattern: "",
+              enabled: true,
+            });
+          });
+          renderCustomWafRules();
+        });
         wireBinSliders(root, "data-crs-bin", (f, v) => {
           store.mutate((s) => { ensureCrs(s)[f] = v; }, false);
         });
@@ -1414,6 +1446,78 @@ export function createSecurityView({ api, store }) {
     });
   }
 
+  function renderCustomWafRules() {
+    const box = el("waf-custom-rules-list");
+    if (!box) return;
+    const crs = store.spec.defaults?.ingress?.crs || {};
+    const list = Array.isArray(crs.custom_rules) ? crs.custom_rules : [];
+    if (!list.length) {
+      box.innerHTML = `<div class="muted-sm" style="padding:8px 10px;border:1px dashed var(--border);">${esc(t("No custom WAF rules yet. Click '+ Add Custom Rule' to create regex rules pushed to all Ingress nodes."))}</div>`;
+      return;
+    }
+    box.innerHTML = list.map((r, idx) => {
+      const targets = Array.isArray(r.targets) ? r.targets : ["REQUEST_URI", "ARGS"];
+      const tStr = targets.join(",");
+      return `
+        <div class="pr-card" data-cw-idx="${idx}" style="padding:10px;border:1px solid var(--border);background:var(--surface-2);">
+          <div style="display:flex;gap:8px;align-items:flex-end;flex-wrap:wrap;margin-bottom:8px;">
+            <label style="width:100px;"><span>Rule ID</span><input type="number" min="100000" data-cw-id="${idx}" value="${Number(r.id) || (100001 + idx)}" /></label>
+            <label style="flex:1;min-width:160px;"><span>Message</span><input type="text" data-cw-msg="${idx}" value="${esc(r.msg || "")}" placeholder="Block custom pattern" /></label>
+            <label style="width:170px;"><span>Targets</span>
+              <select data-cw-targets="${idx}">
+                <option value="REQUEST_URI,ARGS" ${tStr === "REQUEST_URI,ARGS" ? "selected" : ""}>URI + Query</option>
+                <option value="REQUEST_URI,ARGS,REQUEST_BODY" ${tStr === "REQUEST_URI,ARGS,REQUEST_BODY" ? "selected" : ""}>URI + Query + Body</option>
+                <option value="REQUEST_HEADERS" ${tStr === "REQUEST_HEADERS" ? "selected" : ""}>Headers Only</option>
+                <option value="REQUEST_BODY" ${tStr === "REQUEST_BODY" ? "selected" : ""}>Body Only</option>
+                <option value="REQUEST_URI,ARGS,REQUEST_HEADERS,REQUEST_BODY" ${tStr === "REQUEST_URI,ARGS,REQUEST_HEADERS,REQUEST_BODY" ? "selected" : ""}>All Targets</option>
+              </select>
+            </label>
+            <label style="width:76px;"><span>PL</span>
+              <select data-cw-pl="${idx}">
+                ${[1, 2, 3, 4].map((pl) => `<option value="${pl}" ${(r.paranoia_level || 1) === pl ? "selected" : ""}>PL${pl}</option>`).join("")}
+              </select>
+            </label>
+            <button type="button" class="btn sm ${r.enabled !== false ? "primary" : "ghost"}" data-cw-toggle="${idx}">${r.enabled !== false ? "ON" : "OFF"}</button>
+            <button type="button" class="btn sm danger" data-cw-del="${idx}">Delete</button>
+          </div>
+          <label><span>Regex Pattern (Rust regex syntax)</span>
+            <input type="text" class="mono" data-cw-pat="${idx}" value="${esc(r.pattern || "")}" placeholder="(?i)(?:evil-token|bad-agent)" />
+          </label>
+        </div>`;
+    }).join("");
+
+    box.querySelectorAll("[data-cw-id]").forEach((inp) => inp.addEventListener("input", () => {
+      const i = Number(inp.dataset.cwId);
+      store.mutate((s) => { const l = ensureCrs(s).custom_rules; if (l && l[i]) l[i].id = parseNum(inp.value, 100001 + i, 1); }, false);
+    }));
+    box.querySelectorAll("[data-cw-msg]").forEach((inp) => inp.addEventListener("input", () => {
+      const i = Number(inp.dataset.cwMsg);
+      store.mutate((s) => { const l = ensureCrs(s).custom_rules; if (l && l[i]) l[i].msg = inp.value; }, false);
+    }));
+    box.querySelectorAll("[data-cw-targets]").forEach((sel) => sel.addEventListener("change", () => {
+      const i = Number(sel.dataset.cwTargets);
+      store.mutate((s) => { const l = ensureCrs(s).custom_rules; if (l && l[i]) l[i].targets = sel.value.split(","); }, false);
+    }));
+    box.querySelectorAll("[data-cw-pl]").forEach((sel) => sel.addEventListener("change", () => {
+      const i = Number(sel.dataset.cwPl);
+      store.mutate((s) => { const l = ensureCrs(s).custom_rules; if (l && l[i]) l[i].paranoia_level = parseNum(sel.value, 1, 1, 4); }, false);
+    }));
+    box.querySelectorAll("[data-cw-pat]").forEach((inp) => inp.addEventListener("input", () => {
+      const i = Number(inp.dataset.cwPat);
+      store.mutate((s) => { const l = ensureCrs(s).custom_rules; if (l && l[i]) l[i].pattern = inp.value; }, false);
+    }));
+    box.querySelectorAll("[data-cw-toggle]").forEach((btn) => btn.addEventListener("click", () => {
+      const i = Number(btn.dataset.cwToggle);
+      store.mutate((s) => { const l = ensureCrs(s).custom_rules; if (l && l[i]) l[i].enabled = l[i].enabled === false; });
+      renderCustomWafRules();
+    }));
+    box.querySelectorAll("[data-cw-del]").forEach((btn) => btn.addEventListener("click", () => {
+      const i = Number(btn.dataset.cwDel);
+      store.mutate((s) => { const l = ensureCrs(s).custom_rules; if (l) l.splice(i, 1); });
+      renderCustomWafRules();
+    }));
+  }
+
   function updateWafLiveSection() {
     const crsCfg = store.spec.defaults?.ingress?.crs || normalizeCrsUpdateConfig();
     const disabledSet = new Set((crsCfg.disabled_rule_ids || []).map(Number));
@@ -1439,6 +1543,7 @@ export function createSecurityView({ api, store }) {
 
   function updateWafSubTab() {
     updateScopeCard("waf");
+    renderCustomWafRules();
     updateWafSetsGrid();
     updateWafLiveSection();
   }

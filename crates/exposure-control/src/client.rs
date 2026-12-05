@@ -40,7 +40,7 @@ use crate::compiler::{
     CompileReport, compile_topology_full, compute_control_hops, inject_crs_rules,
 };
 use crate::db::ControlDb;
-use exposure_core::crs::{CrsRulesetSnapshot, builtin_crs_snapshot, merge_crs_snapshots};
+use exposure_core::crs::{CrsRulesetSnapshot, empty_crs_snapshot};
 
 const KV_TELEMETRY_CACHE: &str = "telemetry_cache_json";
 pub const KV_CRS_RULESET: &str = "crs_ruleset_json";
@@ -243,10 +243,8 @@ impl ControlClient {
             .get_kv_json::<CrsRulesetSnapshot>(KV_CRS_RULESET)
             .await
         {
-            Ok(Some(snap)) if !snap.rules.is_empty() => {
-                merge_crs_snapshots(snap, builtin_crs_snapshot())
-            }
-            _ => builtin_crs_snapshot(),
+            Ok(Some(snap)) => snap,
+            _ => empty_crs_snapshot(),
         };
         let arc_snap = Arc::new(snap);
         *self.cached_crs.write().await = Some(Arc::clone(&arc_snap));
@@ -255,8 +253,7 @@ impl ControlClient {
 
     /// Sync the latest OWASP Core Rule Set from `coreruleset.org` / GitHub and persist to SQLite.
     pub async fn sync_owasp_crs(&self, actor: &str) -> Result<CrsRulesetSnapshot> {
-        let raw = crate::crs_sync::sync_owasp_crs_from_github().await?;
-        let snap = merge_crs_snapshots(raw, builtin_crs_snapshot());
+        let snap = crate::crs_sync::sync_owasp_crs_from_github().await?;
         self.db.set_kv_json(KV_CRS_RULESET, &snap).await?;
         *self.cached_crs.write().await = Some(Arc::new(snap.clone()));
         self.db

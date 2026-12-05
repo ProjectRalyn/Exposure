@@ -455,8 +455,10 @@ impl IngressServer {
         // hot config reload does not start with an empty dedupe window.
         abuseipdb.attach_report_state_file(node_reports_path(&logger.segment_dir(), &tag));
         let geoip = GeoIpManager::new(cfg.geoip.clone(), logger.segment_dir().join("geoip"));
+        let mut combined_waf_rules = cfg.crs_rules.clone();
+        combined_waf_rules.extend(cfg.crs.custom_rules.iter().cloned());
         let crs = Arc::new(CompiledCrsEngine::compile(
-            &cfg.crs_rules,
+            &combined_waf_rules,
             &cfg.crs.disabled_rule_ids,
         ));
         // Read the configured single-file pages into memory once, up front.
@@ -577,7 +579,8 @@ impl IngressServer {
         self.geoip
             .update_config(cfg.geoip.clone(), self.logger.segment_dir().join("geoip"))
             .await;
-        let rules_for_compile = cfg.crs_rules.clone();
+        let mut rules_for_compile = cfg.crs_rules.clone();
+        rules_for_compile.extend(cfg.crs.custom_rules.iter().cloned());
         let disabled_for_compile = cfg.crs.disabled_rule_ids.clone();
         let compiled_crs = tokio::task::spawn_blocking(move || {
             Arc::new(CompiledCrsEngine::compile(
@@ -6017,6 +6020,11 @@ mod tests {
             },
         );
         let cfg = IngressConfig {
+            crs_rules: exposure_core::crs::parse_crs_conf(
+                "REQUEST-930-APPLICATION-ATTACK-LFI.conf",
+                r#"SecRule REQUEST_URI|ARGS "@rx (?i)(?:\.\./|/etc/passwd)" "id:930100,phase:2,block,msg:'Path Traversal',tag:'attack-lfi',severity:'CRITICAL'"
+SecRule REQUEST_URI|ARGS "@rx (?i)(?:union\s+select|or\s+1=1|<script)" "id:942100,phase:2,block,msg:'SQLi/XSS',tag:'attack-sqli',severity:'CRITICAL'""#,
+            ).0,
             rules: vec![IngressRule {
                 name: Some("main".into()),
                 r#match: RuleMatch {
@@ -7330,6 +7338,11 @@ mod tests {
             },
         );
         let cfg = IngressConfig {
+            crs_rules: exposure_core::crs::parse_crs_conf(
+                "REQUEST-930-APPLICATION-ATTACK-LFI.conf",
+                r#"SecRule REQUEST_URI|ARGS "@rx (?i)(?:\.\./|/etc/passwd)" "id:930100,phase:2,block,msg:'Path Traversal',tag:'attack-lfi',severity:'CRITICAL'"
+SecRule REQUEST_URI|ARGS "@rx (?i)(?:union\s+select|or\s+1=1|<script)" "id:942100,phase:2,block,msg:'SQLi/XSS',tag:'attack-sqli',severity:'CRITICAL'""#,
+            ).0,
             rules: vec![
                 IngressRule {
                     name: Some("pass".into()),

@@ -541,6 +541,17 @@ fn merge_crs_config(node: &CrsUpdateConfig, defaults: &CrsUpdateConfig) -> CrsUp
         } else {
             node.disabled_rule_ids.clone()
         },
+        custom_rules: {
+            let mut merged = defaults.custom_rules.clone();
+            for nr in &node.custom_rules {
+                if let Some(pos) = merged.iter().position(|r| r.id == nr.id) {
+                    merged[pos] = nr.clone();
+                } else {
+                    merged.push(nr.clone());
+                }
+            }
+            merged
+        },
     }
 }
 
@@ -4078,6 +4089,7 @@ mod tests {
             };
             topo.defaults.ingress.crs = CrsUpdateConfig {
                 paranoia_level: 3,
+                custom_rules: vec![],
                 disabled_rule_ids: vec![942100],
                 ..Default::default()
             };

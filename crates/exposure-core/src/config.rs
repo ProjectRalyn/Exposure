@@ -734,6 +734,9 @@ pub struct CrsUpdateConfig {
     /// Globally disabled WAF / CRS rule IDs (applies across all guards).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub disabled_rule_ids: Vec<u32>,
+    /// User-defined custom WAF rules pushed from Control to Ingress nodes alongside OWASP CRS.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custom_rules: Vec<crate::crs::WafRuleDescriptor>,
 }
 
 impl Default for CrsUpdateConfig {
@@ -744,6 +747,7 @@ impl Default for CrsUpdateConfig {
             update_interval_hours: default_crs_update_interval_hours(),
             paranoia_level: default_waf_paranoia_level(),
             disabled_rule_ids: Vec::new(),
+            custom_rules: Vec::new(),
         }
     }
 }
