@@ -344,13 +344,16 @@ fn is_local_mesh_peer(next_peer: &str, node_tag: &str) -> bool {
 /// every TLS connection avoids an extra syscall and the bounded slow-client poll budget.
 fn listener_key(l: &IngressListener) -> String {
     format!(
-        "{}|{}|{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}",
         l.listen_addr,
         l.tls,
         l.redirect_https,
         l.http3,
         l.effective_tls12(),
-        l.effective_tls13()
+        l.effective_tls13(),
+        l.l4_tcp,
+        l.tls_passthrough,
+        l.default_service.as_deref().unwrap_or("")
     )
 }
 
@@ -650,6 +653,64 @@ impl IngressServer {
         let tcp_listener = TcpListener::bind(&listener_cfg.listen_addr).await?;
         let bound = tcp_listener.local_addr()?;
 
+        if listener_cfg.l4_tcp {
+            info!(
+                node = %self.node_tag,
+                addr = %bound,
+                tls_passthrough = listener_cfg.tls_passthrough,
+                default_service = ?listener_cfg.default_service,
+                "ingress L4 TCP listener started"
+            );
+            let this = Arc::clone(self);
+            let lcfg = listener_cfg.clone();
+            let handle = tokio::spawn(async move {
+                loop {
+                    let (tcp, peer_addr) = match tcp_listener.accept().await {
+                        Ok(pair) => pair,
+                        Err(e) => {
+                            warn!(error = %e, "ingress L4 accept error");
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                            continue;
+                        }
+                    };
+                    let canon_ip = canonical_ip(peer_addr.ip());
+                    if this.auto_ban.is_ip_banned_for_tcp(canon_ip) {
+                        debug!(peer = %peer_addr, "ingress L4 dropped confirmed-banned IP at TCP accept");
+                        continue;
+                    }
+                    let ip_guard = match PerIpConnGuard::try_acquire(&this.per_ip_conns, canon_ip) {
+                        Some(g) => g,
+                        None => {
+                            debug!(peer = %peer_addr, "ingress L4 per-IP max connection limit reached");
+                            continue;
+                        }
+                    };
+                    let permit = match Arc::clone(&this.conn_sem).try_acquire_owned() {
+                        Ok(p) => p,
+                        Err(_) => {
+                            debug!(peer = %peer_addr, "ingress L4 max connection limit reached");
+                            continue;
+                        }
+                    };
+                    let _ = tcp.set_nodelay(true);
+                    let this2 = Arc::clone(&this);
+                    let lcfg2 = lcfg.clone();
+                    tokio::spawn(async move {
+                        let _guards = (ip_guard, permit);
+                        this2.handle_l4_tcp_conn(tcp, canon_ip, &lcfg2).await;
+                    });
+                }
+            });
+            self.started_listeners.insert(
+                key,
+                StartedListener {
+                    tcp_handle: handle,
+                    h3: None,
+                },
+            );
+            return Ok(bound);
+        }
+
         let mut alt_svc_hdr: Option<HeaderValue> = None;
         let mut h3_started: Option<(JoinHandle<()>, quinn::Endpoint)> = None;
         if listener_cfg.tls && listener_cfg.http3 && listener_cfg.effective_tls13() {
@@ -821,6 +882,123 @@ impl IngressServer {
             },
         );
         Ok(bound)
+    }
+
+    async fn handle_l4_tcp_conn(
+        self: &Arc<Self>,
+        mut tcp: tokio::net::TcpStream,
+        client_ip: IpAddr,
+        listener_cfg: &IngressListener,
+    ) {
+        let sni = if listener_cfg.tls_passthrough {
+            peek_client_hello(&tcp).await.sni.map(|s| normalize_host(&s))
+        } else {
+            None
+        };
+
+        let cfg = self.cfg.read().await.clone();
+        let cidr_ok = |cidrs: &[String]| -> bool {
+            cidrs.is_empty() || exposure_core::routing::ip_matches_cidrs(client_ip, cidrs)
+        };
+        let matched_rule = if listener_cfg.tls_passthrough {
+            let Some(ref sni_host) = sni else {
+                debug!(peer = %client_ip, "ingress L4 TLS passthrough connection missing SNI");
+                return;
+            };
+            // Prefer exact/specific host rules over catch-all '*' wildcards.
+            cfg.rules
+                .iter()
+                .filter(|r| {
+                    r.r#match
+                        .host
+                        .as_deref()
+                        .map(|pat| exposure_core::routing::host_matches(pat, sni_host))
+                        .unwrap_or(false)
+                        && cidr_ok(&r.r#match.source_cidrs)
+                })
+                .max_by_key(|r| {
+                    let pat = r.r#match.host.as_deref().unwrap_or("").trim();
+                    if pat == "*" || pat.is_empty() {
+                        0usize
+                    } else if pat.starts_with("*.") {
+                        100 + pat.len()
+                    } else {
+                        10_000 + pat.len()
+                    }
+                })
+        } else if let Some(ref default_svc) = listener_cfg.default_service {
+            cfg.rules.iter().find(|r| {
+                &r.service_tag == default_svc && cidr_ok(&r.r#match.source_cidrs)
+            })
+        } else {
+            cfg.rules.iter().find(|r| {
+                let h = r.r#match.host.as_deref().unwrap_or("");
+                (h.is_empty() || h == "*") && cidr_ok(&r.r#match.source_cidrs)
+            })
+        };
+
+        let Some(rule) = matched_rule.cloned() else {
+            debug!(
+                peer = %client_ip,
+                sni = ?sni,
+                default_service = ?listener_cfg.default_service,
+                "ingress L4 no matching rule"
+            );
+            return;
+        };
+
+        let request_id = format!("l4-{}", uuid::Uuid::new_v4().simple());
+        let now_ts = Utc::now().timestamp();
+        let origin_signature = if is_local_mesh_peer(&rule.next_peer, &self.node_tag) {
+            None
+        } else {
+            let origin_signing = ServiceStreamHeader::origin_signing_bytes(
+                &rule.service_tag,
+                &self.node_tag,
+                &request_id,
+                now_ts,
+            );
+            Some(self.keypair.sign_b64(&origin_signing))
+        };
+
+        let stream_hdr = ServiceStreamHeader {
+            service_tag: rule.service_tag.clone(),
+            origin_node_tag: self.node_tag.clone(),
+            ttl: self.default_ttl.load(Ordering::Relaxed),
+            hop_count: 0,
+            request_id,
+            client_ip: Some(client_ip.to_string()),
+            is_tls: listener_cfg.tls_passthrough,
+            sni,
+            protocol: ServiceStreamProtocol::RawTcp,
+            visited: vec![self.node_tag.clone()],
+            timestamp: now_ts,
+            origin_signature,
+            qos: rule.qos,
+        };
+
+        let mut mesh_stream = match tokio::time::timeout(
+            MESH_PROXY_TIMEOUT,
+            self.forwarder.open_service_stream_with_fallbacks(
+                &rule.next_peer,
+                &rule.fallback_peers,
+                stream_hdr,
+            ),
+        )
+        .await
+        {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => {
+                debug!(peer = %client_ip, service = %rule.service_tag, error = %e, "ingress L4 failed to open service stream");
+                return;
+            }
+            Err(_) => {
+                debug!(peer = %client_ip, service = %rule.service_tag, "ingress L4 open service stream timed out");
+                return;
+            }
+        };
+
+        let _ = tokio::io::copy_bidirectional(&mut tcp, &mut mesh_stream).await;
     }
 
     async fn serve_h3_endpoint(
@@ -5726,7 +5904,10 @@ mod tests {
                 http3: false,
                 tls12: None,
                 tls13: None,
-            })
+                l4_tcp: false,
+    tls_passthrough: false,
+    default_service: None,
+})
             .await
             .unwrap();
         let client = reqwest::Client::new();
@@ -5872,7 +6053,10 @@ mod tests {
                 http3: false,
                 tls12: None,
                 tls13: None,
-            })
+                l4_tcp: false,
+    tls_passthrough: false,
+    default_service: None,
+})
             .await
             .unwrap();
 
@@ -6061,7 +6245,10 @@ mod tests {
                 http3: false,
                 tls12: None,
                 tls13: None,
-            })
+                l4_tcp: false,
+    tls_passthrough: false,
+    default_service: None,
+})
             .await
             .unwrap();
 
@@ -7085,7 +7272,8 @@ mod tests {
                 timeout_ms: 5000,
                 intercept_errors: Some(false),
                 local_health_check: None,
-            },
+                proxy_protocol_v2: None,
+},
         );
         services.insert(
             "svc-intercept".to_string(),
@@ -7100,7 +7288,8 @@ mod tests {
                 timeout_ms: 5000,
                 intercept_errors: Some(true),
                 local_health_check: None,
-            },
+                proxy_protocol_v2: None,
+},
         );
         let egress = crate::egress::EgressHandler::new(
             "node-ray",
@@ -7475,7 +7664,8 @@ mod tests {
                 timeout_ms: 5000,
                 intercept_errors: Some(false),
                 local_health_check: None,
-            },
+                proxy_protocol_v2: None,
+},
         );
         let egress = crate::egress::EgressHandler::new(
             "ing-h3",
@@ -7558,7 +7748,10 @@ mod tests {
                 http3: true,
                 tls12: None,
                 tls13: None,
-            })
+                l4_tcp: false,
+    tls_passthrough: false,
+    default_service: None,
+})
             .await
             .unwrap();
 
@@ -7806,7 +7999,8 @@ mod tests {
                 timeout_ms: 5000,
                 intercept_errors: Some(false),
                 local_health_check: None,
-            },
+                proxy_protocol_v2: None,
+},
         );
         let egress = crate::egress::EgressHandler::new(
             "ing-h3-fp",
@@ -7872,7 +8066,10 @@ mod tests {
                 http3: true,
                 tls12: None,
                 tls13: None,
-            })
+                l4_tcp: false,
+    tls_passthrough: false,
+    default_service: None,
+})
             .await
             .unwrap();
 
@@ -7969,5 +8166,235 @@ mod tests {
         assert!(is_local_mesh_peer("LOCAL", "edge-1"));
         assert!(is_local_mesh_peer("edge-1", "edge-1"));
         assert!(!is_local_mesh_peer("relay-1", "edge-1"));
+    }
+
+    #[tokio::test]
+    async fn l4_raw_tcp_and_proxy_protocol_v2_and_sni_passthrough() {
+        use crate::egress::EgressHandler;
+        use exposure_core::config::{
+            BackendProtocol, EgressConfig, EgressServiceConfig, IngressRule, LoggerConfig,
+            NodeRoles, RelayConfig, RuleMatch,
+        };
+        use exposure_link::LinkManager;
+        use std::collections::BTreeMap;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "exp-l4-test-{}",
+            Uuid::new_v4().simple()
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+
+        // 1. Start a local TCP echo backend
+        let backend_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend_addr = backend_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = backend_listener.accept().await else { break };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 512];
+                    if let Ok(n) = sock.read(&mut buf).await {
+                        if n > 0 {
+                            let _ = sock.write_all(&buf[..n]).await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let kp = NodeKeyPair::generate();
+        let mut log_cfg = LoggerConfig::default();
+        log_cfg.segment.dir = tmp_dir.to_string_lossy().to_string();
+        let logger = NodeLogger::new("l4-node", log_cfg).unwrap();
+
+        let mut services = BTreeMap::new();
+        services.insert(
+            "ssh-svc".into(),
+            EgressServiceConfig {
+                backend: backend_addr.to_string(),
+                protocol: BackendProtocol::RawTcp,
+                tls: None,
+                ca_cert_path: None,
+                insecure_skip_verify: None,
+                allow_from: vec!["l4-node".into()],
+                allow_any_origin: Some(true),
+                timeout_ms: 5000,
+                intercept_errors: None,
+                local_health_check: None,
+                proxy_protocol_v2: Some(true),
+            },
+        );
+        services.insert(
+            "sni-svc".into(),
+            EgressServiceConfig {
+                backend: backend_addr.to_string(),
+                protocol: BackendProtocol::RawTcp,
+                tls: None,
+                ca_cert_path: None,
+                insecure_skip_verify: None,
+                allow_from: vec!["l4-node".into()],
+                allow_any_origin: Some(true),
+                timeout_ms: 5000,
+                intercept_errors: None,
+                local_health_check: None,
+                proxy_protocol_v2: Some(false),
+            },
+        );
+        let egress = Arc::new(EgressHandler::new(
+            "l4-node",
+            EgressConfig {
+                services,
+                ..Default::default()
+            },
+            vec![],
+            Arc::clone(&logger),
+        ));
+        let link_mgr = LinkManager::new(
+            "l4-node",
+            kp.clone(),
+            false,
+            vec![],
+            Default::default(),
+        );
+        let roles = NodeRoles {
+            ingress: true,
+            relay: false,
+            egress: true,
+            maintainer: false,
+        };
+        let (forwarder, _special_rx) = Forwarder::new(
+            "l4-node",
+            roles,
+            RelayConfig::default(),
+            Arc::clone(&link_mgr),
+            Arc::clone(&egress),
+            Arc::clone(&logger),
+        );
+        let cert_resolver = DynamicCertResolver::new();
+
+        let ing_cfg = IngressConfig {
+            listeners: vec![],
+            rules: vec![
+                IngressRule {
+                    r#match: RuleMatch {
+                        host: Some("*".into()),
+                        ..Default::default()
+                    },
+                    service_tag: "ssh-svc".into(),
+                    next_peer: "l4-node".into(),
+                    fallback_peers: vec![],
+                    guard: None,
+                    bucket: None,
+                    antibot: None,
+                    waf: None,
+                    qos: Default::default(),
+                    cache: None,
+                    name: None,
+                    intercept_errors: None,
+                    js_fp_beacon: None,
+                },
+                IngressRule {
+                    r#match: RuleMatch {
+                        host: Some("db.internal.local".into()),
+                        ..Default::default()
+                    },
+                    service_tag: "sni-svc".into(),
+                    next_peer: "l4-node".into(),
+                    fallback_peers: vec![],
+                    guard: None,
+                    bucket: None,
+                    antibot: None,
+                    waf: None,
+                    qos: Default::default(),
+                    cache: None,
+                    name: None,
+                    intercept_errors: None,
+                    js_fp_beacon: None,
+                },
+            ],
+            ..Default::default()
+        };
+
+        let ingress = Arc::new(IngressServer::new(
+            "l4-node",
+            kp,
+            ing_cfg,
+            16,
+            Arc::clone(&forwarder),
+            cert_resolver,
+            logger,
+        ));
+
+        // Test A: Raw TCP + PROXY Protocol v2
+        let raw_bound = ingress
+            .start_listener(IngressListener {
+                listen_addr: "127.0.0.1:0".into(),
+                l4_tcp: true,
+                tls_passthrough: false,
+                default_service: Some("ssh-svc".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let mut c1 = TcpStream::connect(raw_bound).await.unwrap();
+        c1.write_all(b"SSH-2.0-Test").await.unwrap();
+        let mut resp1 = [0u8; 64];
+        let n1 = c1.read(&mut resp1).await.unwrap();
+        assert_eq!(&resp1[..12], b"\r\n\r\n\0\r\nQUIT\n");
+        assert_eq!(resp1[12], 0x21); // v2 PROXY
+        assert_eq!(resp1[13], 0x11); // IPv4 TCP
+        assert_eq!(&resp1[16..20], &[127, 0, 0, 1]);
+        assert_eq!(&resp1[28..n1], b"SSH-2.0-Test");
+
+        // Test B: TLS SNI Passthrough (raw ClientHello with SNI = db.internal.local forwarded intact)
+        let sni_bound = ingress
+            .start_listener(IngressListener {
+                listen_addr: "127.0.0.1:0".into(),
+                l4_tcp: true,
+                tls_passthrough: true,
+                default_service: None,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let host = b"db.internal.local";
+        let mut sni_ext = Vec::new();
+        let list_len = (1 + 2 + host.len()) as u16;
+        sni_ext.extend_from_slice(&0x0000u16.to_be_bytes());
+        sni_ext.extend_from_slice(&(list_len + 2).to_be_bytes());
+        sni_ext.extend_from_slice(&list_len.to_be_bytes());
+        sni_ext.push(0x00); // host_name
+        sni_ext.extend_from_slice(&(host.len() as u16).to_be_bytes());
+        sni_ext.extend_from_slice(host);
+
+        let mut body = Vec::new();
+        body.extend_from_slice(&[0x03, 0x03]); // TLS 1.2 legacy version
+        body.extend_from_slice(&[0xAA; 32]); // random
+        body.push(0); // session_id len
+        body.extend_from_slice(&2u16.to_be_bytes());
+        body.extend_from_slice(&[0x13, 0x01]); // TLS_AES_128_GCM_SHA256
+        body.extend_from_slice(&[0x01, 0x00]); // compression
+        body.extend_from_slice(&(sni_ext.len() as u16).to_be_bytes());
+        body.extend_from_slice(&sni_ext);
+
+        let mut hs = vec![0x01]; // ClientHello
+        let bl = body.len();
+        hs.extend_from_slice(&[((bl >> 16) & 0xff) as u8, ((bl >> 8) & 0xff) as u8, (bl & 0xff) as u8]);
+        hs.extend_from_slice(&body);
+
+        let mut record = vec![0x16, 0x03, 0x01];
+        record.extend_from_slice(&(hs.len() as u16).to_be_bytes());
+        record.extend_from_slice(&hs);
+
+        let mut c2 = TcpStream::connect(sni_bound).await.unwrap();
+        c2.write_all(&record).await.unwrap();
+        let mut resp2 = vec![0u8; record.len()];
+        c2.read_exact(&mut resp2).await.unwrap();
+        assert_eq!(resp2, record);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

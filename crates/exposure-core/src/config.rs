@@ -1170,7 +1170,7 @@ pub struct TlsCertEntry {
     pub key_path: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct IngressListener {
     pub listen_addr: String,
     #[serde(default)]
@@ -1187,6 +1187,15 @@ pub struct IngressListener {
     /// Enable TLS 1.3 on this listener when `tls: true` (defaults to `true`, supporting `X25519MLKEM768`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls13: Option<bool>,
+    /// Layer 4 raw TCP forwarding mode (skips HTTP parsing and TLS termination).
+    #[serde(default)]
+    pub l4_tcp: bool,
+    /// When `l4_tcp: true`, peek TLS ClientHello SNI without decrypting and route by `IngressRule.host`.
+    #[serde(default)]
+    pub tls_passthrough: bool,
+    /// Optional default `service_tag` for `l4_tcp: true` listeners when not routing by SNI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_service: Option<String>,
 }
 
 impl IngressListener {
@@ -1434,6 +1443,7 @@ pub enum BackendProtocol {
     Http1,
     H2,
     Auto,
+    RawTcp,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1479,9 +1489,15 @@ pub struct EgressServiceConfig {
     pub intercept_errors: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_health_check: Option<LocalHealthCheckConfig>,
+    /// Prepend a HAProxy PROXY Protocol v2 header on `RawTcp` backend connections to pass the real client IP.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_protocol_v2: Option<bool>,
 }
 
 impl EgressServiceConfig {
+    pub fn effective_proxy_protocol_v2(&self) -> bool {
+        self.proxy_protocol_v2.unwrap_or(false)
+    }
     pub fn effective_tls(&self) -> bool {
         self.tls.unwrap_or(false)
     }

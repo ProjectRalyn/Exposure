@@ -1312,7 +1312,8 @@ fn expand_declarative_services(
                     timeout_ms: svc.egress.timeout_ms,
                     intercept_errors: svc.egress.intercept_errors,
                     local_health_check: svc.egress.local_health_check.clone(),
-                },
+                    proxy_protocol_v2: None,
+},
             );
         }
 
@@ -3029,7 +3030,8 @@ mod tests {
                 timeout_ms: 5000,
                 intercept_errors: None,
                 local_health_check: None,
-            },
+                proxy_protocol_v2: None,
+},
         );
         topo.nodes.insert(
             "egress-1".into(),

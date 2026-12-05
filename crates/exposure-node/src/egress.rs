@@ -12,7 +12,7 @@ use chrono::Utc;
 use dashmap::DashMap;
 use exposure_core::config::{BackendProtocol, EgressConfig, EgressServiceConfig, TrustedOrigin};
 use exposure_core::crypto::verify_signature_b64;
-use exposure_core::protocol::ServiceStreamHeader;
+use exposure_core::protocol::{ServiceStreamHeader, ServiceStreamProtocol};
 use exposure_core::{ExposureError, Result};
 use http::header::{HeaderName, HeaderValue};
 use http::{HeaderMap, Request, Response, StatusCode, header};
@@ -78,6 +78,7 @@ impl BackendPoolKey {
             BackendProtocol::Auto => 0,
             BackendProtocol::Http1 => 1,
             BackendProtocol::H2 => 2,
+            BackendProtocol::RawTcp => 3,
         };
         Self {
             backend: svc.backend.clone(),
@@ -973,6 +974,12 @@ impl EgressHandler {
         };
         let backend_tls = svc.effective_tls();
         let offer_h2 = svc.protocol != BackendProtocol::Http1;
+        if svc.protocol == BackendProtocol::RawTcp {
+            return tokio::time::timeout(timeout, self.connect_backend(&svc.backend))
+                .await
+                .map(|r| r.is_ok())
+                .unwrap_or(false);
+        }
         let fut = async {
             let tcp = self.connect_backend(&svc.backend).await.ok()?;
             if backend_tls {
@@ -1086,6 +1093,55 @@ impl EgressHandler {
     }
 
     /// Handle an incoming L7 service stream (from remote Yamux OR local duplex pipe).
+    async fn proxy_raw_tcp_stream<S>(
+        self: &Arc<Self>,
+        mut stream: S,
+        svc: &EgressServiceConfig,
+        header: &ServiceStreamHeader,
+    ) -> Result<()>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        use tokio::io::AsyncWriteExt;
+
+        let connect_timeout = Duration::from_millis(svc.timeout_ms.max(1000));
+        let mut backend = match tokio::time::timeout(
+            connect_timeout,
+            self.connect_backend(&svc.backend),
+        )
+        .await
+        {
+            Ok(Ok(tcp)) => tcp,
+            Ok(Err(e)) => {
+                let msg = format!("egress {} raw-tcp connect {} failed: {e}", self.node_tag, svc.backend);
+                warn!("{msg}");
+                self.record_stream_rejection(header, 502, "upstream_error", msg.clone())
+                    .await;
+                return Err(ExposureError::Link(msg));
+            }
+            Err(_) => {
+                let msg = format!("egress {} raw-tcp connect {} timed out", self.node_tag, svc.backend);
+                warn!("{msg}");
+                self.record_stream_rejection(header, 504, "upstream_error", msg.clone())
+                    .await;
+                return Err(ExposureError::Link(msg));
+            }
+        };
+
+        if svc.effective_proxy_protocol_v2() {
+            let ppv2 = encode_proxy_protocol_v2(
+                header.client_ip.as_deref(),
+                backend.peer_addr().ok(),
+            );
+            backend.write_all(&ppv2).await.map_err(|e| {
+                ExposureError::Link(format!("write PROXY protocol v2 header: {e}"))
+            })?;
+        }
+
+        let _ = tokio::io::copy_bidirectional(&mut stream, &mut backend).await;
+        Ok(())
+    }
+
     pub async fn handle_stream<S>(
         self: &Arc<Self>,
         header: ServiceStreamHeader,
@@ -1146,6 +1202,12 @@ impl EgressHandler {
                     .await;
                 return Err(e);
             }
+        }
+
+        if header.protocol == ServiceStreamProtocol::RawTcp
+            || svc.protocol == BackendProtocol::RawTcp
+        {
+            return self.proxy_raw_tcp_stream(stream, &svc, &header).await;
         }
 
         let this = Arc::clone(self);
@@ -2257,6 +2319,55 @@ impl EgressHandler {
     }
 }
 
+/// Encodes a HAProxy PROXY Protocol v2 binary header carrying the client IP address.
+/// Falls back to a `LOCAL` command header (16 bytes) when no valid client IP is present.
+pub fn encode_proxy_protocol_v2(
+    client_ip: Option<&str>,
+    backend_addr: Option<SocketAddr>,
+) -> Vec<u8> {
+    const SIG: [u8; 12] = [
+        0x0D, 0x0A, 0x0D, 0x0A, 0x00, 0x0D, 0x0A, 0x51, 0x55, 0x49, 0x54, 0x0A,
+    ];
+    let parsed_client = client_ip.and_then(|s| s.parse::<std::net::IpAddr>().ok());
+    let mut out = Vec::with_capacity(52);
+    out.extend_from_slice(&SIG);
+
+    match parsed_client {
+        Some(std::net::IpAddr::V4(src)) => {
+            let (dst, dst_port) = match backend_addr {
+                Some(SocketAddr::V4(d)) => (*d.ip(), d.port()),
+                _ => (std::net::Ipv4Addr::LOCALHOST, 0),
+            };
+            out.push(0x21); // v2 + PROXY
+            out.push(0x11); // AF_INET + STREAM (TCP)
+            out.extend_from_slice(&12u16.to_be_bytes());
+            out.extend_from_slice(&src.octets());
+            out.extend_from_slice(&dst.octets());
+            out.extend_from_slice(&0u16.to_be_bytes());
+            out.extend_from_slice(&dst_port.to_be_bytes());
+        }
+        Some(std::net::IpAddr::V6(src)) => {
+            let (dst, dst_port) = match backend_addr {
+                Some(SocketAddr::V6(d)) => (*d.ip(), d.port()),
+                _ => (std::net::Ipv6Addr::LOCALHOST, 0),
+            };
+            out.push(0x21); // v2 + PROXY
+            out.push(0x21); // AF_INET6 + STREAM (TCP)
+            out.extend_from_slice(&36u16.to_be_bytes());
+            out.extend_from_slice(&src.octets());
+            out.extend_from_slice(&dst.octets());
+            out.extend_from_slice(&0u16.to_be_bytes());
+            out.extend_from_slice(&dst_port.to_be_bytes());
+        }
+        None => {
+            out.push(0x20); // v2 + LOCAL
+            out.push(0x00); // UNSPEC
+            out.extend_from_slice(&0u16.to_be_bytes());
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 async fn forward_http_stream<S, B>(
     stream: S,
@@ -2773,7 +2884,8 @@ mod tests {
                 timeout_ms: 5000,
                 local_health_check: None,
                 intercept_errors: Some(false),
-            },
+                proxy_protocol_v2: None,
+},
         );
         let dir = std::env::temp_dir().join(format!("exp-eg-pool-{}", uuid::Uuid::new_v4()));
         let logger = NodeLogger::new(

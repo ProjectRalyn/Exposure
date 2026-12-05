@@ -262,7 +262,8 @@ async fn e2e_mesh_h2_guard_control_and_maintainer() {
             timeout_ms: 5000,
             intercept_errors: Some(false),
             local_health_check: None,
-        },
+            proxy_protocol_v2: None,
+},
     );
     let egress_cfg = NodeConfig {
         node_tag: "egress-1".into(),
@@ -364,7 +365,8 @@ async fn e2e_mesh_h2_guard_control_and_maintainer() {
                 interval_secs: 10,
                 timeout_ms: 1000,
                 http_path: None,
-            }),
+                proxy_protocol_v2: None,
+}),
         },
     );
 
@@ -418,7 +420,10 @@ async fn e2e_mesh_h2_guard_control_and_maintainer() {
                 http3: false,
                 tls12: None,
                 tls13: None,
-            }],
+                l4_tcp: false,
+    tls_passthrough: false,
+    default_service: None,
+}],
             rules: vec![
                 IngressRule {
                     name: Some("remote".into()),
@@ -1499,7 +1504,8 @@ async fn e2e_bandwidth_congestion_degraded_offload_and_control_qos() {
             timeout_ms: 5000,
             intercept_errors: Some(false),
             local_health_check: None,
-        },
+            proxy_protocol_v2: None,
+},
     );
     let eg_rt = NodeRuntime::new(
         NodeConfig {
@@ -1708,7 +1714,10 @@ async fn e2e_bandwidth_congestion_degraded_offload_and_control_qos() {
                     http3: false,
                     tls12: None,
                     tls13: None,
-                }],
+                    l4_tcp: false,
+    tls_passthrough: false,
+    default_service: None,
+}],
                 rules: vec![IngressRule {
                     name: Some("qos-route".into()),
                     r#match: RuleMatch {
@@ -1909,7 +1918,8 @@ async fn e2e_h1_to_h2_mesh_reuse_and_local_sni_isolation() {
             timeout_ms: 5000,
             local_health_check: None,
             intercept_errors: Some(false),
-        },
+            proxy_protocol_v2: None,
+},
     );
 
     let cfg = NodeConfig {
@@ -1938,7 +1948,10 @@ async fn e2e_h1_to_h2_mesh_reuse_and_local_sni_isolation() {
                 http3: false,
                 tls12: None,
                 tls13: None,
-            }],
+                l4_tcp: false,
+    tls_passthrough: false,
+    default_service: None,
+}],
             rules: vec![IngressRule {
                 name: Some("r1".into()),
                 r#match: RuleMatch {
