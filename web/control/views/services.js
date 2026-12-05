@@ -503,7 +503,7 @@ export function createServicesView({ store, navigate }) {
             </label>
             <label><span>Paranoia Level</span>
               <select id="sd-iw-pl">
-                ${[1, 2, 3, 4].map((pl) => `<option value="${pl}" ${(draft.inline_waf?.paranoia_level ?? 1) === pl ? "selected" : ""}>PL${pl}</option>`).join("")}
+                ${[1, 2, 3, 4].map((pl) => `<option value="${pl}" ${(draft.inline_waf?.crs_paranoia_level ?? 1) === pl ? "selected" : ""}>PL${pl}</option>`).join("")}
               </select>
             </label>
           </div>
@@ -770,7 +770,7 @@ export function createServicesView({ store, navigate }) {
     el("sd-waf")?.addEventListener("change", (ev) => {
       if (ev.target.value === "__inline__") {
         draft.waf = null;
-        draft.inline_waf = draft.inline_waf || { mode: "block", paranoia_level: 1, anomaly_threshold: 5, exempt_paths: [] };
+        draft.inline_waf = draft.inline_waf || { mode: "block", crs_paranoia_level: 1, inspect_headers: true, inspect_body: true, exempt_paths: [] };
       } else {
         draft.inline_waf = null;
         draft.waf = ev.target.value || null;
@@ -781,7 +781,7 @@ export function createServicesView({ store, navigate }) {
       if (draft.inline_waf) draft.inline_waf.mode = ev.target.value;
     });
     el("sd-iw-pl")?.addEventListener("change", (ev) => {
-      if (draft.inline_waf) draft.inline_waf.paranoia_level = parseNum(ev.target.value, 1, 1, 4);
+      if (draft.inline_waf) draft.inline_waf.crs_paranoia_level = parseNum(ev.target.value, 1, 1, 4);
     });
     el("sd-iw-exempt")?.addEventListener("input", (ev) => {
       if (draft.inline_waf) draft.inline_waf.exempt_paths = parseCsv(ev.target.value);
@@ -857,7 +857,7 @@ export function createServicesView({ store, navigate }) {
           const v = sel.value;
           if (!v) { pr.waf = null; pr.inline_waf = null; }
           else if (v.startsWith("tpl:")) { pr.waf = v.slice(4); pr.inline_waf = null; }
-          else { pr.waf = null; pr.inline_waf = { mode: v, paranoia_level: 1, anomaly_threshold: 5, exempt_paths: [] }; }
+          else { pr.waf = null; pr.inline_waf = { mode: v, crs_paranoia_level: 1, inspect_headers: true, inspect_body: true, exempt_paths: [] }; }
         });
       });
       box.querySelectorAll("[data-pr-ab]").forEach((sel) => {

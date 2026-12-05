@@ -922,7 +922,7 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
         const existing = svc.path_rules.find((pr) => pr.url_prefix === cleanPath);
         if (existing) {
           existing.waf = null;
-          existing.inline_waf = { mode: "off", paranoia_level: 1, anomaly_threshold: 5, exempt_paths: [] };
+          existing.inline_waf = { mode: "off", crs_paranoia_level: 1, inspect_headers: true, inspect_body: true, exempt_paths: [] };
         } else {
           svc.path_rules.push({
             url_prefix: cleanPath,
@@ -931,7 +931,7 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
             waf: null,
             inline_bucket: null,
             inline_antibot: null,
-            inline_waf: { mode: "off", paranoia_level: 1, anomaly_threshold: 5, exempt_paths: [] },
+            inline_waf: { mode: "off", crs_paranoia_level: 1, inspect_headers: true, inspect_body: true, exempt_paths: [] },
             source_cidrs: [],
           });
         }

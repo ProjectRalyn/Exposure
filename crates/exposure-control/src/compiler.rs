@@ -1423,7 +1423,7 @@ fn expand_declarative_services(
                 let mut svc_eff_bucket = eff_bucket.clone();
                 if ov.and_then(|o| o.bucket.as_ref()).is_none() {
                     if let Some(ib) = svc.inline_bucket.clone() {
-                        let key = format!("__inline:svc:{svc_name}");
+                        let key = format!("__inline-svc-{svc_name}");
                         ig_spec.ingress.rate_limit_buckets.insert(key.clone(), ib);
                         svc_eff_bucket = Some(key);
                     }
@@ -1431,7 +1431,7 @@ fn expand_declarative_services(
                 let mut svc_eff_antibot = eff_antibot.clone();
                 if ov.and_then(|o| o.antibot.as_ref()).is_none() {
                     if let Some(ia) = svc.inline_antibot.clone() {
-                        let key = format!("__inline:svc:{svc_name}");
+                        let key = format!("__inline-svc-{svc_name}");
                         ig_spec.ingress.antibot_sets.insert(key.clone(), ia);
                         svc_eff_antibot = Some(key);
                     }
@@ -1439,7 +1439,7 @@ fn expand_declarative_services(
                 let mut svc_eff_waf = eff_waf.clone();
                 if ov.and_then(|o| o.waf.as_ref()).is_none() {
                     if let Some(iw) = svc.inline_waf.clone() {
-                        let key = format!("__inline:svc:{svc_name}");
+                        let key = format!("__inline-svc-{svc_name}");
                         ig_spec.ingress.waf_sets.insert(key.clone(), iw);
                         svc_eff_waf = Some(key);
                     }
@@ -1456,21 +1456,21 @@ fn expand_declarative_services(
 
                 for (pi, pr) in sorted_paths {
                     let pr_bucket = if let Some(ib) = pr.inline_bucket.clone() {
-                        let key = format!("__inline:svc:{svc_name}:p{pi}");
+                        let key = format!("__inline-svc-{svc_name}-p{pi}");
                         ig_spec.ingress.rate_limit_buckets.insert(key.clone(), ib);
                         Some(key)
                     } else {
                         pr.bucket.clone().or_else(|| svc_eff_bucket.clone())
                     };
                     let pr_antibot = if let Some(ia) = pr.inline_antibot.clone() {
-                        let key = format!("__inline:svc:{svc_name}:p{pi}");
+                        let key = format!("__inline-svc-{svc_name}-p{pi}");
                         ig_spec.ingress.antibot_sets.insert(key.clone(), ia);
                         Some(key)
                     } else {
                         pr.antibot.clone().or_else(|| svc_eff_antibot.clone())
                     };
                     let pr_waf = if let Some(iw) = pr.inline_waf.clone() {
-                        let key = format!("__inline:svc:{svc_name}:p{pi}");
+                        let key = format!("__inline-svc-{svc_name}-p{pi}");
                         ig_spec.ingress.waf_sets.insert(key.clone(), iw);
                         Some(key)
                     } else {
