@@ -701,12 +701,15 @@ pub struct NodeLogger {
     flush_notify: Arc<Notify>,
     dirty: AtomicBool,
     last_checkpoint_at: StdMutex<Option<Instant>>,
+    hmac_cache: DashMap<String, String>,
+    telemetry_silent: AtomicBool,
 }
 
 impl NodeLogger {
     pub fn new(node_tag: impl Into<String>, cfg: LoggerConfig) -> Result<Arc<Self>> {
         let tag = node_tag.into();
         let cfg = ensure_strong_hmac_key(cfg);
+        let is_silent = cfg.sample_rate <= 0.0 && !cfg.protection.access_log_stdout;
         let writer = SegmentWriter::new(cfg.segment.clone(), &tag)?;
         let dos_guard = Arc::new(LogDoSGuard::new(&cfg.protection));
 
@@ -764,6 +767,8 @@ impl NodeLogger {
             flush_notify: Arc::new(Notify::new()),
             dirty: AtomicBool::new(false),
             last_checkpoint_at: StdMutex::new(None),
+            hmac_cache: DashMap::new(),
+            telemetry_silent: AtomicBool::new(is_silent),
         }))
     }
 
@@ -817,11 +822,34 @@ impl NodeLogger {
         .await
         .map_err(|e| exposure_core::ExposureError::Storage(format!("logger update join: {e}")))??;
 
+        self.telemetry_silent.store(
+            new_cfg.sample_rate <= 0.0 && !new_cfg.protection.access_log_stdout,
+            Ordering::Relaxed,
+        );
+        self.hmac_cache.clear();
         *self.cfg.write().await = Arc::new(new_cfg);
         Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
+
+    #[inline]
+    pub fn is_telemetry_silent(&self) -> bool {
+        self.telemetry_silent.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    fn cached_hmac_ip(&self, hmac_key: &str, canon_ip: &str) -> String {
+        if let Some(v) = self.hmac_cache.get(canon_ip) {
+            return v.value().clone();
+        }
+        let tag = hmac_ip(hmac_key, canon_ip);
+        if self.hmac_cache.len() < 16_384 {
+            self.hmac_cache.insert(canon_ip.to_string(), tag.clone());
+        }
+        tag
+    }
+
     pub async fn record_session(
         &self,
         role: &str,
@@ -882,7 +910,7 @@ impl NodeLogger {
         let now = Utc::now();
         let now_ms = now.timestamp_millis();
         let canon_ip = canonical_ip_str(client_ip);
-        let ip_tag = hmac_ip(&cfg.hmac_key, &canon_ip);
+        let ip_tag = self.cached_hmac_ip(&cfg.hmac_key, &canon_ip);
         let priority = LogPriority::classify(status, rate_limited, meta.action);
 
         let clean_device = device_type
@@ -1415,7 +1443,7 @@ impl NodeLogger {
         let cfg = Arc::clone(&*self.cfg.read().await);
         let now_ts = Utc::now().timestamp();
         let canon_ip = canonical_ip_str(client_ip);
-        let ip_tag = hmac_ip(&cfg.hmac_key, &canon_ip);
+        let ip_tag = self.cached_hmac_ip(&cfg.hmac_key, &canon_ip);
         let prefix = ip_subnet_label(&canon_ip);
         let id = format!("{ip_tag}:{fp_hash}");
 

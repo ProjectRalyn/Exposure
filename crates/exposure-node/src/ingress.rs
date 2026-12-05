@@ -37,7 +37,6 @@ use tokio::sync::{Mutex, OwnedSemaphorePermit, RwLock, Semaphore};
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 use tracing::{debug, info, warn};
-use uuid::Uuid;
 
 use crate::abuseipdb::{AbuseIpDbClient, AbuseReportFacts, ReportOutcome};
 use crate::ban::{AutoBanManager, OffenseContext, OffenseKind};
@@ -295,6 +294,17 @@ struct MeshPoolKey {
     next_peer: String,
     service_tag: String,
     qos_class: u8,
+    shard: u8,
+}
+
+const MESH_H2_POOL_SHARDS: u64 = 4;
+static MESH_SHARD_SEQ: AtomicU64 = AtomicU64::new(0);
+static RAY_ID_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+fn fast_ray_id() -> String {
+    let seq = RAY_ID_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("{seq:016x}")
 }
 
 /// Method + path of the request that triggered an offense.
@@ -1951,7 +1961,7 @@ impl IngressServer {
         let start = Instant::now();
         let bench_trace = req.headers().contains_key(exposure_core::bench_timing::BENCH_TRACE_HEADER);
         let mut bench_timer = exposure_core::bench_timing::StageTimer::new(bench_trace);
-        let ray_id: String = Uuid::new_v4().simple().to_string()[..16].to_string();
+        let ray_id: String = fast_ray_id();
 
         // Reject requests where HTTP Host header and URI :authority disagree (prevents vhost confusion)
         let host = match extract_and_validate_host(&req, auth_sni) {
@@ -4085,6 +4095,7 @@ impl IngressServer {
             next_peer: rule.next_peer.clone(),
             service_tag: rule.service_tag.clone(),
             qos_class: rule.qos as u8,
+            shard: (MESH_SHARD_SEQ.fetch_add(1, Ordering::Relaxed) % MESH_H2_POOL_SHARDS) as u8,
         };
 
         let mut req_opt = Some(req);
@@ -4752,6 +4763,16 @@ impl IngressServer {
                     w_rule_id,
                     w_category,
                 ));
+                if self.logger.is_telemetry_silent() && logged_err.is_none() {
+                    if bench_timer.enabled {
+                        bench_timer.data.resp_post_us = bench_timer.step_us();
+                        let b = bench_timer.finish();
+                        if let Ok(hv) = HeaderValue::from_str(&b.to_server_timing()) {
+                            resp.headers_mut().insert(exposure_core::bench_timing::SERVER_TIMING_HEADER, hv);
+                        }
+                    }
+                    return resp;
+                }
                 let (resp_parts, resp_body) = resp.into_parts();
                 let logged_body = LoggedResponseBody::wrap(
                     resp_body,

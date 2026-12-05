@@ -42,7 +42,7 @@ const ERROR_SNIPPET_MAX_BYTES: usize = 4096;
 const ERROR_SNIPPET_READ_TIMEOUT: Duration = Duration::from_millis(500);
 const ERROR_SUMMARY_MAX_CHARS: usize = 240;
 const BACKEND_POOL_IDLE_TTL: Duration = Duration::from_secs(60);
-const BACKEND_H1_POOL_MAX_IDLE: usize = 64;
+const BACKEND_H1_POOL_MAX_IDLE: usize = 512;
 /// How long a backend hostname resolution is reused before re-resolving.
 const BACKEND_DNS_TTL: Duration = Duration::from_secs(60);
 
@@ -175,9 +175,6 @@ fn push_h1_pool_raw(
         .or_insert_with(|| Arc::new(std::sync::Mutex::new(Vec::new())))
         .clone();
     let mut guard = bucket.lock().unwrap_or_else(|e| e.into_inner());
-    guard.retain(|item| {
-        !item.sender.is_closed() && item.last_used.elapsed() < BACKEND_POOL_IDLE_TTL
-    });
     if guard.len() < BACKEND_H1_POOL_MAX_IDLE {
         guard.push(PooledH1Sender {
             sender,
@@ -1701,6 +1698,9 @@ impl EgressHandler {
                     },
                     upstream_proto,
                 ));
+                if self.logger.is_telemetry_silent() && logged_err.is_none() {
+                    return final_resp;
+                }
                 let (resp_parts, resp_body) = final_resp.into_parts();
                 let logged_body = LoggedResponseBody::wrap(
                     resp_body,
