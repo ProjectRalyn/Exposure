@@ -10,7 +10,7 @@ This document describes the architecture, wire protocols, security model, and su
 
 Exposure is built to publish internal and NAT-bound services across untrusted networks without requiring public IPs on origin servers, while keeping configuration declarative and verifiable:
 
-1. **Zero-Trust Mesh Links**: Every inter-node connection is encrypted (`Noise_XX_25519_ChaChaPoly_BLAKE2s`) and mutually authenticated via Ed25519 identities.
+1. **Zero-Trust Mesh Links**: Every inter-node connection is encrypted (hybrid post-quantum **ML-KEM-768 + `Noise_XXpsk0_25519_ChaChaPoly_BLAKE2s`**) and mutually authenticated via ML-DSA-65 identities.
 2. **Composable Node Roles**: A single `exposure` binary can act as any combination of **Ingress**, **Relay**, **Egress**, and **Maintainer** nodes.
 3. **NAT-Friendly Connectivity**: Nodes behind NAT or firewalls can establish persistent outbound tunnels to public Relays, while public nodes can connect on demand.
 4. **Declarative, Verified Topology**: A centralized **Control** plane compiles a single `TopologySpec` into per-node signed configuration bundles, catching routing loops, unreachable nodes, and missing ACLs before deployment.
@@ -27,7 +27,7 @@ Exposure separates the **Data Plane** (Nodes) from the **Control Plane** (Contro
                         ┌───────────────────────────────┐
                         │         Control Plane         │
                         │  • Topology Compiler          │
-                        │  • Ed25519 Bundle Signing     │
+                        │  • ML-DSA-65 Bundle Signing     │
                         │  • SQLite Store & Versioning  │
                         │  • Axum API & Web Admin UI    │
                         └───────────────┬───────────────┘
@@ -67,10 +67,10 @@ Exposure separates the **Data Plane** (Nodes) from the **Control Plane** (Contro
 All node-to-node and control-to-node communication runs over `exposure-link`, which stacks three layers over TCP (`TcpTransport`):
 
 1. **Encrypted Transport (`noise.rs`)**:
-   - Pattern: `Noise_XX_25519_ChaChaPoly_BLAKE2s` (via `snow`).
+   - Pattern: hybrid post-quantum **ML-KEM-768 + `Noise_XXpsk0_25519_ChaChaPoly_BLAKE2s`** (via `snow`).
    - Provides forward secrecy, confidentiality, integrity, and monotonic-nonce replay protection, framed in length-prefixed chunks up to 65,535 bytes (`MAX_NOISE_PAYLOAD = 65000`).
 2. **Identity Handshake (`handshake.rs`, `protocol.rs`)**:
-   - Immediately after Noise handshake completion, both sides exchange a `HelloFrame` containing `node_tag`, Ed25519 `public_key`, random `nonce`, `timestamp`, `is_control` flag, optional `bootstrap_proof`, and an Ed25519 signature over `"exposure-hello-v1:{node_tag}:{public_key}:{nonce}:{timestamp}:{is_control}"`.
+   - Immediately after Noise handshake completion, both sides exchange a `HelloFrame` containing `node_tag`, ML-DSA-65 `public_key`, random `nonce`, `timestamp`, `is_control` flag, optional `bootstrap_proof`, and an ML-DSA-65 signature over `"exposure-hello-v1:{node_tag}:{public_key}:{nonce}:{timestamp}:{is_control}"`.
    - The peer responds with `HelloAck` (`accepted`, `authenticated`, `bootstrap_pending`).
 3. **Stream Multiplexing (`mux.rs`)**:
    - Runs **Yamux** (`yamux::Connection`) over the encrypted `NoiseStream`.
@@ -113,9 +113,9 @@ Exposure uses two distinct routing mechanisms:
 ## 5. Security & Entry Guard
 
 ### Cryptographic Identity & Onboarding
-- **Node & Control Keys**: Ed25519 keypairs (`ed25519-dalek`) identify every Node and Control instance.
+- **Node & Control Keys**: ML-DSA-65 keypairs (`aws-lc-rs`, NIST FIPS 204) identify every Node and Control instance.
 - **5-Word Onboarding Passphrase**: `exposure init-node` generates a one-time 5-word passphrase (valid for 10 minutes). Control uses an HMAC `bootstrap_proof` derived from this passphrase to authenticate on first contact and deliver the signed `NodeConfig` + Control public key.
-- **Signed Config Bundles**: Control signs `SignedConfigBundle` payloads with its Ed25519 private key and embeds a monotonically increasing `config_sequence` to prevent downgrade or unauthorized config injection.
+- **Signed Config Bundles**: Control signs `SignedConfigBundle` payloads with its ML-DSA-65 private key and embeds a monotonically increasing `config_sequence` to prevent downgrade or unauthorized config injection.
 
 ### Ingress Entry Guard (`guard.rs`)
 Every incoming HTTP(S) request on Ingress passes through `GuardEngine`:
@@ -131,6 +131,11 @@ Every incoming HTTP(S) request on Ingress passes through `GuardEngine`:
    - `challenge`: Redirects suspicious clients to `/cdn-cgi/` to solve a **SHA-256 Proof-of-Work** puzzle (`pow_difficulty` leading zero bits on `SHA256("{token}:{nonce}")`).
 5. **Clearance Cookies**: Upon solving the PoW, Ingress issues an HMAC-SHA256 signed `exposure_clearance` cookie (`clearance_ttl_secs`, optionally bound to User-Agent via `bind_ua`).
 
+### OWASP CRS WAF, Reputation Cache & Edge HTTP Cache (`waf.rs`, `abuseipdb.rs`, `cache.rs`)
+- **OWASP CRS WAF (`waf.rs`)**: Compiles header, query, and request-body rules into precompiled `RegexSet` indexes so each incoming request narrows candidate rules in a single pass before exact matching and anomaly scoring. For `multipart/form-data` uploads, binary-chunk skipping rejects active script/markup extensions (such as `.svg`, `.html`, `.xml`, `.php`, `.jsp`, `.js`, `.sh`) even when paired with spoofed binary MIME types or NUL bytes.
+- **AbuseIPDB Reputation Cache (`abuseipdb.rs`)**: Caches IP reputation results (including negative/clean lookups) in a bounded local TTL store so repeat requests avoid external API round-trips.
+- **Edge HTTP Cache & Direct Local Fast Path (`cache.rs`)**: Serves cacheable `GET`/`HEAD` responses from an in-memory lock-free cache with stale-while-revalidate support. When a node runs both Ingress and Egress for a matched service, traffic takes a direct local fast path instead of looping through network Noise/Yamux framing.
+
 ---
 
 ## 6. Certificate Lifecycle & DNS Management (Maintainer)
@@ -142,7 +147,7 @@ Every incoming HTTP(S) request on Ingress passes through `GuardEngine`:
   - **Generic Webhook**
   - **Exec Hook** (external script/binary)
   - **`self-signed`** mode (via `rcgen`) for local testing and private meshes
-- **Declarative DNS A/AAAA Sync (`DnsSyncReq` / `DnsSyncResp`)**: Control computes desired IPv4/IPv6 sets from `domains[*].target_nodes` and `nodes[*].external_ips` and sends an Ed25519-signed, replay-protected `DnsSyncReq` (`POST /api/dns/sync`) to the primary Maintainer. Maintainer executes DNS changes solely with its own credentials and strictly refuses DNS record sync without a valid Control-signed command.
+- **Declarative DNS A/AAAA Sync (`DnsSyncReq` / `DnsSyncResp`)**: Control computes desired IPv4/IPv6 sets from `domains[*].target_nodes` and `nodes[*].external_ips` and sends an ML-DSA-65-signed, replay-protected `DnsSyncReq` (`POST /api/dns/sync`) to the primary Maintainer. Maintainer executes DNS changes solely with its own credentials and strictly refuses DNS record sync without a valid Control-signed command.
 - Stores certificates in `acme.storage_dir` and pushes updated certificate bundles to Ingress nodes over `SpecialFrame` streams.
 
 ---

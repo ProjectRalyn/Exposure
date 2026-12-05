@@ -10,7 +10,7 @@
 
 Exposure 旨在无需源站具备公网 IP 的前提下，在不可信网络中安全地发布内网或 NAT 后的服务，同时保持配置声明式且可验证：
 
-1. **零信任网格链路**：所有节点间连接均通过 `Noise_XX_25519_ChaChaPoly_BLAKE2s` 加密，并基于 Ed25519 身份进行双向认证。
+1. **零信任网格链路**：所有节点间连接均通过 混合后量子 **ML-KEM-768 + `Noise_XXpsk0_25519_ChaChaPoly_BLAKE2s`** 加密，并基于 ML-DSA-65 身份进行双向认证。
 2. **可组合节点角色**：单一 `exposure` 二进制文件可按需启用 **Ingress**、**Relay**、**Egress** 和 **Maintainer** 中的任意角色组合。
 3. **NAT 友好连接**：位于 NAT 或防火墙后的节点可主动向公网 Relay 建立持久化出站隧道，公网节点之间则可按需建立连接。
 4. **声明式且可校验的拓扑**：集中式 **Control** 控制面将单一 `TopologySpec` 编译为各节点的签名配置包，在部署前捕获路由环路、不可达节点与缺失的 ACL。
@@ -27,7 +27,7 @@ Exposure 将**数据面（Nodes）**与**控制面（Control）**分离，并通
                         ┌───────────────────────────────┐
                         │         Control 控制面        │
                         │  • 拓扑编译器                 │
-                        │  • Ed25519 配置包签名         │
+                        │  • ML-DSA-65 配置包签名         │
                         │  • SQLite 存储与版本回滚      │
                         │  • Axum API 与 Web 管理面板   │
                         └───────────────┬───────────────┘
@@ -67,10 +67,10 @@ Exposure 将**数据面（Nodes）**与**控制面（Control）**分离，并通
 所有节点间及控制面与节点间的通信均运行在 `exposure-link` 之上，在 TCP（`TcpTransport`）上叠加三层协议：
 
 1. **加密传输层（`noise.rs`）**：
-   - 采用 `Noise_XX_25519_ChaChaPoly_BLAKE2s` 模式（基于 `snow`）。
+   - 采用 混合后量子 **ML-KEM-768 + `Noise_XXpsk0_25519_ChaChaPoly_BLAKE2s`** 模式（基于 `snow`）。
    - 提供前向安全性、机密性、完整性及单调递增 Nonce 防重放保护，单帧最大载荷 `MAX_NOISE_PAYLOAD = 65000` 字节（帧上限 65,535 字节）。
 2. **身份握手层（`handshake.rs`、`protocol.rs`）**：
-   - Noise 握手完成后，双方立即交换 `HelloFrame`，包含 `node_tag`、Ed25519 `public_key`、随机 `nonce`、`timestamp`、`is_control` 标志、可选 `bootstrap_proof`，以及对 `"exposure-hello-v1:{node_tag}:{public_key}:{nonce}:{timestamp}:{is_control}"` 的 Ed25519 签名。
+   - Noise 握手完成后，双方立即交换 `HelloFrame`，包含 `node_tag`、ML-DSA-65 `public_key`、随机 `nonce`、`timestamp`、`is_control` 标志、可选 `bootstrap_proof`，以及对 `"exposure-hello-v1:{node_tag}:{public_key}:{nonce}:{timestamp}:{is_control}"` 的 ML-DSA-65 签名。
    - 对端校验后回复 `HelloAck`（`accepted`、`authenticated`、`bootstrap_pending`）。
 3. **流多路复用层（`mux.rs`）**：
    - 在加密 `NoiseStream` 之上运行 **Yamux**（`yamux::Connection`）。
@@ -113,9 +113,9 @@ Exposure 采用两套相互独立的路由机制：
 ## 5. 安全模型与 Entry Guard
 
 ### 密码学身份与引导接入
-- **节点与控制面密钥**：所有 Node 与 Control 实例均由 Ed25519 密钥对（`ed25519-dalek`）唯一标识。
+- **节点与控制面密钥**：所有 Node 与 Control 实例均由 ML-DSA-65 密钥对（`aws-lc-rs`，NIST FIPS 204）唯一标识。
 - **5 词引导口令**：`exposure init-node` 会生成有效期为 10 分钟的一次性 5 词引导口令。Control 在首次接入时使用由该口令派生的 HMAC `bootstrap_proof` 完成认证，并下发签名后的 `NodeConfig` 与 Control 公钥。
-- **签名配置包**：Control 使用 Ed25519 私钥签名 `SignedConfigBundle`，并附带单调递增的 `config_sequence` 以防止降级或未授权的配置注入。
+- **签名配置包**：Control 使用 ML-DSA-65 私钥签名 `SignedConfigBundle`，并附带单调递增的 `config_sequence` 以防止降级或未授权的配置注入。
 
 ### Ingress Entry Guard（`guard.rs`）
 Ingress 上的每个入站 HTTP(S) 请求都会经过 `GuardEngine` 处理：
@@ -131,6 +131,11 @@ Ingress 上的每个入站 HTTP(S) 请求都会经过 `GuardEngine` 处理：
    - `challenge`：将可疑请求重定向至 `/cdn-cgi/`，要求客户端完成 **SHA-256 工作量证明**（`SHA256("{token}:{nonce}")` 满足 `pow_difficulty` 个前导零比特）。
 5. **通行 Cookie**：PoW 验证通过后，Ingress 签发 HMAC-SHA256 保护的 `exposure_clearance` Cookie（有效期 `clearance_ttl_secs`，可选通过 `bind_ua` 绑定 User-Agent）。
 
+### OWASP CRS WAF、信誉缓存与边缘 HTTP 缓存（`waf.rs`、`abuseipdb.rs`、`cache.rs`）
+- **OWASP CRS WAF（`waf.rs`）**：将请求头、查询参数与请求体规则全部编译为预构建 `RegexSet` 索引，单次扫描即可筛选候选规则再进行精确匹配与异常评分。针对 `multipart/form-data` 上传，二进制分片跳过逻辑会强制保留 `.svg`、`.html`、`.xml`、`.php`、`.jsp`、`.js`、`.sh` 等可执行/标记类扩展名的检查，防止通过伪造图片 MIME 或混入 NUL 字节绕过检测。
+- **AbuseIPDB 信誉缓存（`abuseipdb.rs`）**：通过本地有界 TTL 缓存记录阳性与阴性查询结果，避免重复请求在热路径上触发外部 API 调用。
+- **边缘 HTTP 缓存与本地直通快路径（`cache.rs`）**：通过无锁内存缓存直接响应可缓存的 `GET`/`HEAD` 请求（支持 `stale-while-revalidate`）。当同一节点同时承担 Ingress 与 Egress 角色时，本地匹配服务会走直接内存转发快路径，跳过网络层 Noise/Yamux 封装开销。
+
 ---
 
 ## 6. 证书生命周期与 DNS 解析管理（Maintainer）
@@ -142,7 +147,7 @@ Ingress 上的每个入站 HTTP(S) 请求都会经过 `GuardEngine` 处理：
   - **通用 Webhook**
   - **Exec Hook**（外部脚本或二进制程序）
   - **`self-signed`** 模式（基于 `rcgen`），适用于本地测试与私有网格
-- **声明式 DNS 解析自动同步（`DnsSyncReq` / `DnsSyncResp`）**：Control 根据 `domains[*].target_nodes` 与节点的 `external_ips` 生成目标 IPv4/IPv6 解析列表，签发带 Ed25519 签名与防重放 `request_id` 的 `DnsSyncReq` 指令（`POST /api/dns/sync`）下发至 Maintainer；Maintainer 仅使用自身凭据执行，无合法 Control 指令严禁修改 DNS 解析。
+- **声明式 DNS 解析自动同步（`DnsSyncReq` / `DnsSyncResp`）**：Control 根据 `domains[*].target_nodes` 与节点的 `external_ips` 生成目标 IPv4/IPv6 解析列表，签发带 ML-DSA-65 签名与防重放 `request_id` 的 `DnsSyncReq` 指令（`POST /api/dns/sync`）下发至 Maintainer；Maintainer 仅使用自身凭据执行，无合法 Control 指令严禁修改 DNS 解析。
 - 证书持久化保存在 `acme.storage_dir`，并通过 `SpecialFrame` 流推送至 Ingress 节点。
 
 ---
