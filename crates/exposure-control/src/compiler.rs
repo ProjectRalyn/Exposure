@@ -46,7 +46,19 @@ pub struct CompileReport {
     pub paths: Vec<ServiceRouteTrace>,
 }
 
-fn validate_endpoint_address(raw: &str, label: &str, errors: &mut Vec<String>) {
+fn endpoint_scheme(raw: &str) -> String {
+    match raw.trim().split_once("://") {
+        Some((s, _)) => s.to_ascii_lowercase(),
+        None => "tcp".to_string(),
+    }
+}
+
+fn validate_transport_address(
+    raw: &str,
+    label: &str,
+    allow_bind_wildcard: bool,
+    errors: &mut Vec<String>,
+) {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         errors.push(format!("{label} has empty endpoint"));
@@ -86,22 +98,24 @@ fn validate_endpoint_address(raw: &str, label: &str, errors: &mut Vec<String>) {
         Some((host, port_str))
             if !host.is_empty() && port_str.parse::<u16>().map(|p| p > 0).unwrap_or(false) =>
         {
-            let clean = host
-                .trim_matches(|c| c == '[' || c == ']')
-                .trim_end_matches('.')
-                .to_ascii_lowercase();
-            let is_local_name = clean == "localhost" || clean.ends_with(".localhost");
-            let is_local_ip = clean
-                .parse::<IpAddr>()
-                .map(|ip| {
-                    let c = canonical_ip(ip);
-                    c.is_loopback() || c.is_unspecified()
-                })
-                .unwrap_or(false);
-            if is_local_name || is_local_ip {
-                errors.push(format!(
-                    "{label} uses local/wildcard endpoint '{raw}' — specify a reachable LAN/WAN IP"
-                ));
+            if !allow_bind_wildcard {
+                let clean = host
+                    .trim_matches(|c| c == '[' || c == ']')
+                    .trim_end_matches('.')
+                    .to_ascii_lowercase();
+                let is_local_name = clean == "localhost" || clean.ends_with(".localhost");
+                let is_local_ip = clean
+                    .parse::<IpAddr>()
+                    .map(|ip| {
+                        let c = canonical_ip(ip);
+                        c.is_loopback() || c.is_unspecified()
+                    })
+                    .unwrap_or(false);
+                if is_local_name || is_local_ip {
+                    errors.push(format!(
+                        "{label} uses local/wildcard endpoint '{raw}' — specify a reachable LAN/WAN IP"
+                    ));
+                }
             }
         }
         _ => {
@@ -110,6 +124,10 @@ fn validate_endpoint_address(raw: &str, label: &str, errors: &mut Vec<String>) {
             ));
         }
     }
+}
+
+fn validate_endpoint_address(raw: &str, label: &str, errors: &mut Vec<String>) {
+    validate_transport_address(raw, label, false, errors);
 }
 
 fn validate_cidr_list(cidrs: &[String], label: &str, errors: &mut Vec<String>) {
@@ -822,6 +840,17 @@ fn resolve_ingress_config(
     } else {
         out.default_waf = opt_non_empty(&out.default_waf);
     }
+    if out
+        .default_geo
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .is_empty()
+    {
+        out.default_geo = opt_non_empty(&ingress_defs.default_geo);
+    } else {
+        out.default_geo = opt_non_empty(&out.default_geo);
+    }
 
     if out.clearance_secret.trim().is_empty() && !ingress_defs.clearance_secret.trim().is_empty() {
         out.clearance_secret = ingress_defs.clearance_secret.clone();
@@ -957,6 +986,16 @@ pub fn inject_crs_rules(compiled: &mut BTreeMap<String, NodeConfig>, rules: &[Wa
     }
 }
 
+fn resolve_backend_protocol(
+    svc_proto: exposure_core::config::BackendProtocol,
+    default_proto: exposure_core::config::BackendProtocol,
+) -> exposure_core::config::BackendProtocol {
+    match svc_proto {
+        exposure_core::config::BackendProtocol::Auto => default_proto,
+        other => other,
+    }
+}
+
 fn resolve_egress_config(
     src: &EgressConfig,
     defs: &EgressDefaults,
@@ -964,6 +1003,7 @@ fn resolve_egress_config(
 ) -> EgressConfig {
     let mut out = src.clone();
     for svc in out.services.values_mut() {
+        svc.protocol = resolve_backend_protocol(svc.protocol, defs.protocol);
         svc.tls = Some(svc.tls.unwrap_or(defs.tls));
         if svc
             .ca_cert_path
@@ -1376,7 +1416,7 @@ fn expand_declarative_services(
                 svc_name.clone(),
                 EgressServiceConfig {
                     backend: svc.egress.backend.trim().to_string(),
-                    protocol: svc.egress.protocol,
+                    protocol: resolve_backend_protocol(svc.egress.protocol, src.defaults.egress.protocol),
                     tls: svc.egress.tls,
                     ca_cert_path: svc.egress.ca_cert_path.clone(),
                     insecure_skip_verify: svc.egress.insecure_skip_verify,
@@ -1852,12 +1892,27 @@ pub fn compile_topology_full(
             ));
         }
     }
+    if let Some(ref gname) = opt_non_empty(&topo.defaults.ingress.default_geo) {
+        if !topo.geo_templates.contains_key(gname) {
+            warnings.push(format!(
+                "defaults.ingress.default_geo '{gname}' not found in geo_templates (must exist on each ingress node)"
+            ));
+        }
+    }
     for (b_name, b) in &topo.bucket_templates {
         validate_set_name(b_name, "bucket_template", &mut errors);
         validate_rate_limit_bucket(b, &format!("bucket_templates '{b_name}'"), &mut errors);
     }
     for (w_name, _) in &topo.waf_templates {
         validate_set_name(w_name, "waf_template", &mut errors);
+    }
+    for (g_name, geo) in &topo.geo_templates {
+        validate_set_name(g_name, "geo_template", &mut errors);
+        validate_geo_policy_cfg(
+            geo,
+            &format!("geo_templates '{g_name}'"),
+            &mut errors,
+        );
     }
     for (a_name, ab) in &topo.antibot_templates {
         validate_set_name(a_name, "antibot_template", &mut errors);
@@ -1992,6 +2047,18 @@ pub fn compile_topology_full(
         if let Err(e) = validate_identifier(node_tag, "node_tag") {
             errors.push(e.to_string());
         }
+        if let Some(ref ll) = spec.link_listener {
+            if ll.listen_addr.trim().is_empty() {
+                errors.push(format!("node '{node_tag}' link_listener has empty listen_addr"));
+            } else {
+                validate_transport_address(
+                    &ll.listen_addr,
+                    &format!("node '{node_tag}' link_listener"),
+                    true,
+                    &mut errors,
+                );
+            }
+        }
         validate_custom_pages(
             &spec.ingress.pages,
             &format!("node '{node_tag}'.ingress"),
@@ -2075,6 +2142,18 @@ pub fn compile_topology_full(
                     &mut errors,
                 );
             }
+            for (g_name, geo) in &spec.ingress.geo_sets {
+                validate_set_name(
+                    g_name,
+                    &format!("ingress '{node_tag}'.geo_sets"),
+                    &mut errors,
+                );
+                validate_geo_policy_cfg(
+                    geo,
+                    &format!("ingress '{node_tag}'.geo_sets '{g_name}'"),
+                    &mut errors,
+                );
+            }
             if let Some(ref bname) = ing.default_bucket {
                 if !ing.rate_limit_buckets.contains_key(bname) {
                     errors.push(format!(
@@ -2093,6 +2172,13 @@ pub fn compile_topology_full(
                 if !ing.waf_sets.contains_key(wname) {
                     errors.push(format!(
                         "ingress '{node_tag}' default_waf references undefined waf set '{wname}'"
+                    ));
+                }
+            }
+            if let Some(ref gname) = ing.default_geo {
+                if !ing.geo_sets.contains_key(gname) {
+                    errors.push(format!(
+                        "ingress '{node_tag}' default_geo references undefined geoblock set '{gname}'"
                     ));
                 }
             }
@@ -2279,6 +2365,16 @@ pub fn compile_topology_full(
                 &format!("link '{} -> {}'", link.from, link.to),
                 &mut errors,
             );
+            if let Some(target_ll) = resolved_listeners.get(&link.to) {
+                let listener_scheme = endpoint_scheme(&target_ll.listen_addr);
+                let ep_scheme = endpoint_scheme(&ep.address);
+                if !target_ll.listen_addr.trim().is_empty() && ep_scheme != listener_scheme {
+                    warnings.push(format!(
+                        "link '{} -> {}' endpoint '{}' uses '{ep_scheme}' transport while target '{}' link_listener listens on '{listener_scheme}'",
+                        link.from, link.to, ep.address, link.to
+                    ));
+                }
+            }
         }
 
         let mut link_direction_valid = true;
@@ -2418,6 +2514,16 @@ pub fn compile_topology_full(
                         &format!("link '{} -> {}' reverse", link.from, link.to),
                         &mut errors,
                     );
+                    if let Some(src_ll) = resolved_listeners.get(&link.from) {
+                        let listener_scheme = endpoint_scheme(&src_ll.listen_addr);
+                        let ep_scheme = endpoint_scheme(&ep.address);
+                        if !src_ll.listen_addr.trim().is_empty() && ep_scheme != listener_scheme {
+                            warnings.push(format!(
+                                "link '{} -> {}' reverse endpoint '{}' uses '{ep_scheme}' transport while source '{}' link_listener listens on '{listener_scheme}'",
+                                link.from, link.to, ep.address, link.from
+                            ));
+                        }
+                    }
                 }
                 let rev_list = peer_map.entry(link.to.clone()).or_default();
                 if !rev_list.iter().any(|p| p.peer_tag == link.from) {
@@ -4323,6 +4429,128 @@ mod tests {
                 .iter()
                 .any(|p| p.node_tag == "boot" && p.mode == LinkMode::OnDemand && p.endpoints.is_empty()),
             "edge must accept authenticated inbound on-demand sessions from boot"
+        );
+    }
+
+    #[test]
+    fn link_listener_validation_and_scheme_mismatch_warning() {
+        let mut topo = TopologySpec::default();
+        topo.nodes.insert(
+            "a".into(),
+            TopologyNodeSpec {
+                link_listener: Some(LinkListenConfig {
+                    listen_addr: "invalid-no-port".into(),
+                    allow_on_demand: Some(true),
+                    allow_tunnel: Some(true),
+                    allow_bootstrap: None,
+                }),
+                ..Default::default()
+            },
+        );
+        topo.nodes.insert(
+            "b".into(),
+            TopologyNodeSpec {
+                link_listener: Some(LinkListenConfig {
+                    listen_addr: "0.0.0.0:10802".into(),
+                    allow_on_demand: Some(true),
+                    allow_tunnel: Some(true),
+                    allow_bootstrap: None,
+                }),
+                ..Default::default()
+            },
+        );
+        topo.links.push(TopologyLinkSpec {
+            from: "a".into(),
+            to: "b".into(),
+            peer_tag: None,
+            mode: LinkMode::OnDemand,
+            tunnel_direction: None,
+            bidirectional: false,
+            endpoints: vec![PeerEndpoint {
+                address: "wss://203.0.113.5:10802/tunnel".into(),
+                priority: 10,
+                weight: 100,
+                max_bandwidth_bps: None,
+            }],
+            reverse_endpoints: vec![],
+            expected_client_addr: None,
+            max_bandwidth_bps: None,
+        });
+        let mut pubkeys = HashMap::new();
+        pubkeys.insert("a".into(), "pk-a".into());
+        pubkeys.insert("b".into(), "pk-b".into());
+
+        let (rep, _) = compile_topology(&topo, "ctrl-pk", &pubkeys, &HashMap::new());
+        assert!(!rep.valid);
+        assert!(
+            rep.errors.iter().any(|e| e.contains("node 'a' link_listener")),
+            "expected link_listener validation error, got: {:?}",
+            rep.errors
+        );
+        assert!(
+            rep.warnings.iter().any(|w| w.contains("uses 'wss' transport while target 'b' link_listener listens on 'tcp'")),
+            "expected scheme mismatch warning, got: {:?}",
+            rep.warnings
+        );
+    }
+
+    #[test]
+    fn default_geo_and_egress_protocol_inheritance() {
+        use exposure_core::config::{
+            BackendProtocol, IngressListener, ServiceEgressTarget, ServiceSpec,
+        };
+        let mut topo = TopologySpec::default();
+        topo.defaults.ingress.default_geo = Some("block-cn".into());
+        topo.defaults.egress.protocol = BackendProtocol::H2;
+        topo.geo_templates.insert(
+            "block-cn".into(),
+            GeoPolicyConfig {
+                enabled: true,
+                deny_regions: vec!["CN".into()],
+                ..Default::default()
+            },
+        );
+        topo.nodes.insert(
+            "edge".into(),
+            TopologyNodeSpec {
+                roles: NodeRoles {
+                    ingress: true,
+                    egress: true,
+                    ..Default::default()
+                },
+                ingress: IngressConfig {
+                    listeners: vec![IngressListener {
+                        listen_addr: "0.0.0.0:80".into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        topo.services.insert(
+            "app".into(),
+            ServiceSpec {
+                hosts: vec!["app.example.com".into()],
+                egress: ServiceEgressTarget {
+                    node: "edge".into(),
+                    backend: "127.0.0.1:8080".into(),
+                    protocol: BackendProtocol::Auto,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+
+        let mut pubkeys = HashMap::new();
+        pubkeys.insert("edge".into(), "pk-edge".into());
+        let (rep, compiled) = compile_topology(&topo, "ctrl-pk", &pubkeys, &HashMap::new());
+        assert!(rep.valid, "errors: {:?}", rep.errors);
+        assert_eq!(compiled["edge"].ingress.default_geo.as_deref(), Some("block-cn"));
+        assert!(compiled["edge"].ingress.geo_sets.contains_key("block-cn"));
+        assert_eq!(
+            compiled["edge"].egress.services["app"].protocol,
+            BackendProtocol::H2
         );
     }
 }

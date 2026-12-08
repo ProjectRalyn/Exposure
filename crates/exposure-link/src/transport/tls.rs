@@ -21,6 +21,15 @@ pub struct TlsTransport;
 struct TlsTransportListener {
     local_addr: SocketAddr,
     rx: Mutex<mpsc::Receiver<(BoxedStream, SocketAddr)>>,
+    accept_task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for TlsTransportListener {
+    fn drop(&mut self) {
+        if let Some(task) = self.accept_task.take() {
+            task.abort();
+        }
+    }
 }
 
 #[async_trait]
@@ -34,6 +43,13 @@ impl TransportListener for TlsTransportListener {
 
     fn local_addr(&self) -> Result<SocketAddr> {
         Ok(self.local_addr)
+    }
+
+    async fn close(&mut self) {
+        if let Some(task) = self.accept_task.take() {
+            task.abort();
+            let _ = task.await;
+        }
     }
 }
 
@@ -68,8 +84,11 @@ impl Transport for TlsTransport {
         let local_addr = tcp_listener.local_addr()?;
 
         let (tx, rx) = mpsc::channel(128);
-        tokio::spawn(async move {
+        let accept_task = tokio::spawn(async move {
             loop {
+                if tx.is_closed() {
+                    break;
+                }
                 match tcp_listener.accept().await {
                     Ok((tcp, peer)) => {
                         let _ = tcp.set_nodelay(true);
@@ -78,7 +97,9 @@ impl Transport for TlsTransport {
                         tokio::spawn(async move {
                             match tokio::time::timeout(CONNECT_TIMEOUT, acc.accept(tcp)).await {
                                 Ok(Ok(tls)) => {
-                                    let _ = tx_c.send((Box::pin(tls) as BoxedStream, peer)).await;
+                                    if tx_c.send((Box::pin(tls) as BoxedStream, peer)).await.is_err() {
+                                        tracing::debug!(%peer, "tls listener dropped before queuing connection");
+                                    }
                                 }
                                 Ok(Err(e)) => {
                                     tracing::debug!(%peer, error = %e, "tls tunnel accept handshake failed");
@@ -100,6 +121,7 @@ impl Transport for TlsTransport {
         Ok(Box::new(TlsTransportListener {
             local_addr,
             rx: Mutex::new(rx),
+            accept_task: Some(accept_task),
         }))
     }
 }

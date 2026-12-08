@@ -43,6 +43,25 @@ struct ActiveSession {
     endpoint: String,
 }
 
+struct ActiveListener {
+    listen_addr: String,
+    shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+async fn stop_active_listener(mut old: ActiveListener) {
+    if let Some(tx) = old.shutdown_tx.take() {
+        let _ = tx.send(());
+    }
+    if tokio::time::timeout(Duration::from_secs(2), &mut old.task)
+        .await
+        .is_err()
+    {
+        old.task.abort();
+        let _ = old.task.await;
+    }
+}
+
 /// Link layer manager (DESIGN.md §6):
 /// Owns transport, channel-bound Noise+Ed25519 handshakes, Yamux sessions, active probes, and tunnel/on-demand lifecycles.
 pub struct LinkManager {
@@ -56,6 +75,7 @@ pub struct LinkManager {
     nonce_cache: Arc<NonceReplayCache>,
     probe_cfg: Arc<RwLock<ProbeConfig>>,
     listen_policy: Arc<RwLock<LinkListenConfig>>,
+    active_listener: Mutex<Option<ActiveListener>>,
     /// Keyed by endpoint address (for authenticated outbound sessions).
     outbound_sessions: Arc<DashMap<String, ActiveSession>>,
     /// Keyed by remote `node_tag` (ONLY authenticated inbound / control / registered outbound sessions).
@@ -164,6 +184,7 @@ impl LinkManager {
                 allow_tunnel: None,
                 allow_bootstrap: None,
             })),
+            active_listener: Mutex::new(None),
             outbound_sessions: Arc::new(DashMap::new()),
             inbound_sessions: Arc::new(DashMap::new()),
             bootstrap_sessions: Arc::new(DashMap::new()),
@@ -328,59 +349,138 @@ impl LinkManager {
         *self.listen_policy.write().await = policy;
     }
 
-    /// Start listening for inbound on-demand, tunnel, and (when permitted) bootstrap connections.
-    pub async fn start_listener(self: &Arc<Self>, cfg: LinkListenConfig) -> Result<SocketAddr> {
-        let listener = self.transport.bind(&cfg.listen_addr).await?;
+    async fn start_listener_unlocked(
+        self: &Arc<Self>,
+        cfg: LinkListenConfig,
+    ) -> Result<(SocketAddr, ActiveListener)> {
+        let mut listener = self.transport.bind(&cfg.listen_addr).await?;
         let bound = listener.local_addr()?;
         info!(
             node = %self.local_tag,
             addr = %bound,
+            raw_addr = %cfg.listen_addr,
             allow_on_demand = cfg.effective_allow_on_demand(),
             allow_tunnel = cfg.effective_allow_tunnel(),
             allow_bootstrap = cfg.effective_allow_bootstrap(),
             "link listener started"
         );
 
+        let listen_addr = cfg.listen_addr.trim().to_string();
         *self.listen_policy.write().await = cfg;
+        let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel();
         let mgr = Arc::clone(self);
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             loop {
-                match listener.accept().await {
-                    Ok((stream, remote_addr)) => {
-                        let permit = match Arc::clone(&mgr.handshake_sem).try_acquire_owned() {
-                            Ok(p) => p,
-                            Err(_) => {
-                                warn!(remote = %remote_addr, "inbound link handshake concurrency limit reached, dropping connection");
-                                continue;
-                            }
-                        };
-                        let mgr2 = Arc::clone(&mgr);
-                        tokio::spawn(async move {
-                            let res = tokio::time::timeout(
-                                HANDSHAKE_TIMEOUT,
-                                mgr2.handle_inbound_connection(stream, remote_addr),
-                            )
-                            .await;
-                            drop(permit);
-                            match res {
-                                Ok(Ok(())) => {}
-                                Ok(Err(e)) => {
-                                    debug!(remote = %remote_addr, error = %e, "inbound link handshake ended");
-                                }
-                                Err(_) => {
-                                    debug!(remote = %remote_addr, "inbound link handshake timed out");
-                                }
-                            }
-                        });
+                tokio::select! {
+                    _ = &mut shutdown_rx => {
+                        break;
                     }
-                    Err(e) => {
-                        warn!(error = %e, "link listener accept error");
-                        tokio::time::sleep(Duration::from_millis(200)).await;
+                    res = listener.accept() => {
+                        match res {
+                            Ok((stream, remote_addr)) => {
+                                let permit = match Arc::clone(&mgr.handshake_sem).try_acquire_owned() {
+                                    Ok(p) => p,
+                                    Err(_) => {
+                                        warn!(remote = %remote_addr, "inbound link handshake concurrency limit reached, dropping connection");
+                                        continue;
+                                    }
+                                };
+                                let mgr2 = Arc::clone(&mgr);
+                                tokio::spawn(async move {
+                                    let res = tokio::time::timeout(
+                                        HANDSHAKE_TIMEOUT,
+                                        mgr2.handle_inbound_connection(stream, remote_addr),
+                                    )
+                                    .await;
+                                    drop(permit);
+                                    match res {
+                                        Ok(Ok(())) => {}
+                                        Ok(Err(e)) => {
+                                            debug!(remote = %remote_addr, error = %e, "inbound link handshake ended");
+                                        }
+                                        Err(_) => {
+                                            debug!(remote = %remote_addr, "inbound link handshake timed out");
+                                        }
+                                    }
+                                });
+                            }
+                            Err(e) => {
+                                warn!(error = %e, "link listener accept error");
+                                tokio::select! {
+                                    _ = &mut shutdown_rx => break,
+                                    _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+                                }
+                            }
+                        }
                     }
                 }
             }
+            listener.close().await;
         });
+
+        Ok((
+            bound,
+            ActiveListener {
+                listen_addr,
+                shutdown_tx: Some(shutdown_tx),
+                task,
+            },
+        ))
+    }
+
+    /// Start listening for inbound on-demand, tunnel, and (when permitted) bootstrap connections.
+    pub async fn start_listener(self: &Arc<Self>, cfg: LinkListenConfig) -> Result<SocketAddr> {
+        let mut guard = self.active_listener.lock().await;
+        if let Some(old) = guard.take() {
+            stop_active_listener(old).await;
+        }
+        let (bound, active) = self.start_listener_unlocked(cfg).await?;
+        *guard = Some(active);
         Ok(bound)
+    }
+
+    /// Reconcile the live link listener against an updated `LinkListenConfig` on hot-reload:
+    /// updates policy in place if `listen_addr` is unchanged, or cleanly closes and rebinds
+    /// when `listen_addr` (scheme, host, port, path, or query params) changed or was disabled.
+    pub async fn reconcile_listener(
+        self: &Arc<Self>,
+        cfg: Option<&LinkListenConfig>,
+    ) -> Result<()> {
+        let mut guard = self.active_listener.lock().await;
+        let desired_addr = cfg
+            .map(|c| c.listen_addr.trim())
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+
+        match (guard.as_ref().map(|a| a.listen_addr.as_str()), desired_addr) {
+            (Some(cur), Some(ref des)) if cur == des => {
+                if let Some(c) = cfg {
+                    *self.listen_policy.write().await = c.clone();
+                }
+                Ok(())
+            }
+            (_, Some(_)) => {
+                let desired_cfg = cfg.expect("cfg is Some when desired_addr is Some").clone();
+                if let Some(old) = guard.take() {
+                    stop_active_listener(old).await;
+                }
+                let (_bound, active) = self.start_listener_unlocked(desired_cfg).await?;
+                *guard = Some(active);
+                Ok(())
+            }
+            (_, None) => {
+                if let Some(old) = guard.take() {
+                    stop_active_listener(old).await;
+                }
+                *self.listen_policy.write().await = LinkListenConfig {
+                    listen_addr: String::new(),
+                    allow_on_demand: None,
+                    allow_tunnel: None,
+                    allow_bootstrap: None,
+                };
+                Ok(())
+            }
+        }
     }
 
     async fn handle_inbound_connection(

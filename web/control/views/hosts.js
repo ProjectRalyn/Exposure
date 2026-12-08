@@ -595,11 +595,17 @@ export function createHostsView({ api, store, navigate }) {
                   </select>
                 </label>
               </div>
-              <div style="margin-top:10px;">
+              <div class="inspector-row" style="margin-top:10px;">
                 <label><span>Default WAF Set</span>
                   <select id="hd-ig-def-waf">
                     <option value="">(Inherit: ${esc(igDefs.default_waf || "none")})</option>
                     ${[...new Set([...Object.keys(store.spec.waf_templates || {}), ...Object.keys(node.ingress.waf_sets || {})])].sort().map((k) => `<option value="${esc(k)}" ${node.ingress.default_waf === k ? "selected" : ""}>${esc(k)}</option>`).join("")}
+                  </select>
+                </label>
+                <label><span>${esc(t("Default GeoBlock Set"))}</span>
+                  <select id="hd-ig-def-geo">
+                    <option value="">(Inherit: ${esc(igDefs.default_geo || "none")})</option>
+                    ${[...new Set([...Object.keys(store.spec.geo_templates || {}), ...Object.keys(node.ingress.geo_sets || {})])].sort().map((k) => `<option value="${esc(k)}" ${node.ingress.default_geo === k ? "selected" : ""}>${esc(k)}</option>`).join("")}
                   </select>
                 </label>
               </div>
@@ -820,6 +826,7 @@ export function createHostsView({ api, store, navigate }) {
     el("hd-ig-def-bucket")?.addEventListener("change", (ev) => { store.mutate((s) => { s.nodes[tag].ingress.default_bucket = ev.target.value || null; }, false); });
     el("hd-ig-def-antibot")?.addEventListener("change", (ev) => { store.mutate((s) => { s.nodes[tag].ingress.default_antibot = ev.target.value || null; }, false); });
     el("hd-ig-def-waf")?.addEventListener("change", (ev) => { store.mutate((s) => { s.nodes[tag].ingress.default_waf = ev.target.value || null; }, false); });
+    el("hd-ig-def-geo")?.addEventListener("change", (ev) => { store.mutate((s) => { s.nodes[tag].ingress.default_geo = ev.target.value || null; }, false); });
     wireTriSliders(drawer.body, "data-hd-ig-tri", (field, val) => { store.mutate((s) => { s.nodes[tag].ingress[field] = val; }, false); });
 
     el("hd-maint-tpl")?.addEventListener("change", (ev) => {

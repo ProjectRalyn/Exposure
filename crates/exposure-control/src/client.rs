@@ -3479,16 +3479,8 @@ impl ControlClient {
         };
         let target = topo.nodes.get(via_node)?;
         let listen_addr = target.link_listener.as_ref()?.listen_addr.trim();
-        let port = listen_addr.rsplit_once(':').map(|(_, p)| p).unwrap_or("10802");
         let ip = target.external_ips.first()?.trim();
-        if ip.is_empty() {
-            return None;
-        }
-        let ep = if ip.contains(':') && !ip.starts_with('[') {
-            format!("[{ip}]:{port}")
-        } else {
-            format!("{ip}:{port}")
-        };
+        let ep = rewrite_listen_addr_for_dial(listen_addr, ip)?;
         Some((node_tag.to_string(), via_node.to_string(), ep))
     }
 
@@ -3630,4 +3622,57 @@ fn extract_ip_from_addr(addr: &str) -> Option<String> {
         return None;
     }
     Some(ip.to_string())
+}
+
+fn rewrite_listen_addr_for_dial(listen_addr: &str, external_ip: &str) -> Option<String> {
+    let trimmed = listen_addr.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (scheme, rest) = match trimmed.split_once("://") {
+        Some((s, r)) => (Some(s.to_ascii_lowercase()), r),
+        None => (None, trimmed),
+    };
+    if scheme.as_deref() == Some("unix") {
+        return Some(trimmed.to_string());
+    }
+    if external_ip.is_empty() {
+        return None;
+    }
+    let (main_part, query_part) = match rest.split_once('?') {
+        Some((m, q)) => (m, Some(q)),
+        None => (rest, None),
+    };
+    let (authority, path) = match main_part.find('/') {
+        Some(idx) => (&main_part[..idx], &main_part[idx..]),
+        None => (main_part, ""),
+    };
+    let port = authority.rsplit_once(':').map(|(_, p)| p).unwrap_or("10802");
+    let hp = if external_ip.contains(':') && !external_ip.starts_with('[') {
+        format!("[{external_ip}]:{port}")
+    } else {
+        format!("{external_ip}:{port}")
+    };
+    let kept_query: Vec<&str> = query_part
+        .map(|q| {
+            q.split('&')
+                .filter(|pair| {
+                    let k = pair.split_once('=').map(|(k, _)| k).unwrap_or(pair).trim();
+                    !pair.is_empty()
+                        && !k.eq_ignore_ascii_case("cert")
+                        && !k.eq_ignore_ascii_case("key")
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut out = match scheme {
+        Some(s) if s != "tcp" => format!("{s}://{hp}{path}"),
+        _ => format!("{hp}{path}"),
+    };
+    if !kept_query.is_empty() {
+        out.push('?');
+        out.push_str(&kept_query.join("&"));
+    }
+    Some(out)
 }

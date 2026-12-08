@@ -9,7 +9,7 @@ use http_body_util::{BodyExt, StreamBody};
 use hyper::body::{Frame, Incoming};
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -48,6 +48,15 @@ pub struct H2Transport;
 struct H2TransportListener {
     local_addr: SocketAddr,
     rx: Mutex<mpsc::Receiver<(BoxedStream, SocketAddr)>>,
+    accept_task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for H2TransportListener {
+    fn drop(&mut self) {
+        if let Some(task) = self.accept_task.take() {
+            task.abort();
+        }
+    }
 }
 
 #[async_trait]
@@ -62,6 +71,13 @@ impl TransportListener for H2TransportListener {
     fn local_addr(&self) -> Result<SocketAddr> {
         Ok(self.local_addr)
     }
+
+    async fn close(&mut self) {
+        if let Some(task) = self.accept_task.take() {
+            task.abort();
+            let _ = task.await;
+        }
+    }
 }
 
 async fn connect_h2_over<S>(stream: S, ep: &ParsedEndpoint) -> Result<BoxedStream>
@@ -69,7 +85,14 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let io = TokioIo::new(stream);
-    let (mut sender, conn) = hyper::client::conn::http2::handshake(TokioExecutor::new(), io)
+    let mut client_builder = hyper::client::conn::http2::Builder::new(TokioExecutor::new());
+    client_builder
+        .timer(TokioTimer::new())
+        .adaptive_window(true)
+        .keep_alive_interval(Some(std::time::Duration::from_secs(20)))
+        .keep_alive_timeout(std::time::Duration::from_secs(10));
+    let (mut sender, conn) = client_builder
+        .handshake(io)
         .await
         .map_err(|e| ExposureError::Link(format!("h2 client handshake: {e}")))?;
 
@@ -182,9 +205,15 @@ async fn serve_h2_conn<S>(
         }
     });
 
-    let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
-        .serve_connection(io, svc)
-        .await;
+    let mut server_builder = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
+    server_builder
+        .timer(TokioTimer::new())
+        .adaptive_window(true)
+        .keep_alive_interval(Some(std::time::Duration::from_secs(20)))
+        .keep_alive_timeout(std::time::Duration::from_secs(10));
+    if let Err(e) = server_builder.serve_connection(io, svc).await {
+        tracing::debug!(%peer, error = %e, "h2 tunnel server connection closed");
+    }
 }
 
 #[async_trait]
@@ -226,8 +255,11 @@ impl Transport for H2Transport {
         let expected_path = Arc::new(ep.path.clone());
 
         let (tx, rx) = mpsc::channel(128);
-        tokio::spawn(async move {
+        let accept_task = tokio::spawn(async move {
             loop {
+                if tx.is_closed() {
+                    break;
+                }
                 match tcp_listener.accept().await {
                     Ok((tcp, peer)) => {
                         let _ = tcp.set_nodelay(true);
@@ -238,7 +270,12 @@ impl Transport for H2Transport {
                             if let Some(a) = acc {
                                 match tokio::time::timeout(CONNECT_TIMEOUT, a.accept(tcp)).await {
                                     Ok(Ok(tls)) => serve_h2_conn(tls, peer, path, tx_c).await,
-                                    _ => return,
+                                    Ok(Err(e)) => {
+                                        tracing::debug!(%peer, error = %e, "h2 tls accept handshake failed");
+                                    }
+                                    Err(_) => {
+                                        tracing::debug!(%peer, "h2 tls accept handshake timed out");
+                                    }
                                 }
                             } else {
                                 serve_h2_conn(tcp, peer, path, tx_c).await;
@@ -256,6 +293,7 @@ impl Transport for H2Transport {
         Ok(Box::new(H2TransportListener {
             local_addr,
             rx: Mutex::new(rx),
+            accept_task: Some(accept_task),
         }))
     }
 }

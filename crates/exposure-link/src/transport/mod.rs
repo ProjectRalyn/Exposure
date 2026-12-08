@@ -37,6 +37,8 @@ pub type BoxedStream = Pin<Box<dyn TransportStream>>;
 pub trait TransportListener: Send + Sync {
     async fn accept(&self) -> Result<(BoxedStream, SocketAddr)>;
     fn local_addr(&self) -> Result<SocketAddr>;
+    /// Stops the listener and awaits release of its underlying socket.
+    async fn close(&mut self) {}
 }
 
 /// Pluggable transport abstraction for node-to-node links and tunnels.
@@ -132,7 +134,7 @@ impl ParsedEndpoint {
         let (authority, path) = match main_part.find('/') {
             Some(idx) => {
                 let p = &main_part[idx..];
-                let p = if p.is_empty() || p == "/" {
+                let p = if p.is_empty() {
                     "/exposure-tunnel".to_string()
                 } else {
                     p.to_string()
@@ -211,25 +213,33 @@ pub(crate) fn ensure_crypto_provider() {
 pub(crate) fn load_or_generate_cert(
     ep: &ParsedEndpoint,
 ) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)> {
-    if let (Some(cert_path), Some(key_path)) = (ep.params.get("cert"), ep.params.get("key")) {
-        let cert_pem = std::fs::read(cert_path)
-            .map_err(|e| ExposureError::Link(format!("read tls cert '{cert_path}': {e}")))?;
-        let key_pem = std::fs::read(key_path)
-            .map_err(|e| ExposureError::Link(format!("read tls key '{key_path}': {e}")))?;
-        let mut cert_rd = std::io::BufReader::new(cert_pem.as_slice());
-        let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut cert_rd)
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(|e| ExposureError::Link(format!("parse tls cert '{cert_path}': {e}")))?;
-        let mut key_rd = std::io::BufReader::new(key_pem.as_slice());
-        let key = rustls_pemfile::private_key(&mut key_rd)
-            .map_err(|e| ExposureError::Link(format!("parse tls key '{key_path}': {e}")))?
-            .ok_or_else(|| ExposureError::Link(format!("no private key found in '{key_path}'")))?;
-        if certs.is_empty() {
-            return Err(ExposureError::Link(format!(
-                "no certificates found in '{cert_path}'"
-            )));
+    match (ep.params.get("cert"), ep.params.get("key")) {
+        (Some(cert_path), Some(key_path)) => {
+            let cert_pem = std::fs::read(cert_path)
+                .map_err(|e| ExposureError::Link(format!("read tls cert '{cert_path}': {e}")))?;
+            let key_pem = std::fs::read(key_path)
+                .map_err(|e| ExposureError::Link(format!("read tls key '{key_path}': {e}")))?;
+            let mut cert_rd = std::io::BufReader::new(cert_pem.as_slice());
+            let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut cert_rd)
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|e| ExposureError::Link(format!("parse tls cert '{cert_path}': {e}")))?;
+            let mut key_rd = std::io::BufReader::new(key_pem.as_slice());
+            let key = rustls_pemfile::private_key(&mut key_rd)
+                .map_err(|e| ExposureError::Link(format!("parse tls key '{key_path}': {e}")))?
+                .ok_or_else(|| ExposureError::Link(format!("no private key found in '{key_path}'")))?;
+            if certs.is_empty() {
+                return Err(ExposureError::Link(format!(
+                    "no certificates found in '{cert_path}'"
+                )));
+            }
+            return Ok((certs, key));
         }
-        return Ok((certs, key));
+        (Some(_), None) | (None, Some(_)) => {
+            return Err(ExposureError::Link(
+                "both 'cert' and 'key' query parameters must be provided together".into(),
+            ));
+        }
+        (None, None) => {}
     }
 
     let sni = ep.sni();
@@ -493,5 +503,47 @@ mod tests {
         assert_eq!(wss.authority, "edge.example.com:443");
         assert_eq!(wss.path, "/ws-mesh");
         assert_eq!(wss.sni(), "cdn.example.com");
+
+        let root_ws = ParsedEndpoint::parse("ws://edge.example.com:80/").unwrap();
+        assert_eq!(root_ws.path, "/");
+
+        let default_ws = ParsedEndpoint::parse("ws://edge.example.com:80").unwrap();
+        assert_eq!(default_ws.path, "/exposure-tunnel");
+    }
+
+    #[test]
+    fn partial_cert_key_rejected() {
+        let ep_cert_only = ParsedEndpoint::parse("tls://127.0.0.1:10802?cert=/tmp/cert.pem").unwrap();
+        assert!(load_or_generate_cert(&ep_cert_only).is_err());
+
+        let ep_key_only = ParsedEndpoint::parse("tls://127.0.0.1:10802?key=/tmp/key.pem").unwrap();
+        assert!(load_or_generate_cert(&ep_key_only).is_err());
+    }
+
+    #[tokio::test]
+    async fn listener_close_and_rebind_same_port() {
+        let transport = MultiTransport;
+        for scheme in ["tls", "ws", "h2c", "quic"] {
+            let bind_ep = if scheme == "ws" || scheme == "h2c" {
+                format!("{scheme}://127.0.0.1:0/rebind")
+            } else {
+                format!("{scheme}://127.0.0.1:0")
+            };
+            let mut l1 = transport.bind(&bind_ep).await.expect("bind 1");
+            let addr = l1.local_addr().expect("local_addr");
+            l1.close().await;
+            drop(l1);
+
+            let rebind_ep = if scheme == "ws" || scheme == "h2c" {
+                format!("{scheme}://{addr}/rebind")
+            } else {
+                format!("{scheme}://{addr}")
+            };
+            let mut l2 = transport
+                .bind(&rebind_ep)
+                .await
+                .unwrap_or_else(|e| panic!("rebind {scheme} on {addr} failed: {e}"));
+            l2.close().await;
+        }
     }
 }

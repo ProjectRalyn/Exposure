@@ -59,8 +59,20 @@ impl AsyncWrite for QuicBiStream {
 
 struct QuicTransportListener {
     local_addr: SocketAddr,
-    _endpoint: quinn::Endpoint,
+    endpoint: Option<quinn::Endpoint>,
     rx: Mutex<mpsc::Receiver<(BoxedStream, SocketAddr)>>,
+    accept_task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for QuicTransportListener {
+    fn drop(&mut self) {
+        if let Some(ep) = self.endpoint.take() {
+            ep.close(0u32.into(), b"listener shutdown");
+        }
+        if let Some(task) = self.accept_task.take() {
+            task.abort();
+        }
+    }
 }
 
 #[async_trait]
@@ -74,6 +86,22 @@ impl TransportListener for QuicTransportListener {
 
     fn local_addr(&self) -> Result<SocketAddr> {
         Ok(self.local_addr)
+    }
+
+    async fn close(&mut self) {
+        if let Some(task) = self.accept_task.take() {
+            task.abort();
+            let _ = task.await;
+        }
+        if let Some(ep) = self.endpoint.take() {
+            ep.close(0u32.into(), b"listener shutdown");
+            ep.wait_idle().await;
+            drop(ep);
+        }
+        // Yield so quinn's internal EndpointDriver task finishes dropping its UDP socket.
+        for _ in 0..3 {
+            tokio::task::yield_now().await;
+        }
     }
 }
 
@@ -90,13 +118,16 @@ fn default_quic_transport_config() -> Arc<quinn::TransportConfig> {
 impl Transport for QuicTransport {
     async fn connect(&self, addr: &str) -> Result<BoxedStream> {
         let ep = ParsedEndpoint::parse(addr)?;
-        let resolved: SocketAddr = tokio::net::lookup_host(&ep.authority)
+        let candidates: Vec<SocketAddr> = tokio::net::lookup_host(&ep.authority)
             .await
             .map_err(|e| ExposureError::Link(format!("quic resolve {}: {e}", ep.authority)))?
-            .next()
-            .ok_or_else(|| {
-                ExposureError::Link(format!("quic resolve {}: no addresses returned", ep.authority))
-            })?;
+            .collect();
+        if candidates.is_empty() {
+            return Err(ExposureError::Link(format!(
+                "quic resolve {}: no addresses returned",
+                ep.authority
+            )));
+        }
 
         let tls_cfg = build_tls_client_config(&ep, DEFAULT_QUIC_ALPNS)?;
         let quic_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls_cfg)
@@ -104,41 +135,83 @@ impl Transport for QuicTransport {
         let mut client_cfg = quinn::ClientConfig::new(Arc::new(quic_crypto));
         client_cfg.transport_config(default_quic_transport_config());
 
-        let bind_addr = match resolved {
-            SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
-            SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
-        };
-        let mut endpoint = quinn::Endpoint::client(bind_addr)
-            .map_err(|e| ExposureError::Link(format!("quic client bind: {e}")))?;
-        endpoint.set_default_client_config(client_cfg);
+        let sni = ep.sni();
+        let mut last_err: Option<ExposureError> = None;
+        for resolved in candidates {
+            let bind_addr = match resolved {
+                SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+                SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+            };
+            let mut endpoint = match quinn::Endpoint::client(bind_addr) {
+                Ok(e) => e,
+                Err(e) => {
+                    last_err = Some(ExposureError::Link(format!("quic client bind: {e}")));
+                    continue;
+                }
+            };
+            endpoint.set_default_client_config(client_cfg.clone());
 
-        let connecting = endpoint
-            .connect(resolved, &ep.sni())
-            .map_err(|e| ExposureError::Link(format!("quic connect {}: {e}", ep.authority)))?;
-        let conn = tokio::time::timeout(CONNECT_TIMEOUT, connecting)
-            .await
-            .map_err(|_| ExposureError::Link(format!("quic connect {}: timed out", ep.authority)))?
-            .map_err(|e| ExposureError::Link(format!("quic handshake {}: {e}", ep.authority)))?;
+            let connecting = match endpoint.connect(resolved, &sni) {
+                Ok(c) => c,
+                Err(e) => {
+                    last_err = Some(ExposureError::Link(format!(
+                        "quic connect {} ({resolved}): {e}",
+                        ep.authority
+                    )));
+                    continue;
+                }
+            };
+            let conn = match tokio::time::timeout(CONNECT_TIMEOUT, connecting).await {
+                Ok(Ok(c)) => c,
+                Ok(Err(e)) => {
+                    last_err = Some(ExposureError::Link(format!(
+                        "quic handshake {} ({resolved}): {e}",
+                        ep.authority
+                    )));
+                    continue;
+                }
+                Err(_) => {
+                    last_err = Some(ExposureError::Link(format!(
+                        "quic connect {} ({resolved}): timed out",
+                        ep.authority
+                    )));
+                    continue;
+                }
+            };
 
-        let (send, recv) = tokio::time::timeout(CONNECT_TIMEOUT, conn.open_bi())
-            .await
-            .map_err(|_| ExposureError::Link(format!("quic open_bi {}: timed out", ep.authority)))?
-            .map_err(|e| ExposureError::Link(format!("quic open_bi {}: {e}", ep.authority)))?;
+            let (send, recv) = tokio::time::timeout(CONNECT_TIMEOUT, conn.open_bi())
+                .await
+                .map_err(|_| ExposureError::Link(format!("quic open_bi {}: timed out", ep.authority)))?
+                .map_err(|e| ExposureError::Link(format!("quic open_bi {}: {e}", ep.authority)))?;
 
-        Ok(Box::pin(QuicBiStream {
-            _endpoint: Some(endpoint),
-            _conn: conn,
-            send,
-            recv,
+            return Ok(Box::pin(QuicBiStream {
+                _endpoint: Some(endpoint),
+                _conn: conn,
+                send,
+                recv,
+            }));
+        }
+
+        Err(last_err.unwrap_or_else(|| {
+            ExposureError::Link(format!("quic connect {}: all candidates failed", ep.authority))
         }))
     }
 
     async fn bind(&self, addr: &str) -> Result<Box<dyn TransportListener>> {
         let ep = ParsedEndpoint::parse(addr)?;
-        let listen_addr: SocketAddr = ep
-            .authority
-            .parse()
-            .map_err(|e| ExposureError::Link(format!("invalid quic bind addr '{}': {e}", ep.authority)))?;
+        let listen_addr: SocketAddr = match ep.authority.parse() {
+            Ok(sa) => sa,
+            Err(_) => tokio::net::lookup_host(&ep.authority)
+                .await
+                .map_err(|e| ExposureError::Link(format!("invalid quic bind addr '{}': {e}", ep.authority)))?
+                .next()
+                .ok_or_else(|| {
+                    ExposureError::Link(format!(
+                        "quic bind addr '{}' resolved to no addresses",
+                        ep.authority
+                    ))
+                })?,
+        };
 
         let tls_cfg = build_tls_server_config(&ep, DEFAULT_QUIC_ALPNS)?;
         let quic_crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls_cfg)
@@ -152,8 +225,11 @@ impl Transport for QuicTransport {
 
         let (tx, rx) = mpsc::channel(128);
         let ep_bg = endpoint.clone();
-        tokio::spawn(async move {
+        let accept_task = tokio::spawn(async move {
             while let Some(incoming) = ep_bg.accept().await {
+                if tx.is_closed() {
+                    break;
+                }
                 let tx_c = tx.clone();
                 tokio::spawn(async move {
                     match tokio::time::timeout(CONNECT_TIMEOUT, incoming).await {
@@ -167,7 +243,9 @@ impl Transport for QuicTransport {
                                         send,
                                         recv,
                                     };
-                                    let _ = tx_c.send((Box::pin(stream) as BoxedStream, peer)).await;
+                                    if tx_c.send((Box::pin(stream) as BoxedStream, peer)).await.is_err() {
+                                        tracing::debug!(%peer, "quic listener dropped before queuing connection");
+                                    }
                                 }
                                 Ok(Err(e)) => {
                                     tracing::debug!(%peer, error = %e, "quic accept_bi failed");
@@ -190,8 +268,9 @@ impl Transport for QuicTransport {
 
         Ok(Box::new(QuicTransportListener {
             local_addr,
-            _endpoint: endpoint,
+            endpoint: Some(endpoint),
             rx: Mutex::new(rx),
+            accept_task: Some(accept_task),
         }))
     }
 }

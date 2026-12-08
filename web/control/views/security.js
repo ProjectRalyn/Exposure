@@ -767,12 +767,12 @@ export function createSecurityView({ api, store }) {
 
   function createGeoBlockCard(gName) {
     const card = document.createElement("div");
-    card.className = "tpl-card";
+    card.className = "subcard";
     card.dataset.geoCard = gName;
     card.innerHTML = `
-      <div class="tpl-card-head">
-        <div class="tpl-card-title-row">
-          <input class="tpl-rename-input mono" data-gb-rename type="text" value="${esc(gName)}" />
+      <div class="subcard-head">
+        <div style="display:flex;gap:8px;align-items:center;flex:1;flex-wrap:wrap;min-width:0;">
+          <input class="inline-name" data-gb-rename type="text" value="${esc(gName)}" />
           <span class="pill" data-gb-state-pill>OFF</span>
           <span class="pill info" data-gb-usage>0 svc</span>
         </div>
@@ -874,11 +874,11 @@ export function createSecurityView({ api, store }) {
     const usage = countSetUsage("geo");
 
     reconcileList(grid, geoKeys, {
-      emptyHtml: renderEmptyState({
-        icon: "◎",
+      getKey: (gName) => `${setScope}:${gName}`,
+      emptyHtml: `<div style="grid-column:1/-1;">${renderEmptyState({
         title: t("No GeoBlock policy sets in this scope yet."),
-        desc: t("Create a GeoBlock set to allow or block countries/continents independently from Antibot."),
-      }),
+        description: t("Create a GeoBlock set to allow or block countries/continents independently from Antibot."),
+      })}</div>`,
       create: (k) => createGeoBlockCard(k),
       update: (card, k) => {
         const g = geoMap[k] || {};
@@ -1610,7 +1610,6 @@ export function createSecurityView({ api, store }) {
     const defs = store.spec.defaults || defaultTopologyDefaults();
     const ig = defs.ingress || defaultTopologyDefaults().ingress;
     const ab = ig.abuseipdb || defaultAbuseIpDbConfig();
-    const ep = ig.evilpot || defaultEvilpotConfig();
     const body = el("sec-sub-body");
 
     syncBinSliderUI(body, "data-sd-ab-bin", "enabled", ab.enabled);
@@ -1628,16 +1627,6 @@ export function createSecurityView({ api, store }) {
     syncInputValue(el("sd-abrep-lvl"), ab.report_min_offense_level ?? 1);
     syncInputValue(el("sd-abrep-cats"), (ab.report_categories || []).join(","));
     updateAbuseTestResultUI();
-
-    syncInputValue(el("sd-ep-rot"), ep.rotation_interval_secs ?? 300);
-    syncInputValue(el("sd-ep-slots"), ep.persona_slots ?? 16);
-    syncInputValue(el("sd-ep-tconns"), ep.max_tarpit_connections ?? 256);
-    syncInputValue(el("sd-ep-drip"), ep.tarpit_drip_bytes_per_sec ?? 256);
-    syncInputValue(el("sd-ep-sqli"), ep.sqli_time_delay_ms ?? 2500);
-    syncInputValue(el("sd-ep-maxs"), ep.max_tracked_sessions ?? 2048);
-    syncInputValue(el("sd-ep-curl"), ep.canary_webhook_url || "");
-    syncInputValue(el("sd-ep-decoys"), ep.identical_payload_decoy_hits ?? 3);
-    syncInputValue(el("sd-ep-distinct"), ep.multi_step_min_distinct_requests ?? 2);
   }
 
   /* ==================== SUB-TAB: IP EXEMPTION LIST ==================== */
@@ -2481,6 +2470,7 @@ export function createSecurityView({ api, store }) {
     if (!root) return;
     patchText(el("sec-cnt-buckets"), String(Object.keys(store.spec.bucket_templates || {}).length));
     patchText(el("sec-cnt-antibot"), String(Object.keys(store.spec.antibot_templates || {}).length));
+    patchText(el("sec-cnt-geoblock"), String(Object.keys(store.spec.geo_templates || {}).length));
     patchText(el("sec-cnt-waf"), String(Object.keys(store.spec.waf_templates || {}).length));
 
     root.querySelectorAll("[data-sec-sub]").forEach((btn) => {

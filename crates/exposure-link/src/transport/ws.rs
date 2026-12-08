@@ -20,6 +20,8 @@ const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const WS_ALPNS: &[&[u8]] = &[b"http/1.1"];
 const MAX_WS_FRAME: usize = 64 * 1024;
 const DUPLEX_BUF: usize = 256 * 1024;
+const MAX_WS_HEADER_LINES: usize = 64;
+const MAX_WS_HEADER_LINE_BYTES: usize = 8192;
 
 /// RFC 6455 WebSocket binary tunnel transport (`ws://` over TCP, `wss://` over TLS 1.3).
 #[derive(Debug, Default, Clone)]
@@ -28,6 +30,15 @@ pub struct WsTransport;
 struct WsTransportListener {
     local_addr: SocketAddr,
     rx: Mutex<mpsc::Receiver<(BoxedStream, SocketAddr)>>,
+    accept_task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for WsTransportListener {
+    fn drop(&mut self) {
+        if let Some(task) = self.accept_task.take() {
+            task.abort();
+        }
+    }
 }
 
 #[async_trait]
@@ -41,6 +52,13 @@ impl TransportListener for WsTransportListener {
 
     fn local_addr(&self) -> Result<SocketAddr> {
         Ok(self.local_addr)
+    }
+
+    async fn close(&mut self) {
+        if let Some(task) = self.accept_task.take() {
+            task.abort();
+            let _ = task.await;
+        }
     }
 }
 
@@ -152,6 +170,7 @@ where
                 Ok(0) => {
                     let mut w = ws_wr_tx.lock().await;
                     let _ = write_ws_frame(&mut *w, 0x8, &[], is_client).await;
+                    let _ = w.shutdown().await;
                     break;
                 }
                 Ok(n) => {
@@ -192,6 +211,41 @@ where
     Box::pin(app_end)
 }
 
+async fn read_http_line<R: tokio::io::AsyncBufRead + Unpin>(reader: &mut R) -> Result<String> {
+    let mut buf = Vec::with_capacity(256);
+    loop {
+        let available = reader
+            .fill_buf()
+            .await
+            .map_err(|e| ExposureError::Link(format!("ws handshake read: {e}")))?;
+        if available.is_empty() {
+            break;
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if buf.len() + take > MAX_WS_HEADER_LINE_BYTES {
+                return Err(ExposureError::Link(
+                    "ws handshake header line exceeds maximum length".into(),
+                ));
+            }
+            buf.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            break;
+        } else {
+            let len = available.len();
+            if buf.len() + len > MAX_WS_HEADER_LINE_BYTES {
+                return Err(ExposureError::Link(
+                    "ws handshake header line exceeds maximum length".into(),
+                ));
+            }
+            buf.extend_from_slice(available);
+            reader.consume(len);
+        }
+    }
+    String::from_utf8(buf)
+        .map_err(|_| ExposureError::Link("ws handshake header contains invalid UTF-8".into()))
+}
+
 async fn client_ws_handshake<S>(stream: S, ep: &ParsedEndpoint) -> Result<BoxedStream>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -220,11 +274,7 @@ where
         .await
         .map_err(|e| ExposureError::Link(format!("ws client handshake flush: {e}")))?;
 
-    let mut status_line = String::new();
-    reader
-        .read_line(&mut status_line)
-        .await
-        .map_err(|e| ExposureError::Link(format!("ws client handshake status: {e}")))?;
+    let status_line = read_http_line(&mut reader).await?;
     if !status_line.contains(" 101 ") {
         return Err(ExposureError::Link(format!(
             "ws server rejected upgrade: {}",
@@ -233,14 +283,17 @@ where
     }
 
     let mut accept_ok = false;
+    let mut header_count = 0usize;
     loop {
-        let mut line = String::new();
-        let n = reader
-            .read_line(&mut line)
-            .await
-            .map_err(|e| ExposureError::Link(format!("ws client handshake header: {e}")))?;
-        if n == 0 || line == "\r\n" || line == "\n" {
+        let line = read_http_line(&mut reader).await?;
+        if line.is_empty() || line == "\r\n" || line == "\n" {
             break;
+        }
+        header_count += 1;
+        if header_count > MAX_WS_HEADER_LINES {
+            return Err(ExposureError::Link(
+                "ws server response exceeded maximum header count".into(),
+            ));
         }
         if let Some((k, v)) = line.split_once(':') {
             if k.trim().eq_ignore_ascii_case("sec-websocket-accept")
@@ -265,12 +318,8 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let mut reader = BufReader::new(stream);
-    let mut req_line = String::new();
-    let n = reader
-        .read_line(&mut req_line)
-        .await
-        .map_err(|e| ExposureError::Link(format!("ws server read request line: {e}")))?;
-    if n == 0 {
+    let req_line = read_http_line(&mut reader).await?;
+    if req_line.is_empty() {
         return Err(ExposureError::Link("ws client closed before upgrade".into()));
     }
     let req_path = req_line
@@ -291,14 +340,21 @@ where
     }
 
     let mut ws_key: Option<String> = None;
+    let mut header_count = 0usize;
     loop {
-        let mut line = String::new();
-        let hn = reader
-            .read_line(&mut line)
-            .await
-            .map_err(|e| ExposureError::Link(format!("ws server read header: {e}")))?;
-        if hn == 0 || line == "\r\n" || line == "\n" {
+        let line = read_http_line(&mut reader).await?;
+        if line.is_empty() || line == "\r\n" || line == "\n" {
             break;
+        }
+        header_count += 1;
+        if header_count > MAX_WS_HEADER_LINES {
+            let _ = reader
+                .get_mut()
+                .write_all(b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\n\r\n")
+                .await;
+            return Err(ExposureError::Link(
+                "ws client request exceeded maximum header count".into(),
+            ));
         }
         if let Some((k, v)) = line.split_once(':') {
             if k.trim().eq_ignore_ascii_case("sec-websocket-key") {
@@ -377,8 +433,11 @@ impl Transport for WsTransport {
         let expected_path = ep.path.clone();
 
         let (tx, rx) = mpsc::channel(128);
-        tokio::spawn(async move {
+        let accept_task = tokio::spawn(async move {
             loop {
+                if tx.is_closed() {
+                    break;
+                }
                 match tcp_listener.accept().await {
                     Ok((tcp, peer)) => {
                         let _ = tcp.set_nodelay(true);
@@ -395,7 +454,14 @@ impl Transport for WsTransport {
                                         )
                                         .await
                                     }
-                                    _ => return,
+                                    Ok(Err(e)) => {
+                                        tracing::debug!(%peer, error = %e, "wss tls accept handshake failed");
+                                        return;
+                                    }
+                                    Err(_) => {
+                                        tracing::debug!(%peer, "wss tls accept handshake timed out");
+                                        return;
+                                    }
                                 }
                             } else {
                                 tokio::time::timeout(
@@ -404,8 +470,18 @@ impl Transport for WsTransport {
                                 )
                                 .await
                             };
-                            if let Ok(Ok(stream)) = upgraded {
-                                let _ = tx_c.send((stream, peer)).await;
+                            match upgraded {
+                                Ok(Ok(stream)) => {
+                                    if tx_c.send((stream, peer)).await.is_err() {
+                                        tracing::debug!(%peer, "ws listener dropped before queuing connection");
+                                    }
+                                }
+                                Ok(Err(e)) => {
+                                    tracing::debug!(%peer, error = %e, "ws upgrade handshake failed");
+                                }
+                                Err(_) => {
+                                    tracing::debug!(%peer, "ws upgrade handshake timed out");
+                                }
                             }
                         });
                     }
@@ -420,6 +496,7 @@ impl Transport for WsTransport {
         Ok(Box::new(WsTransportListener {
             local_addr,
             rx: Mutex::new(rx),
+            accept_task: Some(accept_task),
         }))
     }
 }

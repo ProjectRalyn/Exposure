@@ -400,6 +400,7 @@ export function defaultTopologyDefaults() {
       default_bucket: null,
       default_antibot: null,
       default_waf: null,
+      default_geo: null,
       intercept_errors: false,
       js_fp_beacon: true,
       js_fp_ttl_secs: 3600,
@@ -531,6 +532,12 @@ export function defaultServiceSpec(egressNode = "") {
     bucket: null,
     antibot: null,
     waf: null,
+    geo: null,
+    inline_bucket: null,
+    inline_antibot: null,
+    inline_waf: null,
+    inline_geo: null,
+    path_rules: [],
     intercept_errors: null,
     js_fp_beacon: null,
     cache: null,
@@ -562,6 +569,7 @@ export function normalizeServiceSpec(raw) {
       bucket: ov?.bucket || null,
       antibot: ov?.antibot || null,
       waf: ov?.waf || null,
+      geo: ov?.geo || null,
       qos: ["low", "normal", "high", "critical"].includes(ov?.qos) ? ov.qos : null,
       source_cidrs: Array.isArray(ov?.source_cidrs) ? ov.source_cidrs.map(String).filter(Boolean) : [],
       intercept_errors: normalizeTri(ov?.intercept_errors),
@@ -574,6 +582,23 @@ export function normalizeServiceSpec(raw) {
   for (const [k, arr] of Object.entries(rawPinned)) {
     if (Array.isArray(arr)) pinned_paths[k] = arr.map(String).filter(Boolean);
   }
+  const path_rules = Array.isArray(src.path_rules)
+    ? src.path_rules.map((pr) => ({
+        url_prefix: pr?.url_prefix || "",
+        bucket: pr?.bucket || null,
+        antibot: pr?.antibot || null,
+        waf: pr?.waf || null,
+        geo: pr?.geo || null,
+        inline_bucket: pr?.inline_bucket ? normalizeBucket(pr.inline_bucket) : null,
+        inline_antibot: pr?.inline_antibot ? normalizeAntibotProfile(pr.inline_antibot) : null,
+        inline_waf: pr?.inline_waf ? normalizeWafConfig(pr.inline_waf) : null,
+        inline_geo: pr?.inline_geo ? normalizeGeoPolicyConfig(pr.inline_geo) : null,
+        source_cidrs: Array.isArray(pr?.source_cidrs) ? pr.source_cidrs.map(String).filter(Boolean) : [],
+        intercept_errors: normalizeTri(pr?.intercept_errors),
+        js_fp_beacon: normalizeTri(pr?.js_fp_beacon),
+        cache: normalizeRuleCacheConfig(pr?.cache),
+      }))
+    : [];
   return {
     hosts: Array.isArray(src.hosts) ? src.hosts.map((s) => String(s).trim()).filter(Boolean) : [],
     url_prefix: src.url_prefix || null,
@@ -587,6 +612,12 @@ export function normalizeServiceSpec(raw) {
     bucket: src.bucket || null,
     antibot: src.antibot || null,
     waf: src.waf || null,
+    geo: src.geo || null,
+    inline_bucket: src.inline_bucket ? normalizeBucket(src.inline_bucket) : null,
+    inline_antibot: src.inline_antibot ? normalizeAntibotProfile(src.inline_antibot) : null,
+    inline_waf: src.inline_waf ? normalizeWafConfig(src.inline_waf) : null,
+    inline_geo: src.inline_geo ? normalizeGeoPolicyConfig(src.inline_geo) : null,
+    path_rules,
     intercept_errors: normalizeTri(src.intercept_errors),
     js_fp_beacon: normalizeTri(src.js_fp_beacon),
     cache: normalizeRuleCacheConfig(src.cache),
@@ -630,6 +661,7 @@ export function defaultNodeSpec() {
       guards: {},
       antibot_sets: {},
       waf_sets: {},
+      geo_sets: {},
       rate_limit_buckets: {},
       tls_certs: [],
       clearance_secret: "",
@@ -637,6 +669,8 @@ export function defaultNodeSpec() {
       default_bucket: null,
       default_antibot: null,
       default_waf: null,
+      default_geo: null,
+      default_geo: null,
       server_header: "",
       js_fp_beacon: null,
       js_fp_ttl_secs: null,
@@ -687,6 +721,7 @@ export function normalizeNode(n) {
   out.ingress.default_bucket = n?.ingress?.default_bucket || null;
   out.ingress.default_antibot = n?.ingress?.default_antibot || null;
   out.ingress.default_waf = n?.ingress?.default_waf || null;
+  out.ingress.default_geo = n?.ingress?.default_geo || null;
   out.ingress.server_header = n?.ingress?.server_header ?? "";
   out.ingress.js_fp_beacon = normalizeTri(n?.ingress?.js_fp_beacon);
   out.ingress.js_fp_ttl_secs =
@@ -718,6 +753,7 @@ export function normalizeNode(n) {
         bucket: r.bucket || null,
         antibot: r.antibot || null,
         waf: r.waf || null,
+        geo: r.geo || null,
         intercept_errors: normalizeTri(r.intercept_errors),
         js_fp_beacon: normalizeTri(r.js_fp_beacon),
         cache: normalizeRuleCacheConfig(r.cache),
@@ -730,6 +766,9 @@ export function normalizeNode(n) {
   const rawWafs = sanitizeRecord(out.ingress.waf_sets);
   out.ingress.waf_sets = {};
   for (const [k, v] of Object.entries(rawWafs)) out.ingress.waf_sets[k] = normalizeWafConfig(v);
+  const rawGeos = sanitizeRecord(out.ingress.geo_sets);
+  out.ingress.geo_sets = {};
+  for (const [k, v] of Object.entries(rawGeos)) out.ingress.geo_sets[k] = normalizeGeoPolicyConfig(v);
   const rawBuckets = sanitizeRecord(out.ingress.rate_limit_buckets);
   out.ingress.rate_limit_buckets = {};
   for (const [k, v] of Object.entries(rawBuckets)) out.ingress.rate_limit_buckets[k] = normalizeBucket(v);
@@ -775,6 +814,7 @@ export function normalizeDefaults(raw) {
       default_bucket: src.ingress?.default_bucket || null,
       default_antibot: src.ingress?.default_antibot || null,
       default_waf: src.ingress?.default_waf || null,
+      default_geo: src.ingress?.default_geo || null,
       intercept_errors: Boolean(src.ingress?.intercept_errors ?? base.ingress.intercept_errors),
       js_fp_beacon: Boolean(src.ingress?.js_fp_beacon ?? base.ingress.js_fp_beacon),
       js_fp_ttl_secs: Number(src.ingress?.js_fp_ttl_secs ?? base.ingress.js_fp_ttl_secs) || 3600,
@@ -839,6 +879,11 @@ export function normalizeSpec(raw) {
   const waf_templates = {};
   for (const [k, v] of Object.entries(rawWafTpls)) {
     waf_templates[k] = normalizeWafConfig(v);
+  }
+  const rawGeoTpls = sanitizeRecord(raw?.geo_templates);
+  const geo_templates = {};
+  for (const [k, v] of Object.entries(rawGeoTpls)) {
+    geo_templates[k] = normalizeGeoPolicyConfig(v);
   }
   const nodes = {};
   if (raw && raw.nodes && typeof raw.nodes === "object") {
@@ -910,6 +955,7 @@ export function normalizeSpec(raw) {
     bucket_templates,
     antibot_templates,
     waf_templates,
+    geo_templates,
     dns_providers,
     domains,
     services,
@@ -1166,6 +1212,7 @@ export function createControlStore({ api }) {
       compareMap("buckets", "Bucket Set", store.savedSpec.bucket_templates, store.spec.bucket_templates);
       compareMap("antibot", "Antibot Set", store.savedSpec.antibot_templates, store.spec.antibot_templates);
       compareMap("waf", "WAF Set", store.savedSpec.waf_templates, store.spec.waf_templates);
+      compareMap("geoblock", "GeoBlock Set", store.savedSpec.geo_templates, store.spec.geo_templates);
       compareMap("maintainers", "Maintainer Template", store.savedSpec.maintainer_templates, store.spec.maintainer_templates);
       if (JSON.stringify(store.savedSpec.links) !== JSON.stringify(store.spec.links)) {
         changes.push({

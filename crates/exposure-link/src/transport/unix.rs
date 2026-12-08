@@ -47,10 +47,30 @@ impl Transport for UnixTransport {
     }
 
     async fn bind(&self, addr: &str) -> Result<Box<dyn TransportListener>> {
+        use std::os::unix::fs::FileTypeExt;
+
         let ep = ParsedEndpoint::parse(addr)?;
         let path = PathBuf::from(&ep.authority);
-        if path.exists() {
-            let _ = std::fs::remove_file(&path);
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                if meta.file_type().is_socket() {
+                    std::fs::remove_file(&path).map_err(|e| {
+                        ExposureError::Link(format!("remove stale unix socket {}: {e}", path.display()))
+                    })?;
+                } else {
+                    return Err(ExposureError::Link(format!(
+                        "unix bind {}: path already exists and is not a socket",
+                        path.display()
+                    )));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(ExposureError::Link(format!(
+                    "unix bind stat {}: {e}",
+                    path.display()
+                )));
+            }
         }
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {

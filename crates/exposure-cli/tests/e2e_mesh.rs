@@ -365,8 +365,8 @@ async fn e2e_mesh_h2_guard_control_and_maintainer() {
                 interval_secs: 10,
                 timeout_ms: 1000,
                 http_path: None,
-                proxy_protocol_v2: None,
-}),
+            }),
+            proxy_protocol_v2: None,
         },
     );
 

@@ -114,6 +114,11 @@ export function createSystemView({ api, store }) {
     return s.defaults.ingress.cache;
   }
 
+  function ensureGd(s) {
+    if (!s.defaults.guard) s.defaults.guard = defaultTopologyDefaults().guard;
+    return s.defaults.guard;
+  }
+
   function mountDefaults(body) {
     createViewShell(body, {
       key: "defaults",
@@ -136,6 +141,9 @@ export function createSystemView({ api, store }) {
               </label>
               <label><span>Default WAF Set</span>
                 <select id="sd-ig-dwf"><option value="">(none)</option></select>
+              </label>
+              <label><span>${esc(t("Default GeoBlock Set"))}</span>
+                <select id="sd-ig-dgeo"><option value="">(none)</option></select>
               </label>
               <label><span>Cert Store Dir</span>
                 <input id="sd-ig-cdir" type="text" placeholder="./data/ingress-certs" />
@@ -169,6 +177,9 @@ export function createSystemView({ api, store }) {
               <label><span>Timeout (ms)</span>
                 <input id="sd-eg-to" type="number" min="100" />
               </label>
+              <label class="span-2"><span>${esc(t("Default CA Cert Path"))}</span>
+                <input id="sd-eg-ca" type="text" placeholder="/etc/ssl/certs/backend-ca.pem" />
+              </label>
             </div>
             <div class="tri-list" style="margin-top:12px;">
               ${renderBinSlider({ attrName: "data-sd-eg-bin", attrVal: "tls", label: "Backend TLS", val: false })}
@@ -188,11 +199,36 @@ export function createSystemView({ api, store }) {
             <div class="form-grid">
               <label><span>Memory Budget (MiB)</span><input id="sd-ca-mem" type="number" min="1" /></label>
               <label><span>Max Object (MiB)</span><input id="sd-ca-obj" type="number" min="1" /></label>
+              <label><span>${esc(t("Max Cache Entries"))}</span><input id="sd-ca-entries" type="number" min="100" /></label>
               <label><span>${esc(t("Cache TTL Override (s)"))}</span><input id="sd-ca-ttl" type="number" min="0" /></label>
               <label><span>Stale-if-Error (s)</span><input id="sd-ca-stale" type="number" min="0" /></label>
+              <label><span>${esc(t("Cacheable Statuses (CSV)"))}</span>
+                <input id="sd-ca-statuses" type="text" placeholder="200, 203, 204, 301, 404" />
+              </label>
               <label class="span-2"><span>Bypass Cookie Prefixes (CSV)</span>
                 <input id="sd-ca-ck" type="text" placeholder="session=, auth_" />
               </label>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-header"><h3>${esc(t("Antibot / Guard Defaults"))}</h3></div>
+            <p class="muted-sm" style="margin-bottom:10px;">${esc(t("Inherited by Antibot sets whose sliders are set to Default, and used as initial values when creating new Antibot sets."))}</p>
+            <div class="tri-list" style="margin-bottom:12px;">
+              ${renderBinSlider({ attrName: "data-sd-gd-bin", attrVal: "bind_ua", label: "Bind Clearance to User-Agent", val: true })}
+              ${renderBinSlider({ attrName: "data-sd-gd-bin", attrVal: "bind_ip_prefix", label: "Bind Clearance to IP /24 Prefix", val: true })}
+              ${renderBinSlider({ attrName: "data-sd-gd-bin", attrVal: "block_bots", label: "Block Known Bot User-Agents", val: false })}
+              ${renderBinSlider({ attrName: "data-sd-gd-bin", attrVal: "browser_only", label: "Browser-Only Mode", val: false })}
+              ${renderBinSlider({ attrName: "data-sd-gd-bin", attrVal: "block_headless", label: "Block Headless Browsers", val: true })}
+              ${renderBinSlider({ attrName: "data-sd-gd-bin", attrVal: "require_client_fp", label: "Require Client JS Fingerprint", val: false })}
+              ${renderBinSlider({ attrName: "data-sd-gd-bin", attrVal: "js_fp_beacon", label: "Inject Passive JS FP Beacon", val: true })}
+            </div>
+            <div class="form-grid">
+              <label><span>${esc(t("Default Challenge Score"))}</span><input id="sd-gd-ch" type="number" min="0" max="100" /></label>
+              <label><span>${esc(t("Default Reject Score"))}</span><input id="sd-gd-rej" type="number" min="0" max="100" /></label>
+              <label><span>${esc(t("Default PoW Bits"))}</span><input id="sd-gd-pow" type="number" min="4" max="28" /></label>
+              <label><span>${esc(t("Default Clearance TTL (s)"))}</span><input id="sd-gd-ttl" type="number" min="10" /></label>
+              <label><span>${esc(t("Guard JS FP TTL (s)"))}</span><input id="sd-gd-fpttl" type="number" min="60" /></label>
             </div>
           </div>
 
@@ -242,6 +278,7 @@ export function createSystemView({ api, store }) {
         el("sd-ig-dbk")?.addEventListener("change", (ev) => store.mutate((s) => { s.defaults.ingress.default_bucket = ev.target.value || null; }, false));
         el("sd-ig-dab")?.addEventListener("change", (ev) => store.mutate((s) => { s.defaults.ingress.default_antibot = ev.target.value || null; }, false));
         el("sd-ig-dwf")?.addEventListener("change", (ev) => store.mutate((s) => { s.defaults.ingress.default_waf = ev.target.value || null; }, false));
+        el("sd-ig-dgeo")?.addEventListener("change", (ev) => store.mutate((s) => { s.defaults.ingress.default_geo = ev.target.value || null; }, false));
         el("sd-ig-cdir")?.addEventListener("input", (ev) => store.mutate((s) => { s.defaults.ingress.cert_store_dir = ev.target.value.trim() || null; }, false));
         el("sd-ig-ttl")?.addEventListener("input", (ev) => store.mutate((s) => { s.defaults.ingress.js_fp_ttl_secs = parseNum(ev.target.value, 3600, 60); }, false));
         el("sd-ig-sec")?.addEventListener("input", (ev) => store.mutate((s) => { s.defaults.ingress.clearance_secret = ev.target.value.trim(); }, false));
@@ -256,6 +293,7 @@ export function createSystemView({ api, store }) {
 
         el("sd-eg-proto")?.addEventListener("change", (ev) => store.mutate((s) => { s.defaults.egress.protocol = ev.target.value; }, false));
         el("sd-eg-to")?.addEventListener("input", (ev) => store.mutate((s) => { s.defaults.egress.timeout_ms = parseNum(ev.target.value, 30000, 100); }, false));
+        el("sd-eg-ca")?.addEventListener("input", (ev) => store.mutate((s) => { s.defaults.egress.ca_cert_path = ev.target.value.trim() || null; }, false));
         wireBinSliders(container, "data-sd-eg-bin", (f, v) => store.mutate((s) => { s.defaults.egress[f] = v; }, false));
 
         wireBinSliders(container, "data-sd-ll-bin", (f, v) => store.mutate((s) => { s.defaults.link_listener[f] = v; }, false));
@@ -280,9 +318,23 @@ export function createSystemView({ api, store }) {
         wireBinSliders(container, "data-sd-ca-bin", (f, v) => store.mutate((s) => { ensureCa(s)[f] = v; }, false));
         el("sd-ca-mem")?.addEventListener("input", (ev) => store.mutate((s) => { ensureCa(s).max_memory_bytes = parseNum(ev.target.value, 64, 1, 16384) * 1048576; }, false));
         el("sd-ca-obj")?.addEventListener("input", (ev) => store.mutate((s) => { ensureCa(s).max_object_bytes = parseNum(ev.target.value, 4, 1, 512) * 1048576; }, false));
+        el("sd-ca-entries")?.addEventListener("input", (ev) => store.mutate((s) => { ensureCa(s).max_entries = parseNum(ev.target.value, 10000, 100); }, false));
         el("sd-ca-ttl")?.addEventListener("input", (ev) => store.mutate((s) => { ensureCa(s).override_ttl_secs = parseNum(ev.target.value, 60, 0); }, false));
         el("sd-ca-stale")?.addEventListener("input", (ev) => store.mutate((s) => { ensureCa(s).stale_if_error_secs = parseNum(ev.target.value, 300, 0); }, false));
+        el("sd-ca-statuses")?.addEventListener("input", (ev) => store.mutate((s) => {
+          ensureCa(s).cacheable_statuses = ev.target.value
+            .split(",")
+            .map((x) => Number(x.trim()))
+            .filter((n) => Number.isInteger(n) && n >= 100 && n <= 599);
+        }, false));
         el("sd-ca-ck")?.addEventListener("input", (ev) => store.mutate((s) => { ensureCa(s).bypass_cookie_prefixes = ev.target.value.split(",").map((x) => x.trim()).filter(Boolean); }, false));
+
+        wireBinSliders(container, "data-sd-gd-bin", (f, v) => store.mutate((s) => { ensureGd(s)[f] = v; }, false));
+        el("sd-gd-ch")?.addEventListener("input", (ev) => store.mutate((s) => { ensureGd(s).challenge_threshold = parseNum(ev.target.value, 50, 0, 100); }, false));
+        el("sd-gd-rej")?.addEventListener("input", (ev) => store.mutate((s) => { ensureGd(s).reject_threshold = parseNum(ev.target.value, 85, 0, 100); }, false));
+        el("sd-gd-pow")?.addEventListener("input", (ev) => store.mutate((s) => { ensureGd(s).pow_difficulty = parseNum(ev.target.value, 16, 4, 28); }, false));
+        el("sd-gd-ttl")?.addEventListener("input", (ev) => store.mutate((s) => { ensureGd(s).clearance_ttl_secs = parseNum(ev.target.value, 600, 10); }, false));
+        el("sd-gd-fpttl")?.addEventListener("input", (ev) => store.mutate((s) => { ensureGd(s).js_fp_ttl_secs = parseNum(ev.target.value, 3600, 60); }, false));
       },
     });
   }
@@ -315,11 +367,13 @@ export function createSystemView({ api, store }) {
     syncSelectOptions(el("sd-ig-dbk"), Object.keys(store.spec.bucket_templates || {}).sort(), "(none)");
     syncSelectOptions(el("sd-ig-dab"), Object.keys(store.spec.antibot_templates || {}).sort(), "(none)");
     syncSelectOptions(el("sd-ig-dwf"), Object.keys(store.spec.waf_templates || {}).sort(), "(none)");
+    syncSelectOptions(el("sd-ig-dgeo"), Object.keys(store.spec.geo_templates || {}).sort(), "(none)");
 
     syncInputValue(el("sd-ig-srv"), ig.server_header || "nginx");
     syncInputValue(el("sd-ig-dbk"), ig.default_bucket || "");
     syncInputValue(el("sd-ig-dab"), ig.default_antibot || "");
     syncInputValue(el("sd-ig-dwf"), ig.default_waf || "");
+    syncInputValue(el("sd-ig-dgeo"), ig.default_geo || "");
     syncInputValue(el("sd-ig-cdir"), ig.cert_store_dir || "");
     syncInputValue(el("sd-ig-ttl"), ig.js_fp_ttl_secs ?? 3600);
     syncInputValue(el("sd-ig-sec"), ig.clearance_secret || "");
@@ -328,6 +382,7 @@ export function createSystemView({ api, store }) {
 
     syncInputValue(el("sd-eg-proto"), eg.protocol || "auto");
     syncInputValue(el("sd-eg-to"), eg.timeout_ms ?? 30000);
+    syncInputValue(el("sd-eg-ca"), eg.ca_cert_path || "");
     syncBinSlider(body, "data-sd-eg-bin", "tls", eg.tls);
     syncBinSlider(body, "data-sd-eg-bin", "insecure_skip_verify", eg.insecure_skip_verify);
     syncBinSlider(body, "data-sd-eg-bin", "allow_any_origin", eg.allow_any_origin);
@@ -338,9 +393,25 @@ export function createSystemView({ api, store }) {
     syncBinSlider(body, "data-sd-ca-bin", "ignore_query_string", ca.ignore_query_string);
     syncInputValue(el("sd-ca-mem"), Math.round((ca.max_memory_bytes || 67108864) / 1048576));
     syncInputValue(el("sd-ca-obj"), Math.max(1, Math.round((ca.max_object_bytes || 4194304) / 1048576)));
+    syncInputValue(el("sd-ca-entries"), ca.max_entries ?? 10000);
     syncInputValue(el("sd-ca-ttl"), ca.override_ttl_secs ?? 60);
     syncInputValue(el("sd-ca-stale"), ca.stale_if_error_secs ?? 300);
+    syncInputValue(el("sd-ca-statuses"), (ca.cacheable_statuses || []).join(", "));
     syncInputValue(el("sd-ca-ck"), (ca.bypass_cookie_prefixes || []).join(", "));
+
+    const gd = defs.guard || defaultTopologyDefaults().guard;
+    syncBinSlider(body, "data-sd-gd-bin", "bind_ua", gd.bind_ua);
+    syncBinSlider(body, "data-sd-gd-bin", "bind_ip_prefix", gd.bind_ip_prefix);
+    syncBinSlider(body, "data-sd-gd-bin", "block_bots", gd.block_bots);
+    syncBinSlider(body, "data-sd-gd-bin", "browser_only", gd.browser_only);
+    syncBinSlider(body, "data-sd-gd-bin", "block_headless", gd.block_headless);
+    syncBinSlider(body, "data-sd-gd-bin", "require_client_fp", gd.require_client_fp);
+    syncBinSlider(body, "data-sd-gd-bin", "js_fp_beacon", gd.js_fp_beacon);
+    syncInputValue(el("sd-gd-ch"), gd.challenge_threshold ?? 50);
+    syncInputValue(el("sd-gd-rej"), gd.reject_threshold ?? 85);
+    syncInputValue(el("sd-gd-pow"), gd.pow_difficulty ?? 16);
+    syncInputValue(el("sd-gd-ttl"), gd.clearance_ttl_secs ?? 600);
+    syncInputValue(el("sd-gd-fpttl"), gd.js_fp_ttl_secs ?? 3600);
 
     syncBinSlider(body, "data-sd-ll-bin", "allow_on_demand", ll.allow_on_demand);
     syncBinSlider(body, "data-sd-ll-bin", "allow_tunnel", ll.allow_tunnel);

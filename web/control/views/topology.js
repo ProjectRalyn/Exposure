@@ -257,13 +257,37 @@ export function createTopologyView({ api, store, navigate }) {
     return { nodes, edgePairs, hasErr };
   }
 
+  function rewriteListenAddrForDial(listenAddr, targetIp) {
+    const raw = String(listenAddr || "").trim();
+    if (!raw) return `${targetIp}:10802`;
+    const parsed = splitTransportAddr(raw);
+    if (parsed.scheme === "unix") return raw;
+    const [mainPart, queryPart] = parsed.rest.split("?");
+    const slashIdx = mainPart.indexOf("/");
+    const authority = slashIdx >= 0 ? mainPart.slice(0, slashIdx) : mainPart;
+    const path = slashIdx >= 0 ? mainPart.slice(slashIdx) : "";
+    const port = authority.includes(":") ? authority.split(":").pop() : "10802";
+    const hp = targetIp.includes(":") && !targetIp.startsWith("[") ? `[${targetIp}]:${port}` : `${targetIp}:${port}`;
+    const keptQuery = queryPart
+      ? queryPart
+          .split("&")
+          .filter((pair) => {
+            const k = pair.split("=")[0].trim().toLowerCase();
+            return pair && k !== "cert" && k !== "key";
+          })
+          .join("&")
+      : "";
+    const fullRest = `${hp}${path}${keptQuery ? `?${keptQuery}` : ""}`;
+    return joinTransportAddr(parsed.scheme, fullRest);
+  }
+
   function createLinkBetween(fromTag, toTag) {
     if (!fromTag || !toTag || fromTag === toTag) return;
     const toNode = store.spec.nodes[toTag];
     const fromNode = store.spec.nodes[fromTag];
     const targetListen = toNode?.link_listener?.listen_addr || "0.0.0.0:10802";
-    const port = targetListen.includes(":") ? targetListen.split(":").pop() : "10802";
     const targetIp = toNode?.external_ips?.[0] || `${toTag}.internal`;
+    const dialAddr = rewriteListenAddrForDial(targetListen, targetIp);
     const isTunnel = fromNode?.roles?.egress && !fromNode?.link_listener;
     let newIdx = 0;
     store.mutate((s) => {
@@ -273,16 +297,22 @@ export function createTopologyView({ api, store, navigate }) {
         peer_tag: null,
         mode: isTunnel ? "tunnel" : "on-demand",
         tunnel_direction: isTunnel ? "outbound" : null,
-        bidirectional: false,
+        bidirectional: !isTunnel,
         expected_client_addr: null,
         max_bandwidth_bps: null,
-        endpoints: [{ address: `${targetIp}:${port}`, priority: 10, weight: 100 }],
+        endpoints: [{ address: dialAddr, priority: 10, weight: 100 }],
         reverse_endpoints: [],
       });
       newIdx = s.links.length - 1;
     });
     state.selected = { type: "link", index: newIdx };
-    showToast(`Created ${isTunnel ? "tunnel" : "on-demand"} link: ${fromTag} → ${toTag}`);
+    showToast(
+      t("Created {mode} link: {from} → {to}", {
+        mode: isTunnel ? t("tunnel") : t("on-demand"),
+        from: fromTag,
+        to: toTag,
+      })
+    );
     update("mutate");
   }
 
@@ -790,32 +820,48 @@ export function createTopologyView({ api, store, navigate }) {
 
   function mountNodeInspector(box, tag) {
     box.innerHTML = `
-      <div class="inspector-header" style="display:flex;align-items:center;justify-content:space-between;gap:10px;">
-        <div style="min-width:0;">
-          <div class="inspector-title mono" id="ins-node-tag" style="overflow:hidden;text-overflow:ellipsis;">${esc(tag)}</div>
-          <div class="inspector-sub"><span id="ins-node-status" class="pill warn">DRAFT</span></div>
+      <div class="topo-insp-head">
+        <div class="topo-insp-head-meta">
+          <div class="topo-insp-title-row">
+            <div class="inspector-title mono" id="ins-node-tag" style="overflow:hidden;text-overflow:ellipsis;">${esc(tag)}</div>
+            <span id="ins-node-status" class="pill warn">${esc(t("DRAFT"))}</span>
+          </div>
+          <div class="tag-list" id="ins-node-roles"></div>
         </div>
         <button type="button" id="ins-edit-host" class="btn sm primary">${esc(t("Configure Host →"))}</button>
       </div>
       <div class="insp-body">
         <div class="inspector-sec">
           <div class="inspector-sec-head"><span>${esc(t("Host Summary"))}</span></div>
-          <div class="tag-list" id="ins-node-roles"></div>
-          <div class="muted-sm">External IPs: <code id="ins-node-ips">-</code></div>
-          <div class="muted-sm">Mesh Listener: <code id="ins-node-listener">outbound-only</code></div>
+          <div class="topo-kv-grid">
+            <div class="topo-kv topo-kv-full">
+              <span class="topo-kv-lbl">${esc(t("External IPs"))}</span>
+              <span class="topo-kv-val" id="ins-node-ips">-</span>
+            </div>
+            <div class="topo-kv topo-kv-full">
+              <span class="topo-kv-lbl">${esc(t("Mesh Listener"))}</span>
+              <span class="topo-kv-val">
+                <span id="ins-node-listener">-</span>
+                <span id="ins-node-listener-scheme" class="topo-scheme-badge hidden">TCP</span>
+              </span>
+            </div>
+          </div>
         </div>
 
         <div class="inspector-sec">
-          <div class="inspector-sec-head"><span id="ins-node-links-title"></span></div>
+          <div class="inspector-sec-head">
+            <span id="ins-node-links-title"></span>
+          </div>
           <div id="ins-node-links" class="diff-list"></div>
         </div>
 
         <div class="inspector-sec">
           <div class="inspector-sec-head">
             <span id="ins-node-svcs-title"></span>
-            <button type="button" id="ins-edit-svcs" class="btn sm">${esc(t("Manage Services →"))}</button>
+            <button type="button" id="ins-edit-svcs" class="btn sm ghost">${esc(t("Manage Services →"))}</button>
           </div>
           <div class="tag-list" id="ins-node-svcs"></div>
+          <div class="muted-sm" id="ins-node-svcs-hint">${esc(t("Click any service chip to trace its mesh path on the canvas."))}</div>
         </div>
       </div>
     `;
@@ -831,7 +877,8 @@ export function createTopologyView({ api, store, navigate }) {
     el("ins-node-svcs")?.addEventListener("click", (ev) => {
       const btn = ev.target.closest("[data-ins-trace]");
       if (!btn) return;
-      state.tracedService = btn.dataset.insTrace;
+      const sName = btn.dataset.insTrace;
+      state.tracedService = state.tracedService === sName ? "" : sName;
       update("trace");
     });
   }
@@ -843,39 +890,58 @@ export function createTopologyView({ api, store, navigate }) {
     const statusEl = el("ins-node-status");
     if (statusEl) {
       statusEl.className = `pill ${live?.online ? "ok" : live ? "err" : "warn"}`;
-      patchText(statusEl, live ? (live.online ? "ONLINE" : "OFFLINE") : "DRAFT");
+      patchText(statusEl, live ? (live.online ? t("Online") : t("Offline")) : t("DRAFT"));
     }
 
     const rolesHtml =
       ["ingress", "relay", "egress", "maintainer"]
         .filter((r) => node.roles?.[r])
         .map((r) => `<span class="role-chip ${r}">${r}</span>`)
-        .join("") || `<span class="muted-sm">No roles</span>`;
+        .join("") || `<span class="muted-sm">${esc(t("No roles"))}</span>`;
     patchHtml(el("ins-node-roles"), rolesHtml, { guardFocus: false });
-    patchText(el("ins-node-ips"), (node.external_ips || []).join(", ") || "-");
-    patchText(el("ins-node-listener"), node.link_listener?.listen_addr || "outbound-only");
+    patchText(el("ins-node-ips"), (node.external_ips || []).join(", ") || "—");
+
+    const rawListen = node.link_listener?.listen_addr?.trim() || "";
+    const parsedListen = rawListen ? splitTransportAddr(rawListen) : null;
+    patchText(el("ins-node-listener"), rawListen || t("Outbound Only"));
+    const schemeBadge = el("ins-node-listener-scheme");
+    if (schemeBadge) {
+      patchClass(schemeBadge, "hidden", !parsedListen);
+      if (parsedListen) patchText(schemeBadge, parsedListen.scheme.toUpperCase());
+    }
 
     const adjLinks = (store.spec.links || [])
       .map((l, idx) => ({ l, idx }))
       .filter(({ l }) => l.from === tag || l.to === tag);
-    patchText(el("ins-node-links-title"), `Connected Mesh Links (${adjLinks.length})`);
+    patchText(el("ins-node-links-title"), `${t("Connected Mesh Links")} (${adjLinks.length})`);
     reconcileList(el("ins-node-links"), adjLinks, {
       getKey: ({ idx }) => String(idx),
       create: () => {
         const div = document.createElement("div");
-        div.className = "diff-row";
-        div.style.cursor = "pointer";
-        div.innerHTML = `<div data-lk-pair></div><span class="pill" data-lk-mode></span>`;
+        div.className = "topo-link-row";
+        div.innerHTML = `
+          <div class="topo-link-row-pair" data-lk-pair></div>
+          <div class="topo-link-row-meta">
+            <span class="pill" data-lk-mode></span>
+            <span class="topo-link-chevron">›</span>
+          </div>`;
         return div;
       },
       update: (div, { l, idx }) => {
         div.dataset.insSelLink = String(idx);
-        patchHtml(div.querySelector("[data-lk-pair]"), `<code>${esc(l.from)}</code> → <code>${esc(l.to)}</code>`, {
-          guardFocus: false,
-        });
-        patchText(div.querySelector("[data-lk-mode]"), l.mode);
+        const arrow = l.mode === "on-demand" && l.bidirectional !== false ? "↔" : "→";
+        patchHtml(
+          div.querySelector("[data-lk-pair]"),
+          `<span>${esc(l.from)}</span><span class="muted-sm">${arrow}</span><span>${esc(l.to)}</span>`,
+          { guardFocus: false }
+        );
+        const modeEl = div.querySelector("[data-lk-mode]");
+        if (modeEl) {
+          modeEl.className = `pill ${l.mode === "tunnel" ? "info" : ""}`;
+          patchText(modeEl, l.mode);
+        }
       },
-      emptyHtml: `<div class="muted-sm">No mesh links connected. Use Connect mode or drag the right port to link.</div>`,
+      emptyHtml: `<div class="muted-sm">${esc(t("No mesh links connected. Use Connect mode or drag the right port to link."))}</div>`,
     });
 
     const svcs = Object.entries(store.spec.services || {})
@@ -884,23 +950,24 @@ export function createTopologyView({ api, store, navigate }) {
           s.egress?.node === tag || (node.roles?.ingress && resolveServiceTargetIngresses(store.spec, s).includes(tag))
       )
       .map(([n]) => n);
-    patchText(el("ins-node-svcs-title"), `Services (${svcs.length})`);
+    patchText(el("ins-node-svcs-title"), `${t("Services")} (${svcs.length})`);
+    patchClass(el("ins-node-svcs-hint"), "hidden", svcs.length === 0);
     reconcileList(el("ins-node-svcs"), svcs, {
       getKey: (s) => s,
       create: (s) => {
         const btn = document.createElement("button");
         btn.type = "button";
-        btn.className = "acl-chip";
-        btn.style.cursor = "pointer";
+        btn.className = "topo-svc-chip";
         btn.dataset.insTrace = s;
         btn.textContent = s;
         return btn;
       },
       update: (btn, s) => {
         btn.dataset.insTrace = s;
+        patchClass(btn, "active", state.tracedService === s);
         patchText(btn, s);
       },
-      emptyHtml: `<span class="muted-sm">None</span>`,
+      emptyHtml: `<span class="muted-sm">${esc(t("None"))}</span>`,
     });
   }
 
@@ -921,25 +988,27 @@ export function createTopologyView({ api, store, navigate }) {
             : ["ws", "wss", "h2", "h2c"].includes(parsed.scheme)
               ? "host:10802/exposure-tunnel"
               : "host:10802";
+        const title = kind === "fwd" ? t("Endpoint") : t("Reverse Endpoint");
         return `
-      <div class="subcard">
-        <div class="subcard-head">
-          <span>${kind === "fwd" ? "Endpoint" : "Reverse Endpoint"} #${i + 1}</span>
-          <button type="button" class="btn sm danger icon-only" data-lk-del-ep="${kind}:${i}" aria-label="Remove">×</button>
+      <div class="topo-ep-card">
+        <div class="topo-ep-head">
+          <span class="topo-ep-title">
+            <span>${esc(title)} #${i + 1}</span>
+            <span class="topo-scheme-badge" data-lk-ep-badge="${kind}:${i}">${esc(parsed.scheme.toUpperCase())}</span>
+          </span>
+          <button type="button" class="btn sm danger icon-only" data-lk-del-ep="${kind}:${i}" aria-label="${esc(t("Remove"))}">×</button>
         </div>
+        <label><span>${esc(t("Transport"))}</span>
+          <select data-lk-ep-scheme="${kind}:${i}">
+            ${LINK_TRANSPORT_SCHEMES.map(([k, lbl]) => `<option value="${k}" ${parsed.scheme === k ? "selected" : ""}>${esc(t(lbl))}</option>`).join("")}
+          </select>
+        </label>
+        <label><span>${esc(t("Endpoint Address"))}</span>
+          <input type="text" class="mono" data-lk-ep-addr="${kind}:${i}" value="${esc(parsed.rest)}" placeholder="${esc(placeholder)}" />
+        </label>
         <div class="inspector-row">
-          <label style="flex:0.85;"><span>${esc(t("Transport"))}</span>
-            <select data-lk-ep-scheme="${kind}:${i}">
-              ${LINK_TRANSPORT_SCHEMES.map(([k, lbl]) => `<option value="${k}" ${parsed.scheme === k ? "selected" : ""}>${esc(lbl)}</option>`).join("")}
-            </select>
-          </label>
-          <label style="flex:1.4;"><span>${esc(t("Endpoint Address"))}</span>
-            <input type="text" data-lk-ep-addr="${kind}:${i}" value="${esc(parsed.rest)}" placeholder="${esc(placeholder)}" />
-          </label>
-        </div>
-        <div class="inspector-row">
-          <label><span>Priority</span><input type="number" data-lk-ep-prio="${kind}:${i}" value="${ep.priority ?? 10}" /></label>
-          <label><span>Weight</span><input type="number" data-lk-ep-wt="${kind}:${i}" value="${ep.weight ?? 100}" /></label>
+          <label><span>${esc(t("Priority"))}</span><input type="number" data-lk-ep-prio="${kind}:${i}" value="${ep.priority ?? 10}" /></label>
+          <label><span>${esc(t("Weight"))}</span><input type="number" data-lk-ep-wt="${kind}:${i}" value="${ep.weight ?? 100}" /></label>
         </div>
       </div>`;
       })
@@ -950,62 +1019,66 @@ export function createTopologyView({ api, store, navigate }) {
     const link = store.spec.links?.[idx];
     if (!link) return;
     const maxMbps = link.max_bandwidth_bps ? (link.max_bandwidth_bps / 125000).toFixed(2).replace(/\.?0+$/, "") : "";
+    const isOnDemand = link.mode === "on-demand";
 
     box.innerHTML = `
-      <div class="inspector-header" style="display:flex;align-items:center;justify-content:space-between;gap:10px;">
-        <div style="min-width:0;">
+      <div class="topo-insp-head">
+        <div class="topo-insp-head-meta">
           <div class="inspector-title">${esc(t("Mesh Link"))}</div>
-          <div class="inspector-sub" id="lk-pair-sub"><code>${esc(link.from)}</code> ${link.mode === "on-demand" ? "↔" : "→"} <code>${esc(link.to)}</code></div>
+          <div class="topo-insp-route" id="lk-pair-sub">
+            <span class="topo-insp-node-pill">${esc(link.from)}</span>
+            <span>${isOnDemand ? "↔" : "→"}</span>
+            <span class="topo-insp-node-pill">${esc(link.to)}</span>
+          </div>
         </div>
         <button type="button" id="lk-del" class="btn sm danger">${esc(t("Delete Link"))}</button>
       </div>
       <div class="insp-body">
+        <div id="lk-live-health" class="topo-live-strip hidden"></div>
+
         <div class="inspector-sec">
+          <div class="inspector-sec-head"><span>${esc(t("Link Mode"))}</span></div>
+          <div class="topo-mode-seg" role="group" aria-label="${esc(t("Link Mode"))}">
+            <button type="button" class="topo-mode-btn ${isOnDemand ? "active" : ""}" data-lk-mode-btn="on-demand">${esc(t("On-Demand (Bidirectional)"))}</button>
+            <button type="button" class="topo-mode-btn ${!isOnDemand ? "active" : ""}" data-lk-mode-btn="tunnel">${esc(t("Reverse Tunnel (NAT)"))}</button>
+          </div>
+        </div>
+
+        <div class="topo-settings-card">
           <div class="inspector-row">
-            <label><span>Link Mode</span>
-              <select id="lk-mode">
-                <option value="on-demand" ${link.mode === "on-demand" ? "selected" : ""}>on-demand (bidirectional)</option>
-                <option value="tunnel" ${link.mode === "tunnel" ? "selected" : ""}>tunnel (NAT outbound)</option>
-              </select>
+            <label><span>${esc(t("Peer Tag (optional)"))}</span>
+              <input id="lk-ptag" type="text" class="mono" value="${esc(link.peer_tag || "")}" placeholder="${esc(link.to)}" />
             </label>
-            <label><span>Peer Tag (optional)</span>
-              <input id="lk-ptag" type="text" value="${esc(link.peer_tag || "")}" placeholder="${esc(link.to)}" />
+            <label><span>${esc(t("Max Bandwidth (Mbps)"))}</span>
+              <input id="lk-max-bw" type="number" min="0" step="0.1" value="${esc(maxMbps)}" placeholder="${esc(t("Unlimited"))}" />
             </label>
           </div>
           ${
-            link.mode === "on-demand"
+            isOnDemand
               ? `<div class="muted-sm">${esc(t("On-demand links operate in bidirectional mode. Supports tcp, tls, quic, ws, wss, h2c, h2, and unix transports."))}</div>`
-              : `<div class="inspector-row">
-                  <label><span>Expected Client IP/CIDR (optional)</span>
-                    <input id="lk-exp-ip" type="text" value="${esc(link.expected_client_addr || "")}" placeholder="203.0.113.5" />
-                  </label>
+              : `<label><span>${esc(t("Expected Client IP/CIDR (optional)"))}</span>
+                  <input id="lk-exp-ip" type="text" class="mono" value="${esc(link.expected_client_addr || "")}" placeholder="203.0.113.5" />
+                </label>
+                <div class="btn-row">
+                  <button type="button" id="lk-swap" class="btn sm" style="width:100%;">⇄ ${esc(t("Swap Dialer / Target"))}</button>
                 </div>`
-          }
-          <label><span>Max Bandwidth (Mbps, blank = unlimited)</span>
-            <input id="lk-max-bw" type="number" min="0" step="0.1" value="${esc(maxMbps)}" placeholder="Unlimited" />
-          </label>
-          <div id="lk-live-health" class="muted-sm hidden"></div>
-          ${
-            link.mode === "tunnel"
-              ? `<div class="btn-row"><button type="button" id="lk-swap" class="btn sm">${esc(t("Swap Dialer / Target"))}</button></div>`
-              : ""
           }
         </div>
 
         <div class="inspector-sec">
           <div class="inspector-sec-head">
-            <span id="lk-fwd-head">${esc(link.from)} → ${esc(link.to)} Endpoints (${(link.endpoints || []).length})</span>
-            <button type="button" id="lk-add-fwd" class="btn sm">+ Endpoint</button>
+            <span id="lk-fwd-head" class="mono" style="font-size:11.5px;">${esc(link.from)} → ${esc(link.to)} · ${esc(t("Endpoints"))} (${(link.endpoints || []).length})</span>
+            <button type="button" id="lk-add-fwd" class="btn sm primary">+ ${esc(t("Endpoint"))}</button>
           </div>
           ${renderEpCardsHtml(link.endpoints, "fwd")}
         </div>
 
         ${
-          link.mode === "on-demand"
+          isOnDemand
             ? `<div class="inspector-sec">
                 <div class="inspector-sec-head">
-                  <span id="lk-rev-head">${esc(link.to)} → ${esc(link.from)} Reverse Endpoints (${(link.reverse_endpoints || []).length})</span>
-                  <button type="button" id="lk-add-rev" class="btn sm">+ Reverse EP</button>
+                  <span id="lk-rev-head" class="mono" style="font-size:11.5px;">${esc(link.to)} → ${esc(link.from)} · ${esc(t("Reverse Endpoints"))} (${(link.reverse_endpoints || []).length})</span>
+                  <button type="button" id="lk-add-rev" class="btn sm">+ ${esc(t("Reverse EP"))}</button>
                 </div>
                 ${renderEpCardsHtml(link.reverse_endpoints, "rev")}
               </div>`
@@ -1032,30 +1105,22 @@ export function createTopologyView({ api, store, navigate }) {
       });
       update("mutate");
     });
-    el("lk-mode")?.addEventListener("change", (ev) => {
-      store.mutate((s) => {
-        s.links[idx].mode = ev.target.value;
-        s.links[idx].tunnel_direction = ev.target.value === "tunnel" ? "outbound" : null;
-        s.links[idx].bidirectional = ev.target.value === "on-demand";
+    box.querySelectorAll("[data-lk-mode-btn]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const nextMode = btn.dataset.lkModeBtn;
+        if (store.spec.links?.[idx]?.mode === nextMode) return;
+        store.mutate((s) => {
+          s.links[idx].mode = nextMode;
+          s.links[idx].tunnel_direction = nextMode === "tunnel" ? "outbound" : null;
+          s.links[idx].bidirectional = nextMode === "on-demand";
+        });
+        update("mutate");
       });
-      update("mutate");
-    });
-    el("lk-tdir")?.addEventListener("change", (ev) => {
-      store.mutate((s) => {
-        s.links[idx].tunnel_direction = ev.target.value;
-      });
-      syncEdges();
     });
     el("lk-ptag")?.addEventListener("input", (ev) => {
       store.mutate((s) => {
         s.links[idx].peer_tag = ev.target.value.trim() || null;
       }, false);
-    });
-    el("lk-bidi")?.addEventListener("change", (ev) => {
-      store.mutate((s) => {
-        s.links[idx].bidirectional = ev.target.checked;
-      });
-      update("mutate");
     });
     el("lk-exp-ip")?.addEventListener("input", (ev) => {
       store.mutate((s) => {
@@ -1072,17 +1137,31 @@ export function createTopologyView({ api, store, navigate }) {
     el("lk-add-fwd")?.addEventListener("click", () => {
       const cur = store.spec.links?.[idx];
       if (!cur) return;
+      const toNode = store.spec.nodes?.[cur.to];
+      const targetListen = toNode?.link_listener?.listen_addr || "0.0.0.0:10802";
+      const targetIp = toNode?.external_ips?.[0] || `${cur.to}.internal`;
       store.mutate((s) => {
-        s.links[idx].endpoints.push({ address: `${cur.to}.internal:10802`, priority: 10, weight: 100 });
+        s.links[idx].endpoints.push({
+          address: rewriteListenAddrForDial(targetListen, targetIp),
+          priority: 10,
+          weight: 100,
+        });
       });
       update("mutate");
     });
     el("lk-add-rev")?.addEventListener("click", () => {
       const cur = store.spec.links?.[idx];
       if (!cur) return;
+      const fromNode = store.spec.nodes?.[cur.from];
+      const srcListen = fromNode?.link_listener?.listen_addr || "0.0.0.0:10802";
+      const srcIp = fromNode?.external_ips?.[0] || `${cur.from}.internal`;
       store.mutate((s) => {
         if (!s.links[idx].reverse_endpoints) s.links[idx].reverse_endpoints = [];
-        s.links[idx].reverse_endpoints.push({ address: `${cur.from}.internal:10802`, priority: 10, weight: 100 });
+        s.links[idx].reverse_endpoints.push({
+          address: rewriteListenAddrForDial(srcListen, srcIp),
+          priority: 10,
+          weight: 100,
+        });
       });
       update("mutate");
     });
@@ -1099,6 +1178,7 @@ export function createTopologyView({ api, store, navigate }) {
     const syncEpAddr = (kind, i) => {
       const schEl = box.querySelector(`[data-lk-ep-scheme="${kind}:${i}"]`);
       const addrEl = box.querySelector(`[data-lk-ep-addr="${kind}:${i}"]`);
+      const badgeEl = box.querySelector(`[data-lk-ep-badge="${kind}:${i}"]`);
       const raw = addrEl?.value.trim() || "";
       // If user pasted a full URI with scheme:// into the address box, extract its scheme automatically.
       const parsed = splitTransportAddr(raw);
@@ -1110,6 +1190,7 @@ export function createTopologyView({ api, store, navigate }) {
         if (schEl) schEl.value = scheme;
         if (addrEl) addrEl.value = rest;
       }
+      if (badgeEl) patchText(badgeEl, scheme.toUpperCase());
       store.mutate((s) => {
         epListFor(s, kind)[Number(i)].address = joinTransportAddr(scheme, rest);
       }, false);
@@ -1147,14 +1228,20 @@ export function createTopologyView({ api, store, navigate }) {
   function patchLinkInspector(idx) {
     const link = store.spec.links?.[idx];
     if (!link) return;
+    const isOnDemand = link.mode === "on-demand";
     patchHtml(
       el("lk-pair-sub"),
-      `<code>${esc(link.from)}</code> ${link.mode === "on-demand" ? "↔" : "→"} <code>${esc(link.to)}</code>`,
+      `<span class="topo-insp-node-pill">${esc(link.from)}</span><span>${isOnDemand ? "↔" : "→"}</span><span class="topo-insp-node-pill">${esc(link.to)}</span>`,
       { guardFocus: false }
     );
-    syncInputValue(el("lk-mode"), link.mode);
+    const box = el("topo-inspector");
+    if (box) {
+      box.querySelectorAll("[data-lk-mode-btn]").forEach((btn) => {
+        patchClass(btn, "active", btn.dataset.lkModeBtn === link.mode);
+      });
+    }
     syncInputValue(el("lk-ptag"), link.peer_tag || "");
-    if (link.mode !== "on-demand") {
+    if (!isOnDemand) {
       syncInputValue(el("lk-exp-ip"), link.expected_client_addr || "");
     }
     const maxMbps = link.max_bandwidth_bps ? (link.max_bandwidth_bps / 125000).toFixed(2).replace(/\.?0+$/, "") : "";
@@ -1164,10 +1251,12 @@ export function createTopologyView({ api, store, navigate }) {
     const liveEl = el("lk-live-health");
     if (liveEl) {
       if (liveLink) {
+        const dotCls = liveLink.state === "online" || liveLink.state === "connected" ? "ok" : liveLink.degraded_reason ? "warn" : "err";
         patchClass(liveEl, "hidden", false);
         patchHtml(
           liveEl,
-          `Live: <strong>${esc(liveLink.state)}</strong>${liveLink.degraded_reason ? ` (${esc(liveLink.degraded_reason)})` : ""} · TX ${(liveLink.tx_bps / 125000).toFixed(2)} Mbps · Queued ${liveLink.queued_requests || 0}`,
+          `<span class="topo-live-state"><span class="live-dot ${dotCls}"></span><span>${esc(liveLink.state)}${liveLink.degraded_reason ? ` (${esc(liveLink.degraded_reason)})` : ""}</span></span>
+           <span>TX ${(liveLink.tx_bps / 125000).toFixed(2)} Mbps · ${esc(t("Queued"))} ${liveLink.queued_requests || 0}</span>`,
           { guardFocus: false }
         );
       } else {
@@ -1175,7 +1264,6 @@ export function createTopologyView({ api, store, navigate }) {
       }
     }
 
-    const box = el("topo-inspector");
     if (!box) return;
     for (const kind of ["fwd", "rev"]) {
       const eps = kind === "fwd" ? link.endpoints || [] : link.reverse_endpoints || [];
@@ -1183,6 +1271,7 @@ export function createTopologyView({ api, store, navigate }) {
         const parsed = splitTransportAddr(ep.address || "");
         syncInputValue(box.querySelector(`[data-lk-ep-scheme="${kind}:${i}"]`), parsed.scheme);
         syncInputValue(box.querySelector(`[data-lk-ep-addr="${kind}:${i}"]`), parsed.rest);
+        patchText(box.querySelector(`[data-lk-ep-badge="${kind}:${i}"]`), parsed.scheme.toUpperCase());
         syncInputValue(box.querySelector(`[data-lk-ep-prio="${kind}:${i}"]`), ep.priority ?? 10);
         syncInputValue(box.querySelector(`[data-lk-ep-wt="${kind}:${i}"]`), ep.weight ?? 100);
       });

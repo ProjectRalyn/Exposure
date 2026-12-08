@@ -2346,6 +2346,8 @@ pub struct IngressDefaults {
     pub default_antibot: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_waf: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_geo: Option<String>,
     #[serde(default)]
     pub intercept_errors: bool,
     #[serde(default = "default_true")]
@@ -2378,6 +2380,7 @@ impl Default for IngressDefaults {
             default_bucket: None,
             default_antibot: None,
             default_waf: None,
+            default_geo: None,
             intercept_errors: false,
             js_fp_beacon: true,
             js_fp_ttl_secs: default_js_fp_ttl_secs(),

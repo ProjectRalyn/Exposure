@@ -2193,8 +2193,12 @@ impl NodeRuntime {
                 .set_trusted_control_pubkeys(trusted_ctrl)
                 .await;
         }
-        if let Some(ref lp) = prev_cfg.link_listener {
-            self.link_manager.update_listener_policy(lp.clone()).await;
+        if let Err(e) = self
+            .link_manager
+            .reconcile_listener(prev_cfg.link_listener.as_ref())
+            .await
+        {
+            warn!(node = %self.node_tag(), error = %e, "failed to restore link_listener during rollback");
         }
         self.link_manager
             .update_peers(prev_cfg.peers.clone(), prev_cfg.probe.clone())
@@ -2329,7 +2333,10 @@ impl NodeRuntime {
             new_cfg.identity_secret_key = self.keypair.secret_key_b64();
         }
 
-        let prev_tls_certs = self.config.read().await.ingress.tls_certs.clone();
+        let (prev_tls_certs, prev_link_listener) = {
+            let cur = self.config.read().await;
+            (cur.ingress.tls_certs.clone(), cur.link_listener.clone())
+        };
 
         // Pre-validate TLS cert files before mutating live components; rollback on any
         // subsequent fallible update failure, and persist YAML only after all updates succeed.
@@ -2351,8 +2358,17 @@ impl NodeRuntime {
                 .set_trusted_control_pubkeys(trusted_ctrl)
                 .await;
         }
-        if let Some(ref lp) = new_cfg.link_listener {
-            self.link_manager.update_listener_policy(lp.clone()).await;
+        if let Err(e) = self
+            .link_manager
+            .reconcile_listener(new_cfg.link_listener.as_ref())
+            .await
+        {
+            let _ = self.reload_tls_files(&prev_tls_certs).await;
+            let _ = self
+                .link_manager
+                .reconcile_listener(prev_link_listener.as_ref())
+                .await;
+            return Err(e);
         }
         self.link_manager
             .update_peers(new_cfg.peers.clone(), new_cfg.probe.clone())
