@@ -77,6 +77,21 @@ fn parse_alert_timestamp_ms(a: &AlertRecord) -> i64 {
         .unwrap_or_else(|_| Utc::now().timestamp_millis())
 }
 
+fn is_db_foldable_record(r: &SessionSummary) -> bool {
+    if !r.role.eq_ignore_ascii_case("ingress") {
+        return false;
+    }
+    if r.ray_id.as_deref().map(str::is_empty).unwrap_or(true) {
+        return true;
+    }
+    is_mitigated_record(r)
+        || is_cache_served_status(r.cache_status.as_deref())
+        || matches!(
+            r.action.as_deref().unwrap_or("").to_ascii_lowercase().as_str(),
+            "unmatched" | "challenge_pass" | "waf_overload" | "config_error"
+        )
+}
+
 fn compute_access_dedup_key(rec: &SessionSummary) -> String {
     let suffix = rec
         .ray_id
@@ -255,6 +270,7 @@ impl MaintainerDb {
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     dedup_key TEXT NOT NULL UNIQUE,
                     timestamp_ms INTEGER NOT NULL,
+                    first_timestamp_ms INTEGER,
                     node_tag TEXT NOT NULL,
                     role TEXT NOT NULL,
                     service_tag TEXT NOT NULL,
@@ -298,6 +314,7 @@ impl MaintainerDb {
                 CREATE INDEX IF NOT EXISTS idx_access_node_ts ON access_logs(node_tag, timestamp_ms DESC);
                 CREATE INDEX IF NOT EXISTS idx_access_ip_ts ON access_logs(ip_hmac, timestamp_ms DESC);
                 CREATE INDEX IF NOT EXISTS idx_access_ray ON access_logs(ray_id);
+                CREATE INDEX IF NOT EXISTS idx_access_node_role_ts ON access_logs(node_tag, role, timestamp_ms DESC, id DESC);
 
                 CREATE TABLE IF NOT EXISTS minute_summaries (
                     minute_epoch INTEGER NOT NULL,
@@ -492,6 +509,11 @@ impl MaintainerDb {
                     .execute("ALTER TABLE access_logs ADD COLUMN block_reason TEXT", [])
                     .map_err(|e| ExposureError::Storage(format!("migrate block_reason column: {e}")))?;
             }
+            if !cols.iter().any(|c| c == "first_timestamp_ms") {
+                write_conn
+                    .execute("ALTER TABLE access_logs ADD COLUMN first_timestamp_ms INTEGER", [])
+                    .map_err(|e| ExposureError::Storage(format!("migrate first_timestamp_ms column: {e}")))?;
+            }
         }
 
         let wal_path = PathBuf::from(format!("{}-wal", db_path.display()));
@@ -644,10 +666,41 @@ impl MaintainerDb {
             let mut total_accepted = 0usize;
 
             if !records.is_empty() {
+                let mut sel_dedup = conn
+                    .prepare_cached("SELECT id FROM access_logs WHERE dedup_key = ?1 LIMIT 1")
+                    .map_err(|e| ExposureError::Storage(e.to_string()))?;
+                let mut upd_dedup = conn
+                    .prepare_cached(
+                        "UPDATE access_logs SET repeat_count = MAX(repeat_count, ?2) WHERE id = ?1",
+                    )
+                    .map_err(|e| ExposureError::Storage(e.to_string()))?;
+                let mut sel_latest = conn
+                    .prepare_cached(
+                        "SELECT id, timestamp_ms, service_tag, ip_hmac, raw_ip,
+                                tls_ja3, user_agent, host, method, path, query, status, action,
+                                cache_status, waf_rule_id, block_reason, repeat_count, latency_ms
+                         FROM access_logs
+                         WHERE node_tag = ?1 AND role = ?2 AND timestamp_ms <= ?3
+                         ORDER BY timestamp_ms DESC, id DESC
+                         LIMIT 1",
+                    )
+                    .map_err(|e| ExposureError::Storage(e.to_string()))?;
+                let mut upd_fold = conn
+                    .prepare_cached(
+                        "UPDATE access_logs
+                         SET first_timestamp_ms = MIN(COALESCE(first_timestamp_ms, timestamp_ms), ?2),
+                             timestamp_ms = MAX(timestamp_ms, ?3),
+                             latency_ms = ?4,
+                             bytes_in = bytes_in + ?5,
+                             bytes_out = bytes_out + ?6,
+                             repeat_count = ?7
+                         WHERE id = ?1",
+                    )
+                    .map_err(|e| ExposureError::Storage(e.to_string()))?;
                 let mut stmt = conn
                     .prepare_cached(
                         "INSERT INTO access_logs (
-                            dedup_key, timestamp_ms, node_tag, role, service_tag, status, latency_ms,
+                            dedup_key, timestamp_ms, first_timestamp_ms, node_tag, role, service_tag, status, latency_ms,
                             bytes_in, bytes_out, ip_hmac, raw_ip, client_country, rate_limited,
                             challenged, challenge_passed, error, device_type, browser_family,
                             os_family, client_fp_verified, ray_id, method, host, path, query,
@@ -656,7 +709,7 @@ impl MaintainerDb {
                         ) VALUES (
                             ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
                             ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28,
-                            ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38
+                            ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39
                         )
                         ON CONFLICT(dedup_key) DO UPDATE SET
                             repeat_count = MAX(access_logs.repeat_count, excluded.repeat_count)",
@@ -676,47 +729,171 @@ impl MaintainerDb {
                         r.node_tag = from_node.to_string();
                     }
                     let dedup = compute_access_dedup_key(&r);
-                    stmt.execute(params![
-                        dedup,
-                        r.timestamp_ms,
-                        r.node_tag,
-                        r.role,
-                        r.service_tag,
-                        i64::from(r.status),
-                        r.latency_ms,
-                        r.bytes_in as i64,
-                        r.bytes_out as i64,
-                        r.ip_hmac,
-                        r.raw_ip,
-                        r.client_country,
-                        i64::from(r.rate_limited),
-                        i64::from(r.challenged),
-                        i64::from(r.challenge_passed),
-                        r.error,
-                        r.device_type,
-                        r.browser_family,
-                        r.os_family,
-                        i64::from(r.client_fp_verified),
-                        r.ray_id,
-                        r.method,
-                        r.host,
-                        r.path,
-                        r.query,
-                        r.protocol,
-                        r.scheme,
-                        r.user_agent,
-                        r.referer,
-                        r.action,
-                        r.cache_status,
-                        r.tls_ja3,
-                        r.waf_rule_id.map(i64::from),
-                        r.waf_category,
-                        r.suspicion_score.map(i64::from),
-                        r.abuse_score.map(i64::from),
-                        r.block_reason,
-                        i64::from(r.repeat_count.max(1)),
-                    ])
-                    .map_err(|e| ExposureError::Storage(e.to_string()))?;
+                    let rep_u32 = r.repeat_count.max(1);
+
+                    // 1. Preserve strict batch-retry idempotency when dedup_key already exists.
+                    if let Some(existing_id) = sel_dedup
+                        .query_row(params![&dedup], |row| row.get::<_, i64>(0))
+                        .optional()
+                        .map_err(|e| ExposureError::Storage(e.to_string()))?
+                    {
+                        upd_dedup
+                            .execute(params![existing_id, i64::from(rep_u32)])
+                            .map_err(|e| ExposureError::Storage(e.to_string()))?;
+                        total_accepted += 1;
+                        continue;
+                    }
+
+                    let mut folded_in_place = false;
+                    if is_db_foldable_record(&r) {
+                        // 2. Safe DB-level folding: merge single-hop edge-terminated/mitigated/cached
+                        //    records into the immediately preceding row for (node_tag, role) iff it
+                        //    is in the same 60s bucket and matches all collapse identity fields.
+                        let latest = sel_latest
+                            .query_row(params![&r.node_tag, &r.role, r.timestamp_ms], |row| {
+                                Ok((
+                                    row.get::<_, i64>(0)?,
+                                    row.get::<_, i64>(1)?,
+                                    row.get::<_, String>(2)?,
+                                    row.get::<_, String>(3)?,
+                                    row.get::<_, Option<String>>(4)?,
+                                    row.get::<_, Option<String>>(5)?,
+                                    row.get::<_, Option<String>>(6)?,
+                                    row.get::<_, Option<String>>(7)?,
+                                    row.get::<_, Option<String>>(8)?,
+                                    row.get::<_, Option<String>>(9)?,
+                                    row.get::<_, Option<String>>(10)?,
+                                    row.get::<_, i64>(11)?,
+                                    row.get::<_, Option<String>>(12)?,
+                                    row.get::<_, Option<String>>(13)?,
+                                    row.get::<_, Option<i64>>(14)?,
+                                    row.get::<_, Option<String>>(15)?,
+                                    row.get::<_, i64>(16)?,
+                                    row.get::<_, f64>(17)?,
+                                ))
+                            })
+                            .optional()
+                            .map_err(|e| ExposureError::Storage(e.to_string()))?;
+
+                        if let Some((
+                            ex_id,
+                            ex_ts,
+                            ex_svc,
+                            ex_ip_hmac,
+                            ex_raw_ip,
+                            ex_ja3,
+                            ex_ua,
+                            ex_host,
+                            ex_method,
+                            ex_path,
+                            ex_query,
+                            ex_status,
+                            ex_action,
+                            ex_cache,
+                            ex_waf_rule_id,
+                            ex_block_reason,
+                            ex_rep,
+                            ex_lat,
+                        )) = latest
+                        {
+                            let same_bucket =
+                                ex_ts.div_euclid(60_000) == r.timestamp_ms.div_euclid(60_000);
+                            fn norm_action(a: Option<&str>) -> &str {
+                                a.filter(|s| !s.is_empty()).unwrap_or("allow")
+                            }
+                            let same_identity = same_bucket
+                                && ex_svc == r.service_tag
+                                && ex_ip_hmac == r.ip_hmac
+                                && ex_raw_ip.as_deref().unwrap_or("")
+                                    == r.raw_ip.as_deref().unwrap_or("")
+                                && ex_ja3.as_deref().unwrap_or("")
+                                    == r.tls_ja3.as_deref().unwrap_or("")
+                                && ex_ua.as_deref().unwrap_or("")
+                                    == r.user_agent.as_deref().unwrap_or("")
+                                && ex_host.as_deref().unwrap_or("")
+                                    == r.host.as_deref().unwrap_or("")
+                                && ex_method.as_deref().unwrap_or("")
+                                    == r.method.as_deref().unwrap_or("")
+                                && ex_path.as_deref().unwrap_or("")
+                                    == r.path.as_deref().unwrap_or("")
+                                && ex_query.as_deref().unwrap_or("")
+                                    == r.query.as_deref().unwrap_or("")
+                                && ex_status == i64::from(r.status)
+                                && norm_action(ex_action.as_deref())
+                                    == norm_action(r.action.as_deref())
+                                && ex_cache.as_deref().unwrap_or("")
+                                    == r.cache_status.as_deref().unwrap_or("")
+                                && ex_waf_rule_id == r.waf_rule_id.map(i64::from)
+                                && ex_block_reason.as_deref().unwrap_or("")
+                                    == r.block_reason.as_deref().unwrap_or("");
+
+                            if same_identity {
+                                let prev_rep = ex_rep.max(1) as u64;
+                                let new_rep = u64::from(rep_u32);
+                                let total_rep = prev_rep.saturating_add(new_rep);
+                                let merged_lat =
+                                    (ex_lat * (prev_rep as f64) + r.latency_ms * (new_rep as f64))
+                                        / (total_rep.max(1) as f64);
+                                upd_fold
+                                    .execute(params![
+                                        ex_id,
+                                        r.timestamp_ms,
+                                        r.timestamp_ms,
+                                        merged_lat,
+                                        r.bytes_in as i64,
+                                        r.bytes_out as i64,
+                                        total_rep.min(i64::MAX as u64) as i64,
+                                    ])
+                                    .map_err(|e| ExposureError::Storage(e.to_string()))?;
+                                folded_in_place = true;
+                            }
+                        }
+                    }
+
+                    if !folded_in_place {
+                        stmt.execute(params![
+                            dedup,
+                            r.timestamp_ms,
+                            r.timestamp_ms,
+                            r.node_tag,
+                            r.role,
+                            r.service_tag,
+                            i64::from(r.status),
+                            r.latency_ms,
+                            r.bytes_in as i64,
+                            r.bytes_out as i64,
+                            r.ip_hmac,
+                            r.raw_ip,
+                            r.client_country,
+                            i64::from(r.rate_limited),
+                            i64::from(r.challenged),
+                            i64::from(r.challenge_passed),
+                            r.error,
+                            r.device_type,
+                            r.browser_family,
+                            r.os_family,
+                            i64::from(r.client_fp_verified),
+                            r.ray_id,
+                            r.method,
+                            r.host,
+                            r.path,
+                            r.query,
+                            r.protocol,
+                            r.scheme,
+                            r.user_agent,
+                            r.referer,
+                            r.action,
+                            r.cache_status,
+                            r.tls_ja3,
+                            r.waf_rule_id.map(i64::from),
+                            r.waf_category,
+                            r.suspicion_score.map(i64::from),
+                            r.abuse_score.map(i64::from),
+                            r.block_reason,
+                            i64::from(rep_u32),
+                        ])
+                        .map_err(|e| ExposureError::Storage(e.to_string()))?;
+                    }
                     total_accepted += 1;
                 }
             }
@@ -2156,6 +2333,7 @@ impl MaintainerDb {
         q_ip_hmac: Option<String>,
         offset: usize,
         limit: usize,
+        collapse: bool,
     ) -> Result<serde_json::Value> {
         let facets_cache = Arc::clone(&self.access_log_facets_cache);
         self.run_read(move |conn| {
@@ -2469,118 +2647,231 @@ impl MaintainerDb {
             }
 
             let lim = limit.clamp(1, 2000);
-            let page_sql = "SELECT timestamp_ms, node_tag, role, service_tag, status, latency_ms,
-                        bytes_in, bytes_out, ip_hmac, raw_ip, client_country, rate_limited,
-                        challenged, challenge_passed, error, device_type, browser_family,
-                        os_family, client_fp_verified, ray_id, method, host, path, query,
-                        protocol, scheme, user_agent, referer, action, cache_status, tls_ja3,
-                        waf_rule_id, waf_category, suspicion_score, abuse_score, block_reason, repeat_count,
-                        hop_count, ingress_ts_ms, first_ts_ms,
-                        egress_node_tag, egress_status, egress_latency_ms, egress_protocol
-                 FROM temp._qal_primary
-                 ORDER BY COALESCE(ingress_ts_ms, first_ts_ms) DESC, id DESC
-                 LIMIT ?1 OFFSET ?2";
-            let mut items: Vec<serde_json::Value> = Vec::new();
-            {
-                let mut st = conn.prepare(page_sql).map_err(|e| ExposureError::Storage(e.to_string()))?;
-                let rows = st
-                    .query_map(params![lim as i64, offset as i64], |r| {
-                        let summary = SessionSummary {
-                            timestamp_ms: r.get(0)?,
-                            node_tag: r.get(1)?,
-                            role: r.get(2)?,
-                            service_tag: r.get(3)?,
-                            status: r.get::<_, i64>(4)?.clamp(0, u16::MAX as i64) as u16,
-                            latency_ms: r.get(5)?,
-                            bytes_in: r.get::<_, i64>(6)?.max(0) as u64,
-                            bytes_out: r.get::<_, i64>(7)?.max(0) as u64,
-                            ip_hmac: r.get(8)?,
-                            raw_ip: r.get(9)?,
-                            client_country: r.get(10)?,
-                            rate_limited: r.get::<_, i64>(11)? != 0,
-                            challenged: r.get::<_, i64>(12)? != 0,
-                            challenge_passed: r.get::<_, i64>(13)? != 0,
-                            error: r.get(14)?,
-                            device_type: r.get(15)?,
-                            browser_family: r.get(16)?,
-                            os_family: r.get(17)?,
-                            client_fp_verified: r.get::<_, i64>(18)? != 0,
-                            ray_id: r.get(19)?,
-                            method: r.get(20)?,
-                            host: r.get(21)?,
-                            path: r.get(22)?,
-                            query: r.get(23)?,
-                            protocol: r.get(24)?,
-                            scheme: r.get(25)?,
-                            user_agent: r.get(26)?,
-                            referer: r.get(27)?,
-                            action: r.get(28)?,
-                            cache_status: r.get(29)?,
-                            tls_ja3: r.get(30)?,
-                            waf_rule_id: r.get::<_, Option<i64>>(31)?.map(|v| v.clamp(0, u32::MAX as i64) as u32),
-                            waf_category: r.get(32)?,
-                            suspicion_score: r.get::<_, Option<i64>>(33)?.map(|v| v.clamp(0, 255) as u8),
-                            abuse_score: r.get::<_, Option<i64>>(34)?.map(|v| v.clamp(0, 100) as u8),
-                            block_reason: r.get(35)?,
-                            repeat_count: r.get::<_, i64>(36)?.clamp(1, u32::MAX as i64) as u32,
-                        };
-                        let hop_rows = r.get::<_, i64>(37)?.max(1) as u32;
-                        let ingress_ts_ms: Option<i64> = r.get(38)?;
-                        let first_ts_ms: Option<i64> = r.get(39)?;
-                        let egress_node_tag: Option<String> = r.get(40)?;
-                        let egress_status: Option<i64> = r.get(41)?;
-                        let egress_latency_ms: Option<f64> = r.get(42)?;
-                        let egress_protocol: Option<String> = r.get(43)?;
+            let raw_tot = total_matched.max(0) as usize;
 
-                        // Only a real egress row is a second proxy hop. Any other row sharing the
-                        // Ray ID (e.g. a folded repeat aggregate) must not inflate the hop count.
-                        let hops = if egress_node_tag.is_some() {
-                            hop_rows.max(2)
-                        } else {
-                            1
-                        };
-                        let mut val = serde_json::to_value(&summary).unwrap_or_default();
-                        if let Some(o) = val.as_object_mut() {
-                            o.insert("hops".into(), serde_json::json!(hops));
-                            o.insert(
-                                "ray_entered_ms".into(),
-                                serde_json::json!(
-                                    ingress_ts_ms.or(first_ts_ms).unwrap_or(summary.timestamp_ms)
-                                ),
-                            );
-                            if hops > 1 {
-                                o.insert(
-                                    "egress".into(),
-                                    serde_json::json!({
-                                        "node_tag": egress_node_tag,
-                                        "status": egress_status.map(|v| v.clamp(0, u16::MAX as i64)),
-                                        "latency_ms": egress_latency_ms,
-                                        "protocol": egress_protocol,
-                                    }),
-                                );
-                            }
-                        }
-                        Ok(val)
-                    })
-                    .map_err(|e| ExposureError::Storage(e.to_string()))?;
-                for r in rows {
-                    items.push(r.map_err(|e| ExposureError::Storage(e.to_string()))?);
+            let map_row = |r: &rusqlite::Row<'_>, is_collapsed: bool| -> rusqlite::Result<serde_json::Value> {
+                let repeat_u32 = r.get::<_, i64>(36)?.clamp(1, u32::MAX as i64) as u32;
+                let latency_raw: f64 = r.get(5)?;
+                let latency_ms = if is_collapsed {
+                    latency_raw / (f64::from(repeat_u32.max(1)))
+                } else {
+                    latency_raw
+                };
+                let summary = SessionSummary {
+                    timestamp_ms: r.get(0)?,
+                    node_tag: r.get(1)?,
+                    role: r.get(2)?,
+                    service_tag: r.get(3)?,
+                    status: r.get::<_, i64>(4)?.clamp(0, u16::MAX as i64) as u16,
+                    latency_ms,
+                    bytes_in: r.get::<_, i64>(6)?.max(0) as u64,
+                    bytes_out: r.get::<_, i64>(7)?.max(0) as u64,
+                    ip_hmac: r.get(8)?,
+                    raw_ip: r.get(9)?,
+                    client_country: r.get(10)?,
+                    rate_limited: r.get::<_, i64>(11)? != 0,
+                    challenged: r.get::<_, i64>(12)? != 0,
+                    challenge_passed: r.get::<_, i64>(13)? != 0,
+                    error: r.get(14)?,
+                    device_type: r.get(15)?,
+                    browser_family: r.get(16)?,
+                    os_family: r.get(17)?,
+                    client_fp_verified: r.get::<_, i64>(18)? != 0,
+                    ray_id: r.get(19)?,
+                    method: r.get(20)?,
+                    host: r.get(21)?,
+                    path: r.get(22)?,
+                    query: r.get(23)?,
+                    protocol: r.get(24)?,
+                    scheme: r.get(25)?,
+                    user_agent: r.get(26)?,
+                    referer: r.get(27)?,
+                    action: r.get(28)?,
+                    cache_status: r.get(29)?,
+                    tls_ja3: r.get(30)?,
+                    waf_rule_id: r.get::<_, Option<i64>>(31)?.map(|v| v.clamp(0, u32::MAX as i64) as u32),
+                    waf_category: r.get(32)?,
+                    suspicion_score: r.get::<_, Option<i64>>(33)?.map(|v| v.clamp(0, 255) as u8),
+                    abuse_score: r.get::<_, Option<i64>>(34)?.map(|v| v.clamp(0, 100) as u8),
+                    block_reason: r.get(35)?,
+                    repeat_count: repeat_u32,
+                };
+                let hop_rows = r.get::<_, i64>(37)?.max(1) as u32;
+                let ingress_ts_ms: Option<i64> = r.get(38)?;
+                let first_ts_ms: Option<i64> = r.get(39)?;
+                let egress_node_tag: Option<String> = r.get(40)?;
+                let egress_status: Option<i64> = r.get(41)?;
+                let egress_latency_ms: Option<f64> = r.get(42)?;
+                let egress_protocol: Option<String> = r.get(43)?;
+
+                let ray_entered_ms = ingress_ts_ms.or(first_ts_ms).unwrap_or(summary.timestamp_ms);
+                let (collapsed_rows, collapsed_first_ts_ms, collapsed_last_ts_ms) = if is_collapsed {
+                    (
+                        r.get::<_, i64>(44)?.max(1) as u64,
+                        r.get::<_, i64>(45)?,
+                        r.get::<_, i64>(46)?,
+                    )
+                } else {
+                    let row_first: Option<i64> = r.get(44)?;
+                    (1u64, row_first.unwrap_or(ray_entered_ms), ray_entered_ms)
+                };
+
+                // Only a real egress row is a second proxy hop. Any other row sharing the
+                // Ray ID (e.g. a folded repeat aggregate) must not inflate the hop count.
+                let hops = if egress_node_tag.is_some() {
+                    hop_rows.max(2)
+                } else {
+                    1
+                };
+                let mut val = serde_json::to_value(&summary).unwrap_or_default();
+                if let Some(o) = val.as_object_mut() {
+                    o.insert("hops".into(), serde_json::json!(hops));
+                    o.insert(
+                        "ray_entered_ms".into(),
+                        serde_json::json!(if is_collapsed { collapsed_last_ts_ms } else { ray_entered_ms }),
+                    );
+                    o.insert("collapsed_rows".into(), serde_json::json!(collapsed_rows));
+                    o.insert("collapsed_first_ts_ms".into(), serde_json::json!(collapsed_first_ts_ms));
+                    o.insert("collapsed_last_ts_ms".into(), serde_json::json!(collapsed_last_ts_ms));
+                    o.insert("backend_collapsed".into(), serde_json::json!(is_collapsed));
+                    if hops > 1 {
+                        o.insert(
+                            "egress".into(),
+                            serde_json::json!({
+                                "node_tag": egress_node_tag,
+                                "status": egress_status.map(|v| v.clamp(0, u16::MAX as i64)),
+                                "latency_ms": egress_latency_ms,
+                                "protocol": egress_protocol,
+                            }),
+                        );
+                    }
                 }
-            }
+                Ok(val)
+            };
+
+            let mut items: Vec<serde_json::Value> = Vec::new();
+            let tot = if collapse {
+                conn.execute("DROP TABLE IF EXISTS temp._qal_collapsed", [])
+                    .map_err(|e| ExposureError::Storage(e.to_string()))?;
+                let collapse_sql =
+                    "CREATE TEMP TABLE temp._qal_collapsed AS
+                     WITH ordered AS (
+                         SELECT *,
+                                (
+                                    COALESCE(raw_ip, '') || CHAR(31) ||
+                                    ip_hmac || CHAR(31) ||
+                                    COALESCE(tls_ja3, '') || CHAR(31) ||
+                                    COALESCE(user_agent, '') || CHAR(31) ||
+                                    COALESCE(host, '') || CHAR(31) ||
+                                    COALESCE(method, '') || CHAR(31) ||
+                                    COALESCE(path, '') || CHAR(31) ||
+                                    COALESCE(query, '') || CHAR(31) ||
+                                    CAST(status AS TEXT) || CHAR(31) ||
+                                    COALESCE(NULLIF(action, ''), 'allow') || CHAR(31) ||
+                                    COALESCE(cache_status, '') || CHAR(31) ||
+                                    COALESCE(CAST(waf_rule_id AS TEXT), '') || CHAR(31) ||
+                                    COALESCE(block_reason, '') || CHAR(31) ||
+                                    service_tag || CHAR(31) ||
+                                    node_tag || CHAR(31) ||
+                                    role || CHAR(31) ||
+                                    COALESCE(egress_node_tag, '')
+                                ) AS collapse_sig
+                         FROM temp._qal_primary
+                     ),
+                     flagged AS (
+                         SELECT *,
+                                CASE
+                                    WHEN LAG(collapse_sig) OVER (ORDER BY COALESCE(ingress_ts_ms, first_ts_ms) DESC, id DESC) = collapse_sig
+                                    THEN 0 ELSE 1
+                                END AS is_new_grp
+                         FROM ordered
+                     ),
+                     grouped AS (
+                         SELECT *,
+                                SUM(is_new_grp) OVER (ORDER BY COALESCE(ingress_ts_ms, first_ts_ms) DESC, id DESC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS grp_id
+                         FROM flagged
+                     ),
+                     aggregated AS (
+                         SELECT *,
+                                ROW_NUMBER() OVER (PARTITION BY grp_id ORDER BY COALESCE(ingress_ts_ms, first_ts_ms) DESC, id DESC) AS grp_rn,
+                                COUNT(*) OVER (PARTITION BY grp_id) AS collapsed_rows,
+                                SUM(MAX(repeat_count, 1)) OVER (PARTITION BY grp_id) AS total_repeat_count,
+                                MIN(COALESCE(first_timestamp_ms, ingress_ts_ms, first_ts_ms, timestamp_ms)) OVER (PARTITION BY grp_id) AS collapsed_first_ts_ms,
+                                MAX(COALESCE(ingress_ts_ms, first_ts_ms, timestamp_ms)) OVER (PARTITION BY grp_id) AS collapsed_last_ts_ms,
+                                SUM(bytes_in) OVER (PARTITION BY grp_id) AS sum_bytes_in,
+                                SUM(bytes_out) OVER (PARTITION BY grp_id) AS sum_bytes_out,
+                                SUM(latency_ms * MAX(repeat_count, 1)) OVER (PARTITION BY grp_id) AS sum_lat_weighted
+                         FROM grouped
+                     )
+                     SELECT * FROM aggregated WHERE grp_rn = 1";
+                conn.execute(collapse_sql, [])
+                    .map_err(|e| ExposureError::Storage(e.to_string()))?;
+
+                let collapsed_total: i64 = conn
+                    .query_row("SELECT COUNT(*) FROM temp._qal_collapsed", [], |r| r.get(0))
+                    .map_err(|e| ExposureError::Storage(e.to_string()))?;
+
+                let page_sql = "SELECT timestamp_ms, node_tag, role, service_tag, status, sum_lat_weighted,
+                            sum_bytes_in, sum_bytes_out, ip_hmac, raw_ip, client_country, rate_limited,
+                            challenged, challenge_passed, error, device_type, browser_family,
+                            os_family, client_fp_verified, ray_id, method, host, path, query,
+                            protocol, scheme, user_agent, referer, action, cache_status, tls_ja3,
+                            waf_rule_id, waf_category, suspicion_score, abuse_score, block_reason, total_repeat_count,
+                            hop_count, ingress_ts_ms, first_ts_ms,
+                            egress_node_tag, egress_status, egress_latency_ms, egress_protocol,
+                            collapsed_rows, collapsed_first_ts_ms, collapsed_last_ts_ms
+                     FROM temp._qal_collapsed
+                     ORDER BY collapsed_last_ts_ms DESC, id DESC
+                     LIMIT ?1 OFFSET ?2";
+                {
+                    let mut st = conn.prepare(page_sql).map_err(|e| ExposureError::Storage(e.to_string()))?;
+                    let rows = st
+                        .query_map(params![lim as i64, offset as i64], |r| map_row(r, true))
+                        .map_err(|e| ExposureError::Storage(e.to_string()))?;
+                    for r in rows {
+                        items.push(r.map_err(|e| ExposureError::Storage(e.to_string()))?);
+                    }
+                }
+                let _ = conn.execute("DROP TABLE IF EXISTS temp._qal_collapsed", []);
+                collapsed_total.max(0) as usize
+            } else {
+                let page_sql = "SELECT timestamp_ms, node_tag, role, service_tag, status, latency_ms,
+                            bytes_in, bytes_out, ip_hmac, raw_ip, client_country, rate_limited,
+                            challenged, challenge_passed, error, device_type, browser_family,
+                            os_family, client_fp_verified, ray_id, method, host, path, query,
+                            protocol, scheme, user_agent, referer, action, cache_status, tls_ja3,
+                            waf_rule_id, waf_category, suspicion_score, abuse_score, block_reason, repeat_count,
+                            hop_count, ingress_ts_ms, first_ts_ms,
+                            egress_node_tag, egress_status, egress_latency_ms, egress_protocol,
+                            first_timestamp_ms
+                     FROM temp._qal_primary
+                     ORDER BY COALESCE(ingress_ts_ms, first_ts_ms) DESC, id DESC
+                     LIMIT ?1 OFFSET ?2";
+                {
+                    let mut st = conn.prepare(page_sql).map_err(|e| ExposureError::Storage(e.to_string()))?;
+                    let rows = st
+                        .query_map(params![lim as i64, offset as i64], |r| map_row(r, false))
+                        .map_err(|e| ExposureError::Storage(e.to_string()))?;
+                    for r in rows {
+                        items.push(r.map_err(|e| ExposureError::Storage(e.to_string()))?);
+                    }
+                }
+                raw_tot
+            };
             let _ = conn.execute("DROP TABLE IF EXISTS temp._qal_primary", []);
 
-            let tot = total_matched.max(0) as usize;
             let has_more = offset.saturating_add(items.len()) < tot;
             // keep imports used cleanly in non-test builds
             let _ = (is_mitigated_record, is_cache_served_status);
 
             Ok(serde_json::json!({
                 "total_matched": tot,
+                "raw_matched": raw_tot,
                 "offset": offset,
                 "limit": lim,
                 "has_more": has_more,
                 "summary": {
-                    "total_events": tot,
+                    "total_events": raw_tot,
                     "total_requests": total_requests.max(0) as u64,
                     "blocked_requests": blocked_requests.max(0) as u64,
                     "error_5xx_requests": error_5xx_requests.max(0) as u64,
@@ -3680,7 +3971,7 @@ mod tests {
         let res = db
             .query_access_logs(
                 None, None, None, None, None, None, None, None, None, None, None, None, None, None,
-                None, 0, 50,
+                None, 0, 50, true,
             )
             .await
             .unwrap();
@@ -3722,7 +4013,7 @@ mod tests {
         let now_ms = Utc::now().timestamp_millis();
 
         let base = SessionSummary {
-            timestamp_ms: now_ms - 30_000,
+            timestamp_ms: now_ms - 90_000,
             node_tag: "ing-1".into(),
             role: "ingress".into(),
             service_tag: "web".into(),
@@ -3764,7 +4055,7 @@ mod tests {
         let res = db
             .query_access_logs(
                 None, None, None, None, None, None, None, None, None, None, None, None, None, None,
-                None, 0, 50,
+                None, 0, 50, false,
             )
             .await
             .unwrap();
@@ -3790,6 +4081,180 @@ mod tests {
             res["summary"]["total_requests"], 6,
             "the folded repeats must be counted in totals, not silently dropped"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn db_folds_identical_consecutive_logs_in_same_minute_and_paginates_collapsed_groups() {
+        let dir = std::env::temp_dir().join(format!("exp-mdb-db-fold-{}", uuid::Uuid::new_v4()));
+        let dir_s = dir.to_string_lossy().to_string();
+        let db = MaintainerDb::open(&dir_s, "maint-1").unwrap();
+
+        // Align to a 60s bucket boundary so all 50 same-bucket logs stay in one bucket.
+        let now_sec = Utc::now().timestamp();
+        let bucket_start_ms = ((now_sec - 120) / 60) * 60 * 1000;
+
+        let mut recs = Vec::new();
+        for i in 0..50 {
+            recs.push(SessionSummary {
+                timestamp_ms: bucket_start_ms + i * 500,
+                node_tag: "ing-1".into(),
+                role: "ingress".into(),
+                service_tag: "web".into(),
+                status: 429,
+                latency_ms: if i % 2 == 0 { 1.0 } else { 3.0 },
+                bytes_in: 100,
+                bytes_out: 250,
+                ip_hmac: "hmac-flood".into(),
+                method: Some("GET".into()),
+                host: Some("app.test".into()),
+                path: Some("/flood".into()),
+                action: Some("rate_limit".into()),
+                ray_id: Some(format!("ray-flood-{i}")),
+                repeat_count: 1,
+                ..Default::default()
+            });
+        }
+        let first_rec = recs[0].clone();
+
+        db.ingest_batch(
+            "ing-1",
+            true,
+            &MaintainerRetentionConfig::default(),
+            recs,
+            Vec::<MinuteSummary>::new(),
+            Vec::<FingerprintObservation>::new(),
+            Vec::<EvilpotSessionInfo>::new(),
+            Vec::<EvilpotEventInfo>::new(),
+            Vec::<BanRecord>::new(),
+            Vec::<AlertRecord>::new(),
+        )
+        .await
+        .unwrap();
+
+        // Re-ingesting the anchor record with an existing dedup_key must NOT double-count.
+        db.ingest_batch(
+            "ing-1",
+            true,
+            &MaintainerRetentionConfig::default(),
+            vec![first_rec],
+            Vec::<MinuteSummary>::new(),
+            Vec::<FingerprintObservation>::new(),
+            Vec::<EvilpotSessionInfo>::new(),
+            Vec::<EvilpotEventInfo>::new(),
+            Vec::<BanRecord>::new(),
+            Vec::<AlertRecord>::new(),
+        )
+        .await
+        .unwrap();
+
+        let stats = db.storage_stats(0).await.unwrap();
+        assert_eq!(stats.access_logs_rows, 1, "50 same-minute identical logs should fold into 1 DB row");
+
+        let single_res = db
+            .query_access_logs(
+                None, None, None, None, None, None, None, None, None, None, None, None, None, None,
+                None, 0, 50, true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(single_res["summary"]["total_requests"], 50);
+        let single_items = single_res["items"].as_array().unwrap();
+        assert_eq!(single_items.len(), 1);
+        assert_eq!(single_items[0]["repeat_count"], 50);
+        assert_eq!(single_items[0]["bytes_in"], 5000);
+        assert_eq!(single_items[0]["bytes_out"], 12500);
+        assert!((single_items[0]["latency_ms"].as_f64().unwrap() - 2.0).abs() < 1e-6);
+        assert_eq!(single_items[0]["collapsed_first_ts_ms"], bucket_start_ms);
+
+        // Now ingest 50 identical logs spread across 5 distinct minutes (all older than 9 distinct logs)
+        // and verify collapsed pagination with limit=5 returns 5 full rows instead of 1 row!
+        let older_base = bucket_start_ms - 600_000;
+        let mut mixed = Vec::new();
+        for m in 0..5 {
+            for j in 0..10 {
+                mixed.push(SessionSummary {
+                    timestamp_ms: older_base + m * 60_000 + j * 1000,
+                    node_tag: "ing-1".into(),
+                    role: "ingress".into(),
+                    service_tag: "web".into(),
+                    status: 403,
+                    latency_ms: 1.5,
+                    bytes_in: 50,
+                    bytes_out: 100,
+                    ip_hmac: "hmac-multi".into(),
+                    method: Some("GET".into()),
+                    host: Some("app.test".into()),
+                    path: Some("/waf".into()),
+                    action: Some("waf_block".into()),
+                    ray_id: Some(format!("ray-w-{m}-{j}")),
+                    repeat_count: 1,
+                    ..Default::default()
+                });
+            }
+        }
+        // Plus 9 distinct newer paths so total collapsed groups = 1 (existing /flood) + 1 (/waf) + 9 = 11.
+        for k in 0..9 {
+            mixed.push(SessionSummary {
+                timestamp_ms: bucket_start_ms + 60_000 + k * 1000,
+                node_tag: "ing-1".into(),
+                role: "ingress".into(),
+                service_tag: "web".into(),
+                status: 200,
+                latency_ms: 5.0,
+                bytes_in: 80,
+                bytes_out: 400,
+                ip_hmac: "hmac-ok".into(),
+                method: Some("GET".into()),
+                host: Some("app.test".into()),
+                path: Some(format!("/item/{k}")),
+                action: Some("allow".into()),
+                ray_id: Some(format!("ray-ok-{k}")),
+                repeat_count: 1,
+                ..Default::default()
+            });
+        }
+        db.ingest_batch(
+            "ing-1",
+            true,
+            &MaintainerRetentionConfig::default(),
+            mixed,
+            Vec::<MinuteSummary>::new(),
+            Vec::<FingerprintObservation>::new(),
+            Vec::<EvilpotSessionInfo>::new(),
+            Vec::<EvilpotEventInfo>::new(),
+            Vec::<BanRecord>::new(),
+            Vec::<AlertRecord>::new(),
+        )
+        .await
+        .unwrap();
+
+        let page1 = db
+            .query_access_logs(
+                None, None, None, None, None, None, None, None, None, None, None, None, None, None,
+                None, 0, 5, true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(page1["total_matched"], 11);
+        assert_eq!(page1["has_more"], true);
+        assert_eq!(page1["items"].as_array().unwrap().len(), 5, "page 1 must return 5 full collapsed rows");
+
+        let page3 = db
+            .query_access_logs(
+                None, None, None, None, None, None, None, None, None, None, None, None, None, None,
+                None, 10, 5, true,
+            )
+            .await
+            .unwrap();
+        let p3_items = page3["items"].as_array().unwrap();
+        assert_eq!(p3_items.len(), 1);
+        assert_eq!(p3_items[0]["path"], "/waf");
+        assert_eq!(p3_items[0]["repeat_count"], 50);
+        assert_eq!(p3_items[0]["collapsed_rows"], 5);
+        assert_eq!(p3_items[0]["backend_collapsed"], true);
+        assert_eq!(page3["has_more"], false);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

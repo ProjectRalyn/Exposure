@@ -212,20 +212,20 @@ function cssVar(name, fallback) {
 
 export function themeColors() {
   return {
-    accent: cssVar("--accent", "#5b9bd5"),
-    accentHi: cssVar("--accent-hi", "#7cb4e8"),
-    ok: cssVar("--ok", "#36a87d"),
-    warn: cssVar("--warn", "#d4a24c"),
-    danger: cssVar("--danger", "#d65a65"),
+    accent: cssVar("--accent", "#0d9488"),
+    accentHi: cssVar("--accent-hi", "#34d399"),
+    ok: cssVar("--ok", "#34d399"),
+    warn: cssVar("--warn", "#fbbf24"),
+    danger: cssVar("--danger", "#fb7185"),
     purple: cssVar("--purple", "#a78bfa"),
-    cyan: cssVar("--cyan", "#38bdf8"),
+    cyan: cssVar("--cyan", "#2dd4bf"),
     orange: cssVar("--orange", "#fb923c"),
     muted: cssVar("--muted", "#71717a"),
     text: cssVar("--text", "#fafafa"),
   };
 }
 
-function safeColor(c, fallback = "#38bdf8") {
+function safeColor(c, fallback = "#2dd4bf") {
   return typeof c === "string" && /^#[0-9a-fA-F]{3,8}$/.test(c) ? c : fallback;
 }
 
@@ -704,11 +704,11 @@ export function renderGuardFunnel(container, traffic) {
   const cleanOrPassed = Math.min(total, clean + chPassed);
 
   const stages = [
-    { label: "Total Requests", val: total, color: cssVar("--accent-hi", "#38bdf8") },
+    { label: "Total Requests", val: total, color: cssVar("--accent-hi", "#34d399") },
     { label: "Clean / Passed", val: cleanOrPassed, color: cssVar("--ok", "#10b981") },
     { label: "Blocked (WAF / Guard / Evilpot)", val: blocked, color: cssVar("--orange", "#e07a3c") },
     { label: "PoW Challenged", val: chIssued, color: cssVar("--purple", "#8b5cf6") },
-    { label: "PoW Cleared", val: chPassed, color: cssVar("--cyan", "#06b6d4") },
+    { label: "PoW Cleared", val: chPassed, color: cssVar("--cyan", "#2dd4bf") },
     { label: "Rate-Limited (429)", val: rl, color: cssVar("--warn", "#f59e0b") },
     { label: "5xx / Backend Errors", val: errors, color: cssVar("--danger", "#ef4444") },
   ];
@@ -789,7 +789,7 @@ export function renderMiniTopo(container, { spec, liveNodes = [], liveLinks = []
   const cOk = cssVar("--ok", "#10b981");
   const cWarn = cssVar("--warn", "#f59e0b");
   const cErr = cssVar("--danger", "#ef4444");
-  const cAcc = cssVar("--accent-hi", "#38bdf8");
+  const cAcc = cssVar("--accent-hi", "#34d399");
   const cMuted = cssVar("--muted", "#71717a");
   const cSurf = cssVar("--surface", "#0c0c0e");
   const cBorderHi = cssVar("--border-hi", "#2e2e36");

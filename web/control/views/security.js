@@ -129,8 +129,6 @@ export function createSecurityView({ api, store }) {
   let geoLookupIp = "";
   let geoLookupNode = "all";
   let geoLookupResult = null;
-  let geoQuickTargetBySet = {}; // scope:setName -> "deny" | "allow"
-  let geoPanelOpenBySet = {}; // scope:setName -> boolean
 
   let abuseTestIp = "118.25.6.39";
   let abuseTestResult = null;
@@ -499,20 +497,12 @@ export function createSecurityView({ api, store }) {
     const card = document.createElement("div");
     card.className = "subcard";
 
-    const ensureGeo = (s) => {
-      const ab = getSetConfig("antibot").getMap(s)[abName];
-      if (!ab) return null;
-      if (!ab.geo) ab.geo = defaultGeoPolicyConfig();
-      return ab.geo;
-    };
-
     card.innerHTML = `
       <div class="subcard-head">
         <div style="display:flex;gap:8px;align-items:center;flex:1;flex-wrap:wrap;min-width:0;">
           <input class="inline-name" data-ab-rename value="${esc(abName)}" />
           <span class="pill" data-ab-used></span>
           <span class="pill" data-ab-mode-pill></span>
-          <span class="pill info hidden" data-ab-geo-pill>GeoIP</span>
         </div>
         <div class="btn-row">
           <button type="button" class="btn sm" data-ab-ua></button>
@@ -587,9 +577,25 @@ export function createSecurityView({ api, store }) {
       inp.addEventListener("input", () => {
         store.mutate((s) => {
           const ab = getSetConfig("antibot").getMap(s)[abName];
-          if (ab) ab[inp.dataset.abNum] = parseNum(inp.value, 0, 0);
+          if (ab) {
+            if (inp.dataset.abNum === "pow_difficulty") {
+              ab.pow_difficulty = parseNum(inp.value, 18, 4, 28);
+            } else {
+              ab[inp.dataset.abNum] = parseNum(inp.value, 0, 0);
+            }
+          }
         }, false);
       });
+      if (inp.dataset.abNum === "pow_difficulty") {
+        inp.addEventListener("change", () => {
+          const clamped = parseNum(inp.value, 18, 4, 28);
+          inp.value = String(clamped);
+          store.mutate((s) => {
+            const ab = getSetConfig("antibot").getMap(s)[abName];
+            if (ab) ab.pow_difficulty = clamped;
+          }, false);
+        });
+      }
     });
 
     card.querySelectorAll("[data-ab-optnum]").forEach((inp) => {
@@ -635,109 +641,7 @@ export function createSecurityView({ api, store }) {
       }, false);
     });
 
-    wireBinSliders(card, "data-ab-geo-bin", (field, val) => {
-      store.mutate((s) => {
-        const g = ensureGeo(s);
-        if (g) g[field] = val;
-      });
-      update("mutate");
-    });
-
-    card.querySelector("[data-geo-toggle]").addEventListener("click", () => {
-      const k = `${setScope}:${abName}`;
-      const curGeo = getSetConfig("antibot").getMap(store.spec)[abName]?.geo;
-      const curOpen =
-        geoPanelOpenBySet[k] ??
-        Boolean(curGeo?.enabled || curGeo?.allow_regions?.length || curGeo?.deny_regions?.length || curGeo?.rules?.length);
-      geoPanelOpenBySet[k] = !curOpen;
-      updateAntibotSubTab();
-    });
-
-    card.querySelectorAll("[data-geo-qtarget]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        geoQuickTargetBySet[`${setScope}:${abName}`] = btn.dataset.geoQtarget;
-        updateAntibotSubTab();
-      });
-    });
-
-    card.querySelectorAll("[data-geo-chip]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const tok = btn.dataset.geoChip;
-        const mode = geoQuickTargetBySet[`${setScope}:${abName}`] || "deny";
-        const field = mode === "allow" ? "allow_regions" : "deny_regions";
-        store.mutate((s) => {
-          const g = ensureGeo(s);
-          if (!g) return;
-          const arr = Array.isArray(g[field]) ? [...g[field]] : [];
-          const idx = arr.indexOf(tok);
-          if (idx >= 0) arr.splice(idx, 1);
-          else arr.push(tok);
-          g[field] = arr;
-        });
-        updateAntibotSubTab();
-      });
-    });
-
-    card.querySelectorAll("[data-geo-csv]").forEach((inp) => {
-      inp.addEventListener("input", () => {
-        const gk = inp.dataset.geoCsv;
-        store.mutate((s) => {
-          const g = ensureGeo(s);
-          if (!g) return;
-          g[gk] = [
-            ...new Set(
-              inp.value
-                .split(",")
-                .map((x) => x.trim().toUpperCase())
-                .filter(Boolean)
-            ),
-          ];
-        }, false);
-        updateAntibotGeoChips(card, abName);
-      });
-    });
-
-    card.querySelectorAll("[data-geo-act]").forEach((sel) => {
-      sel.addEventListener("change", () => {
-        store.mutate((s) => {
-          const g = ensureGeo(s);
-          if (g) g[sel.dataset.geoAct] = sel.value;
-        }, false);
-      });
-    });
-
-    card.querySelector("[data-geo-add-rule]").addEventListener("click", () => {
-      geoPanelOpenBySet[`${setScope}:${abName}`] = true;
-      store.mutate((s) => {
-        const g = ensureGeo(s);
-        if (!g) return;
-        if (!Array.isArray(g.rules)) g.rules = [];
-        g.rules.push({ regions: ["CN"], action: "allow", suspicion_boost: 0, note: null });
-      });
-      updateAntibotSubTab();
-    });
-
     return card;
-  }
-
-  function updateAntibotGeoChips(card, abName) {
-    const ab = getSetConfig("antibot").getMap(store.spec)[abName];
-    const g = ab?.geo || defaultGeoPolicyConfig();
-    const stateKey = `${setScope}:${abName}`;
-    const quickMode = geoQuickTargetBySet[stateKey] || "deny";
-    const activeDeny = new Set(g.deny_regions || []);
-    const activeAllow = new Set(g.allow_regions || []);
-
-    card.querySelectorAll("[data-geo-qtarget]").forEach((btn) => {
-      const isAct = btn.dataset.geoQtarget === quickMode;
-      btn.className = `btn sm ${isAct ? "primary" : "ghost"}`;
-    });
-
-    card.querySelectorAll("[data-geo-chip]").forEach((btn) => {
-      const tok = btn.dataset.geoChip;
-      const inTarget = quickMode === "deny" ? activeDeny.has(tok) : activeAllow.has(tok);
-      btn.className = `btn sm ${inTarget ? (quickMode === "deny" ? "danger" : "primary") : "ghost"}`;
-    });
   }
 
   function updateAntibotSubTab() {
@@ -754,7 +658,7 @@ export function createSecurityView({ api, store }) {
     reconcileList(grid, abKeys, {
       getKey: (abName) => `${setScope}:${abName}`,
       emptyHtml: `<div style="grid-column:1/-1;">${renderEmptyState({
-        title: t("No Antibot / Geo policy sets in this scope yet."),
+        title: t("No Antibot policy sets in this scope yet."),
       })}</div>`,
       create: (abName) => createAntibotCard(abName, gDefs),
       update: (card, abName) => {
@@ -774,7 +678,6 @@ export function createSecurityView({ api, store }) {
           modePill.className = `pill ${isUnderAttack ? "err" : ""}`;
           patchText(modePill, isUnderAttack ? "UNDER ATTACK" : ab.antibot || "off");
         }
-        patchClass(card.querySelector("[data-ab-geo-pill]"), "hidden", !ab.geo?.enabled);
 
         const uaBtn = card.querySelector("[data-ab-ua]");
         if (uaBtn) {
@@ -798,100 +701,6 @@ export function createSecurityView({ api, store }) {
 
         for (const f of ["bind_ua", "bind_ip_prefix", "block_bots", "browser_only", "block_headless", "require_client_fp", "js_fp_beacon"]) {
           syncTriSliderUI(card, "data-ab-tri", f, ab[f]);
-        }
-
-        // GeoIP section
-        const g = ab.geo || defaultGeoPolicyConfig();
-        const rules = g.rules || [];
-        const stateKey = `${setScope}:${abName}`;
-        const isOpen =
-          geoPanelOpenBySet[stateKey] ??
-          Boolean(g.enabled || g.allow_regions?.length || g.deny_regions?.length || rules.length);
-
-        const statePill = card.querySelector("[data-geo-state-pill]");
-        if (statePill) {
-          statePill.className = `pill ${g.enabled ? "ok" : ""}`;
-          patchText(statePill, g.enabled ? t("Enabled") : t("Disabled"));
-        }
-        const rulesPill = card.querySelector("[data-geo-rules-pill]");
-        if (rulesPill) {
-          patchClass(rulesPill, "hidden", !rules.length);
-          patchText(rulesPill, `${rules.length} rules`);
-        }
-        patchText(card.querySelector("[data-geo-toggle]"), `${isOpen ? "▾" : "▸"} ${t("Regions & Rules")}`);
-        patchClass(card.querySelector("[data-geo-body]"), "hidden", !isOpen);
-
-        if (isOpen) {
-          syncBinSliderUI(card, "data-ab-geo-bin", "enabled", Boolean(g.enabled));
-          updateAntibotGeoChips(card, abName);
-          syncInputValue(card.querySelector('[data-geo-csv="allow_regions"]'), (g.allow_regions || []).join(", "));
-          syncInputValue(card.querySelector('[data-geo-csv="deny_regions"]'), (g.deny_regions || []).join(", "));
-          syncInputValue(card.querySelector('[data-geo-act="deny_action"]'), g.deny_action || "block");
-          syncInputValue(card.querySelector('[data-geo-act="default_action"]'), g.default_action || "allow");
-          syncInputValue(card.querySelector('[data-geo-act="unknown_action"]'), g.unknown_action || "off");
-          patchText(card.querySelector("[data-geo-rules-cnt]"), String(rules.length));
-
-          const rulesList = card.querySelector("[data-geo-rules-list]");
-          reconcileList(rulesList, rules, {
-            getKey: (_, idx) => `r-${idx}`,
-            emptyHtml: `<div class="muted-sm">${esc(t("No per-region override rules yet."))}</div>`,
-            create: (_, idx) => {
-              const row = document.createElement("div");
-              row.style.cssText = "display:grid;grid-template-columns:1.5fr 1fr 0.7fr 1.2fr auto;gap:6px;align-items:center;";
-              row.innerHTML = `
-                <input data-geor-reg placeholder="CN, US, CONTINENT:EU" />
-                <select data-geor-act>${GEO_RULE_ACTIONS.map((a) => `<option value="${a}">${a}</option>`).join("")}</select>
-                <input type="number" min="-50" max="100" title="Suspicion boost (-50..100)" data-geor-boost />
-                <input data-geor-note placeholder="note" />
-                <button type="button" class="btn sm danger" data-geor-del>×</button>`;
-
-              const getRule = (s) => {
-                const abObj = getSetConfig("antibot").getMap(s)[abName];
-                if (!abObj) return null;
-                if (!abObj.geo) abObj.geo = defaultGeoPolicyConfig();
-                return abObj.geo.rules?.[idx] || null;
-              };
-
-              row.querySelector("[data-geor-reg]").addEventListener("input", (ev) => {
-                store.mutate((s) => {
-                  const r = getRule(s);
-                  if (r) r.regions = ev.target.value.split(",").map((x) => x.trim().toUpperCase()).filter(Boolean);
-                }, false);
-              });
-              row.querySelector("[data-geor-act]").addEventListener("change", (ev) => {
-                store.mutate((s) => {
-                  const r = getRule(s);
-                  if (r) r.action = ev.target.value;
-                }, false);
-              });
-              row.querySelector("[data-geor-boost]").addEventListener("input", (ev) => {
-                store.mutate((s) => {
-                  const r = getRule(s);
-                  if (r) r.suspicion_boost = parseNum(ev.target.value, 0, -50, 100);
-                }, false);
-              });
-              row.querySelector("[data-geor-note]").addEventListener("input", (ev) => {
-                store.mutate((s) => {
-                  const r = getRule(s);
-                  if (r) r.note = ev.target.value.trim() || null;
-                }, false);
-              });
-              row.querySelector("[data-geor-del]").addEventListener("click", () => {
-                store.mutate((s) => {
-                  const abObj = getSetConfig("antibot").getMap(s)[abName];
-                  if (Array.isArray(abObj?.geo?.rules)) abObj.geo.rules.splice(idx, 1);
-                });
-                updateAntibotSubTab();
-              });
-              return row;
-            },
-            update: (row, r) => {
-              syncInputValue(row.querySelector("[data-geor-reg]"), (r.regions || []).join(", "));
-              syncInputValue(row.querySelector("[data-geor-act]"), r.action || "allow");
-              syncInputValue(row.querySelector("[data-geor-boost]"), r.suspicion_boost ?? 0);
-              syncInputValue(row.querySelector("[data-geor-note]"), r.note || "");
-            },
-          });
         }
       },
     });
@@ -2719,7 +2528,7 @@ export function createSecurityView({ api, store }) {
         <div class="subtabs-bar">
           <div class="ef-subtab-groups">
             <div class="ef-subtab-group">
-              <span class="ef-group-tag">01 // ${esc(t("Policies"))}</span>
+              <span class="ef-group-tag"><span class="group-idx">01</span>${esc(t("Policies"))}</span>
               <button type="button" class="subtab-btn" data-sec-sub="buckets">
                 ${esc(t("Buckets"))} <span id="sec-cnt-buckets" class="subtab-count">0</span>
               </button>
@@ -2734,7 +2543,7 @@ export function createSecurityView({ api, store }) {
               </button>
             </div>
             <div class="ef-subtab-group">
-              <span class="ef-group-tag">02 // ${esc(t("Engines"))}</span>
+              <span class="ef-group-tag"><span class="group-idx">02</span>${esc(t("Engines"))}</span>
               <button type="button" class="subtab-btn" data-sec-sub="intel">
                 ${esc(t("AbuseIPDB"))}
               </button>
@@ -2743,7 +2552,7 @@ export function createSecurityView({ api, store }) {
               </button>
             </div>
             <div class="ef-subtab-group">
-              <span class="ef-group-tag">03 // ${esc(t("Enforcement"))}</span>
+              <span class="ef-group-tag"><span class="group-idx">03</span>${esc(t("Enforcement"))}</span>
               <button type="button" class="subtab-btn" data-sec-sub="bans">
                 ${esc(t("Honeypot & Bans"))}
               </button>
@@ -2752,7 +2561,7 @@ export function createSecurityView({ api, store }) {
               </button>
             </div>
             <div class="ef-subtab-group">
-              <span class="ef-group-tag">04 // ${esc(t("Appearance"))}</span>
+              <span class="ef-group-tag"><span class="group-idx">04</span>${esc(t("Appearance"))}</span>
               <button type="button" class="subtab-btn" data-sec-sub="pages">
                 ${esc(t("Custom Pages"))}
               </button>

@@ -998,9 +998,24 @@ impl GuardEngine {
                 return None;
             }
         }
-        let expected_profile_hash = profile_binding_hash(Some(profile));
-        if claims.profile_hash.as_deref() != Some(expected_profile_hash.as_str()) {
-            return None;
+        if let Some(solved_diff) = claims.difficulty {
+            if solved_diff < profile.pow_difficulty.clamp(1, 28) {
+                return None;
+            }
+            if profile.effective_block_headless()
+                && !(claims.headless_checked.unwrap_or(false) || claims.fp_hash.is_some())
+            {
+                return None;
+            }
+            if profile.effective_require_client_fp() && claims.fp_hash.is_none() {
+                return None;
+            }
+        } else {
+            // Backward compatibility for legacy clearance cookies minted without capability fields
+            let expected_profile_hash = profile_binding_hash(Some(profile));
+            if claims.profile_hash.as_deref() != Some(expected_profile_hash.as_str()) {
+                return None;
+            }
         }
         Some(claims)
     }
@@ -1542,6 +1557,8 @@ impl GuardEngine {
                 ip_prefix: if bind_ip { Some(ip_key) } else { None },
                 fp_hash,
                 profile_hash: Some(profile_binding_hash(profile)),
+                difficulty: Some(req.difficulty),
+                headless_checked: Some(verified_fp_sub.is_some()),
             };
 
             let cookie_val = match sign_clearance_cookie(clearance_secret, &claims) {
@@ -3107,5 +3124,191 @@ mod tests {
             bot_score >= 50,
             "minimal QUIC bot impersonating Chrome should cross challenge threshold, got {bot_score}"
         );
+    }
+
+    #[test]
+    fn clearance_capability_cross_path_rules_and_downgrade_checks() {
+        let engine = GuardEngine::new();
+        let secret = "my-secret-key-for-testing-123456";
+        let ip: IpAddr = "198.51.100.42".parse().unwrap();
+        let mut base_hdrs = HeaderMap::new();
+        base_hdrs.insert(header::USER_AGENT, "Mozilla/5.0 Chrome/130".parse().unwrap());
+        base_hdrs.insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
+
+        let solve_with_profile = |profile: &GuardProfile, with_fp: bool| -> String {
+            let (ch, _) = engine.handle_cdn_cgi(
+                &Method::GET,
+                "/cdn-cgi/challenge",
+                &[],
+                &base_hdrs,
+                "example.com",
+                ip,
+                true,
+                None,
+                Some(profile),
+                secret,
+                3600,
+            );
+            assert_eq!(ch.status, StatusCode::OK);
+            let val: serde_json::Value = serde_json::from_slice(&ch.body).unwrap();
+            let token = val["token"].as_str().unwrap().to_string();
+            let diff = val["difficulty"].as_u64().unwrap() as u8;
+            let mut nonce = 0u64;
+            while !verify_pow_solution(&token, nonce, diff) {
+                nonce += 1;
+            }
+            let mut payload = serde_json::json!({
+                "token": token,
+                "nonce": nonce,
+                "signature": val["signature"],
+                "expires_at": val["expires_at"],
+                "difficulty": diff,
+                "redirect": "/",
+            });
+            if with_fp {
+                payload["client_fp"] = serde_json::json!({
+                    "webdriver": false,
+                    "platform": "Linux x86_64",
+                    "screen": "1920x1080x24",
+                    "tz": "UTC",
+                    "cores": 8,
+                    "canvas_hash": "a1b2c3d4"
+                });
+            }
+            let body = serde_json::to_vec(&payload).unwrap();
+            let (ver, _) = engine.handle_cdn_cgi(
+                &Method::POST,
+                "/cdn-cgi/verify",
+                &body,
+                &base_hdrs,
+                "example.com",
+                ip,
+                true,
+                None,
+                Some(profile),
+                secret,
+                3600,
+            );
+            assert_eq!(ver.status, StatusCode::OK);
+            let sc = ver
+                .extra_headers
+                .iter()
+                .find(|(k, _)| k == "Set-Cookie")
+                .unwrap()
+                .1
+                .clone();
+            sc.split(';').next().unwrap().to_string()
+        };
+
+        let strict_always = GuardProfile {
+            antibot: AntibotMode::Always,
+            pow_difficulty: 10,
+            clearance_ttl_secs: 600,
+            bind_ua: Some(true),
+            bind_ip_prefix: Some(true),
+            block_headless: Some(true),
+            require_client_fp: Some(true),
+            ..Default::default()
+        };
+        let relaxed_sibling = GuardProfile {
+            antibot: AntibotMode::Challenge,
+            pow_difficulty: 8,
+            clearance_ttl_secs: 600,
+            bind_ua: Some(true),
+            bind_ip_prefix: Some(true),
+            block_headless: Some(true),
+            require_client_fp: Some(false),
+            browser_only: Some(true),
+            ..Default::default()
+        };
+        let very_strict = GuardProfile {
+            antibot: AntibotMode::Always,
+            pow_difficulty: 12,
+            clearance_ttl_secs: 600,
+            bind_ua: Some(true),
+            bind_ip_prefix: Some(true),
+            block_headless: Some(true),
+            ..Default::default()
+        };
+
+        // 1. Clearance solved at 10 bits (Always + FP) is accepted on sibling 8-bit Challenge path
+        let cookie_10 = solve_with_profile(&strict_always, true);
+        let mut h_with_10 = base_hdrs.clone();
+        h_with_10.insert(header::COOKIE, cookie_10.parse().unwrap());
+        assert!(matches!(
+            engine.evaluate(
+                &relaxed_sibling,
+                &BTreeMap::new(),
+                secret,
+                ip,
+                "example.com",
+                "/api/v1",
+                &h_with_10,
+                None
+            ),
+            GuardDecision::Allow
+        ));
+
+        // 2. Clearance solved at 10 bits is rejected by a stricter 12-bit path
+        assert!(matches!(
+            engine.evaluate(
+                &very_strict,
+                &BTreeMap::new(),
+                secret,
+                ip,
+                "example.com",
+                "/admin",
+                &h_with_10,
+                None
+            ),
+            GuardDecision::ChallengeRedirect { .. }
+        ));
+
+        // 3. Clearance minted with block_headless=false & no client_fp is rejected when
+        //    block_headless=true or require_client_fp=true
+        let no_fp_profile = GuardProfile {
+            antibot: AntibotMode::Always,
+            pow_difficulty: 8,
+            clearance_ttl_secs: 600,
+            block_headless: Some(false),
+            require_client_fp: Some(false),
+            ..Default::default()
+        };
+        let cookie_no_fp = solve_with_profile(&no_fp_profile, false);
+        let mut h_no_fp = base_hdrs.clone();
+        h_no_fp.insert(header::COOKIE, cookie_no_fp.parse().unwrap());
+        assert!(matches!(
+            engine.evaluate(
+                &relaxed_sibling,
+                &BTreeMap::new(),
+                secret,
+                ip,
+                "example.com",
+                "/sub",
+                &h_no_fp,
+                None
+            ),
+            GuardDecision::ChallengeRedirect { .. }
+        ));
+        let require_fp_only = GuardProfile {
+            antibot: AntibotMode::Challenge,
+            pow_difficulty: 8,
+            block_headless: Some(false),
+            require_client_fp: Some(true),
+            ..Default::default()
+        };
+        assert!(matches!(
+            engine.evaluate(
+                &require_fp_only,
+                &BTreeMap::new(),
+                secret,
+                ip,
+                "example.com",
+                "/sub",
+                &h_no_fp,
+                None
+            ),
+            GuardDecision::ChallengeRedirect { .. }
+        ));
     }
 }

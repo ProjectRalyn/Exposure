@@ -338,6 +338,10 @@ pub struct MaintainerTelemetrySnapshot {
     pub storage_stats: Option<MaintainerStorageStats>,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Time-windowed, paginated query routed from Control to Maintainer's SQLite WAL database.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "kebab-case")]
@@ -397,6 +401,8 @@ pub enum MaintainerQuery {
         offset: usize,
         #[serde(default)]
         limit: usize,
+        #[serde(default = "default_true")]
+        collapse: bool,
     },
     Fingerprints {
         #[serde(default)]

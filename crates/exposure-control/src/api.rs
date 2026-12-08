@@ -4238,6 +4238,25 @@ async fn list_fingerprints(
     .into_response()
 }
 
+fn deserialize_opt_bool<'de, D>(deserializer: D) -> std::result::Result<Option<bool>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<serde_json::Value>::deserialize(deserializer)?;
+    match opt {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::Bool(b)) => Ok(Some(b)),
+        Some(serde_json::Value::Number(n)) => Ok(Some(n.as_u64().unwrap_or(0) != 0)),
+        Some(serde_json::Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+            "" => Ok(None),
+            "1" | "true" | "yes" => Ok(Some(true)),
+            "0" | "false" | "no" => Ok(Some(false)),
+            other => Err(serde::de::Error::custom(format!("invalid bool: {other}"))),
+        },
+        Some(other) => Err(serde::de::Error::custom(format!("invalid bool: {other}"))),
+    }
+}
+
 #[derive(Deserialize, Default)]
 struct LogQuery {
     #[serde(default)]
@@ -4273,6 +4292,8 @@ struct LogQuery {
     offset: Option<usize>,
     #[serde(default)]
     limit: Option<usize>,
+    #[serde(default, deserialize_with = "deserialize_opt_bool")]
+    collapse: Option<bool>,
 }
 
 fn clean_filter_opt(v: Option<&str>) -> Option<String> {
@@ -4343,6 +4364,7 @@ async fn list_logs(
             q_ip_hmac,
             offset: fetch_off,
             limit: fetch_lim,
+            collapse: q.collapse.unwrap_or(true),
         })
         .await
         .into_iter()
@@ -4474,6 +4496,143 @@ async fn list_logs(
         &q,
     ))
     .into_response()
+}
+
+fn consecutive_log_collapse_key(v: &serde_json::Value) -> String {
+    let s = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let act = v
+        .get("action")
+        .and_then(|x| x.as_str())
+        .filter(|x| !x.is_empty())
+        .unwrap_or("allow")
+        .to_string();
+    let status = v
+        .get("status")
+        .and_then(|x| x.as_u64())
+        .map(|n| n.to_string())
+        .unwrap_or_default();
+    let waf_id = v
+        .get("waf_rule_id")
+        .and_then(|x| x.as_u64())
+        .map(|n| n.to_string())
+        .unwrap_or_default();
+    let egr = v
+        .get("egress")
+        .and_then(|e| e.get("node_tag"))
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+    [
+        s("raw_ip"),
+        s("ip_hmac"),
+        s("tls_ja3"),
+        s("user_agent"),
+        s("host"),
+        s("method"),
+        s("path"),
+        s("query"),
+        status,
+        act,
+        s("cache_status"),
+        waf_id,
+        s("block_reason"),
+        s("service_tag"),
+        s("node_tag"),
+        s("role"),
+        egr,
+    ]
+    .join("\u{001f}")
+}
+
+fn collapse_consecutive_log_items(items: Vec<serde_json::Value>) -> Vec<serde_json::Value> {
+    struct Acc {
+        val: serde_json::Value,
+        key: String,
+        collapsed_rows: u64,
+        total_rep: u64,
+        first_ts: i64,
+        last_ts: i64,
+        sum_bytes_in: u64,
+        sum_bytes_out: u64,
+        lat_sum: f64,
+    }
+    let mut groups: Vec<Acc> = Vec::with_capacity(items.len());
+    for item in items {
+        let key = consecutive_log_collapse_key(&item);
+        let entered_ms = item
+            .get("ray_entered_ms")
+            .or_else(|| item.get("timestamp_ms"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        let first_ts_item = item
+            .get("collapsed_first_ts_ms")
+            .and_then(|v| v.as_i64())
+            .filter(|&t| t > 0)
+            .unwrap_or(entered_ms);
+        let rep = item
+            .get("repeat_count")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(1)
+            .max(1);
+        let rows = item
+            .get("collapsed_rows")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(1)
+            .max(1);
+        let lat = item
+            .get("latency_ms")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        let b_in = item.get("bytes_in").and_then(|v| v.as_u64()).unwrap_or(0);
+        let b_out = item.get("bytes_out").and_then(|v| v.as_u64()).unwrap_or(0);
+
+        if let Some(cur) = groups.last_mut().filter(|g| g.key == key) {
+            cur.collapsed_rows = cur.collapsed_rows.saturating_add(rows);
+            cur.total_rep = cur.total_rep.saturating_add(rep);
+            if first_ts_item > 0 {
+                cur.first_ts = if cur.first_ts > 0 {
+                    cur.first_ts.min(first_ts_item)
+                } else {
+                    first_ts_item
+                };
+            }
+            cur.last_ts = cur.last_ts.max(entered_ms);
+            cur.sum_bytes_in = cur.sum_bytes_in.saturating_add(b_in);
+            cur.sum_bytes_out = cur.sum_bytes_out.saturating_add(b_out);
+            cur.lat_sum += lat * (rep as f64);
+        } else {
+            groups.push(Acc {
+                val: item,
+                key,
+                collapsed_rows: rows,
+                total_rep: rep,
+                first_ts: first_ts_item,
+                last_ts: entered_ms,
+                sum_bytes_in: b_in,
+                sum_bytes_out: b_out,
+                lat_sum: lat * (rep as f64),
+            });
+        }
+    }
+
+    groups
+        .into_iter()
+        .map(|mut g| {
+            if let Some(o) = g.val.as_object_mut() {
+                let avg_lat = g.lat_sum / (g.total_rep.max(1) as f64);
+                o.insert("repeat_count".into(), serde_json::json!(g.total_rep));
+                o.insert("bytes_in".into(), serde_json::json!(g.sum_bytes_in));
+                o.insert("bytes_out".into(), serde_json::json!(g.sum_bytes_out));
+                o.insert("latency_ms".into(), serde_json::json!(avg_lat));
+                o.insert("ray_entered_ms".into(), serde_json::json!(g.last_ts));
+                o.insert("collapsed_rows".into(), serde_json::json!(g.collapsed_rows));
+                o.insert("collapsed_first_ts_ms".into(), serde_json::json!(g.first_ts));
+                o.insert("collapsed_last_ts_ms".into(), serde_json::json!(g.last_ts));
+                o.insert("backend_collapsed".into(), serde_json::json!(true));
+            }
+            g.val
+        })
+        .collect()
 }
 
 fn build_logs_response_json(
@@ -4897,17 +5056,39 @@ fn build_logs_response_json(
             .saturating_add(st.warn_suppressed);
     }
 
+    let raw_matched = items.len();
+    let collapse = q.collapse.unwrap_or(true);
+    let items = if collapse {
+        collapse_consecutive_log_items(items)
+    } else {
+        for it in &mut items {
+            if let Some(o) = it.as_object_mut() {
+                let ts = o
+                    .get("ray_entered_ms")
+                    .or_else(|| o.get("timestamp_ms"))
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0);
+                o.insert("collapsed_rows".into(), serde_json::json!(1u64));
+                o.insert("collapsed_first_ts_ms".into(), serde_json::json!(ts));
+                o.insert("collapsed_last_ts_ms".into(), serde_json::json!(ts));
+                o.insert("backend_collapsed".into(), serde_json::json!(false));
+            }
+        }
+        items
+    };
+
     let (items, total_matched, offset, limit, has_more) = paginate_items(items, q.offset, q.limit);
 
     serde_json::json!({
         "last_pulled_at": tel.last_pulled_at,
         "total_matched": total_matched,
+        "raw_matched": raw_matched,
         "offset": offset,
         "limit": limit,
         "has_more": has_more,
         "store_raw_ip_enabled": store_raw_ip_enabled,
         "summary": {
-            "total_events": total_matched,
+            "total_events": raw_matched,
             "total_requests": total_requests,
             "blocked_requests": blocked_requests,
             "error_5xx_requests": error_5xx_requests,
@@ -5883,5 +6064,93 @@ mod tests {
         assert_eq!(by_ray["items"][0]["action"], "waf_block");
         assert_eq!(by_ray["summary"]["error_5xx_requests"], 0);
         assert_eq!(by_ray["summary"]["blocked_requests"], 1);
+    }
+
+    #[test]
+    fn logs_collapse_before_pagination_fills_page_and_preserves_uncollapsed_mode() {
+        let mut logs = Vec::new();
+        // 20 consecutive identical 429 rows (newest) + 5 distinct 200 rows (older)
+        for i in 0..20 {
+            let mut r = SessionSummary {
+                timestamp_ms: 1_700_001_000_000 + i * 1000,
+                node_tag: "n1".into(),
+                role: "ingress".into(),
+                service_tag: "svc".into(),
+                status: 429,
+                latency_ms: 1.0,
+                bytes_in: 10,
+                bytes_out: 20,
+                ip_hmac: "ip-flood".into(),
+                method: Some("GET".into()),
+                host: Some("app.test".into()),
+                path: Some("/flood".into()),
+                action: Some("rate_limit".into()),
+                ray_id: Some(format!("ray-f-{i}")),
+                ..Default::default()
+            };
+            r.sanitize();
+            logs.push(r);
+        }
+        for k in 0..5 {
+            let mut r = SessionSummary {
+                timestamp_ms: 1_700_000_000_000 + k * 1000,
+                node_tag: "n1".into(),
+                role: "ingress".into(),
+                service_tag: "svc".into(),
+                status: 200,
+                latency_ms: 4.0,
+                bytes_in: 50,
+                bytes_out: 200,
+                ip_hmac: "ip-ok".into(),
+                method: Some("GET".into()),
+                host: Some("app.test".into()),
+                path: Some(format!("/p/{k}")),
+                action: Some("allow".into()),
+                ray_id: Some(format!("ray-ok-{k}")),
+                ..Default::default()
+            };
+            r.sanitize();
+            logs.push(r);
+        }
+        let tel = crate::client::CachedTelemetry {
+            recent_logs: logs,
+            ..Default::default()
+        };
+
+        let collapsed = build_logs_response_json(
+            &tel,
+            None,
+            false,
+            &LogQuery {
+                offset: Some(0),
+                limit: Some(4),
+                collapse: Some(true),
+                ..Default::default()
+            },
+        );
+        assert_eq!(collapsed["raw_matched"], 25);
+        assert_eq!(collapsed["total_matched"], 6);
+        assert_eq!(collapsed["has_more"], true);
+        let items = collapsed["items"].as_array().unwrap();
+        assert_eq!(items.len(), 4, "page must fill to limit=4 with collapsed groups");
+        assert_eq!(items[0]["path"], "/flood");
+        assert_eq!(items[0]["repeat_count"], 20);
+        assert_eq!(items[0]["collapsed_rows"], 20);
+        assert_eq!(items[0]["backend_collapsed"], true);
+
+        let raw = build_logs_response_json(
+            &tel,
+            None,
+            false,
+            &LogQuery {
+                offset: Some(0),
+                limit: Some(4),
+                collapse: Some(false),
+                ..Default::default()
+            },
+        );
+        assert_eq!(raw["total_matched"], 25);
+        assert_eq!(raw["items"].as_array().unwrap().len(), 4);
+        assert_eq!(raw["items"][0]["backend_collapsed"], false);
     }
 }

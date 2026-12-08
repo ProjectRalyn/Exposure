@@ -468,6 +468,10 @@ pub struct ClearanceClaims {
     pub fp_hash: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub difficulty: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub headless_checked: Option<bool>,
 }
 
 pub fn sign_clearance_cookie(secret: &str, claims: &ClearanceClaims) -> Result<String> {
@@ -765,6 +769,8 @@ mod tests {
             ip_prefix: Some("203.0.113.10".into()),
             fp_hash: None,
             profile_hash: None,
+            difficulty: Some(16),
+            headless_checked: Some(false),
         };
         let cookie = sign_clearance_cookie("secret-key", &claims).unwrap();
         let decoded = verify_clearance_cookie("secret-key", &cookie).unwrap();

@@ -530,12 +530,17 @@ const THEME_STORAGE_KEY = "exposure_theme";
 
 function applyTheme(theme) {
   const next = theme === "light" ? "light" : "dark";
-  document.documentElement.dataset.theme = next;
+  const root = document.documentElement;
+  root.classList.add("theme-switching");
+  root.dataset.theme = next;
   try { localStorage.setItem(THEME_STORAGE_KEY, next); } catch {}
   document.querySelectorAll(".theme-btn").forEach((b) => {
     b.classList.toggle("active", b.dataset.themeVal === next);
   });
   if (appState.authenticated) preserveFocusDuring(() => renderActiveTabOnly("theme"));
+  requestAnimationFrame(() => {
+    requestAnimationFrame(() => root.classList.remove("theme-switching"));
+  });
 }
 
 applyTheme((() => {

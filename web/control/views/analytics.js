@@ -359,6 +359,7 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
   });
   let logFilters = defaultLogFilters();
   let logData = null;
+  let selectedLogKey = null;
   let logCollapseConsecutive = readBoolPref(LOG_COLLAPSE_CONSECUTIVE_KEY, true);
   let logTopPathsOpen = readBoolPref(LOG_TOP_PATHS_OPEN_KEY, false);
 
@@ -935,29 +936,228 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
 
   /* ---------- Sub-tab: Access Logs ---------- */
 
-  function openAccessLogDrawer(r) {
-    const enteredMs = Number(r.ray_entered_ms) || Number(r.timestamp_ms) || 0;
+  function logRowKey(r, idx = 0) {
+    const rows = Number(r.collapsed_rows ?? r._collapsedRows) || 1;
+    return `${r.ray_id || ""}:${r.timestamp_ms || 0}:${r.node_tag || ""}:${rows}:${idx}`;
+  }
+
+  function computeLogMetrics(r) {
+    const collapsedRows = Number(r.collapsed_rows ?? r._collapsedRows) || 1;
+    const totalRepeats = Number(r._totalRepeats ?? r.repeat_count) || 1;
+    const enteredMs = Number(r.collapsed_last_ts_ms ?? r._lastTsMs ?? r.ray_entered_ms ?? r.timestamp_ms) || 0;
+    const firstTsMs = Number(r.collapsed_first_ts_ms ?? r._firstTsMs ?? r.first_timestamp_ms) || enteredMs;
+    const lastTsMs = Number(r.collapsed_last_ts_ms ?? r._lastTsMs) || enteredMs;
     const tsSec = Math.floor(enteredMs / 1000);
-    const collapsedRows = Number(r._collapsedRows) || 1;
-    const totalRepeats = Number(r._totalRepeats) || Number(r.repeat_count) || 1;
-    const timeRangeLabel =
-      collapsedRows > 1 && r._firstTsMs && r._lastTsMs && r._firstTsMs !== r._lastTsMs
-        ? `${formatDateTime(Math.floor(r._firstTsMs / 1000))} → ${formatDateTime(Math.floor(r._lastTsMs / 1000))}`
-        : formatDateTime(tsSec);
+    const hasTimeSpan = (collapsedRows > 1 || totalRepeats > 1) && firstTsMs > 0 && firstTsMs < lastTsMs;
+    const timeRangeLabel = hasTimeSpan
+      ? `${formatDateTime(Math.floor(firstTsMs / 1000))} → ${formatDateTime(Math.floor(lastTsMs / 1000))}`
+      : formatDateTime(tsSec);
     const isIngressHop = String(r.role || "").toLowerCase() === "ingress";
-    const modalTotalMs = Number(r.latency_ms) || 0;
-    const modalBackendMs =
+    const totalMs =
+      r._latSum != null && collapsedRows > 1 ? r._latSum / Math.max(1, totalRepeats) : Number(r.latency_ms) || 0;
+    const backendMs =
       isIngressHop && r.egress && r.egress.latency_ms != null
         ? Number(r.egress.latency_ms) || 0
         : !isIngressHop
-          ? modalTotalMs
+          ? totalMs
           : null;
-    const netMs = modalBackendMs != null && isIngressHop ? Math.max(0, modalTotalMs - modalBackendMs) : isIngressHop ? modalTotalMs : null;
-    const backendMs = modalBackendMs;
+    const netMs = backendMs != null && isIngressHop ? Math.max(0, totalMs - backendMs) : isIngressHop ? totalMs : null;
+    const bytesIn = r._sumBytesIn != null && collapsedRows > 1 ? r._sumBytesIn : (r.bytes_in || 0);
+    const bytesOut = r._sumBytesOut != null && collapsedRows > 1 ? r._sumBytesOut : (r.bytes_out || 0);
     const ipKey = r.raw_ip || r.ip_hmac || "";
-    // Banning needs the real address; a record logged with HMAC-only never exposes it.
     const banIp = String(r.raw_ip || "").trim();
     const reportReady = abuseReportState(store, banNodeTag(r)).ready;
+    return {
+      enteredMs,
+      firstTsMs,
+      lastTsMs,
+      hasTimeSpan,
+      tsSec,
+      collapsedRows,
+      totalRepeats,
+      timeRangeLabel,
+      isIngressHop,
+      totalMs,
+      netMs,
+      backendMs,
+      bytesIn,
+      bytesOut,
+      ipKey,
+      banIp,
+      reportReady,
+    };
+  }
+
+  function applyWafPathExemption(r) {
+    const cleanPath = String(r.path || "").split("?")[0].trim();
+    if (!cleanPath || !store.spec?.services?.[r.service_tag]) return;
+    store.mutate((s) => {
+      const svc = s.services[r.service_tag];
+      if (!svc) return;
+      if (!Array.isArray(svc.path_rules)) svc.path_rules = [];
+      const existing = svc.path_rules.find((pr) => pr.url_prefix === cleanPath);
+      if (existing) {
+        existing.waf = null;
+        existing.inline_waf = { mode: "off", crs_paranoia_level: 1, inspect_headers: true, inspect_body: true, exempt_paths: [] };
+      } else {
+        svc.path_rules.push({
+          url_prefix: cleanPath,
+          bucket: null,
+          antibot: null,
+          waf: null,
+          inline_bucket: null,
+          inline_antibot: null,
+          inline_waf: { mode: "off", crs_paranoia_level: 1, inspect_headers: true, inspect_body: true, exempt_paths: [] },
+          source_cidrs: [],
+        });
+      }
+    });
+    showToast(t("Added WAF exemption for {path} on {svc} (deploy draft to apply)", { path: cleanPath, svc: r.service_tag }));
+  }
+
+  function renderLogInspector(r) {
+    const pane = el("log-inspector-pane");
+    if (!pane) return;
+    if (!r) {
+      patchHtml(
+        pane,
+        `<div class="log-inspector-empty">${esc(t("Select any access log row to inspect its lifecycle timeline and payload"))}</div>`,
+        { guardFocus: false }
+      );
+      return;
+    }
+    const m = computeLogMetrics(r);
+    const st = Number(r.status) || 0;
+    const act = r.action || "allow";
+    const evilpot = act === "evilpot" || act === "evilpot_canary" || act === "geo_evilpot" || act === "abuse_evilpot";
+    const stCls = evilpot ? "warn" : st >= 500 ? "err" : st >= 400 ? "warn" : st >= 300 ? "info" : "ok";
+    const actCls = actionPillCls(act, st);
+    const tlTone = st >= 500 || actCls === "err" ? "err" : actCls === "warn" ? "warn" : "";
+    const hopChain = [r.node_tag, r.egress?.node_tag].filter(Boolean).join(" → ");
+    const hasTwoHops = m.isIngressHop && m.backendMs != null;
+    const isEgressOnly = !m.isIngressHop && m.backendMs != null;
+    const netPct = hasTwoHops
+      ? m.totalMs > 0
+        ? Math.max(4, Math.min(96, Math.round(((m.netMs ?? 0) / m.totalMs) * 100)))
+        : 50
+      : 100;
+    const backPct = hasTwoHops ? 100 - netPct : 100;
+    const latSegHtml = hasTwoHops
+      ? `<div class="log-latency-seg net" style="width:${netPct}%;"></div>
+         <div class="log-latency-seg backend ${st >= 500 ? "err" : ""}" style="width:${backPct}%;"></div>`
+      : isEgressOnly
+        ? `<div class="log-latency-seg backend ${st >= 500 ? "err" : ""}" style="width:100%;"></div>`
+        : `<div class="log-latency-seg net" style="width:100%;"></div>`;
+    const latLeftHtml = hasTwoHops
+      ? `<span class="log-latency-legend-item"><span class="log-latency-dot net"></span>${esc(t("Mesh / Edge"))} ${(m.netMs ?? 0).toFixed(1)} ms (${netPct}%)</span>`
+      : isEgressOnly
+        ? `<span class="muted-sm">${esc(t("Mesh / Edge"))} —</span>`
+        : `<span class="log-latency-legend-item"><span class="log-latency-dot net"></span>${esc(t("Mesh / Edge"))} ${m.totalMs.toFixed(1)} ms</span>`;
+    const latRightHtml = hasTwoHops
+      ? `<span class="log-latency-legend-item"><span class="log-latency-dot backend ${st >= 500 ? "err" : ""}"></span>${esc(t("Backend"))} ${m.backendMs.toFixed(1)} ms (${backPct}%)</span>`
+      : isEgressOnly
+        ? `<span class="log-latency-legend-item"><span class="log-latency-dot backend ${st >= 500 ? "err" : ""}"></span>${esc(t("Backend"))} ${m.backendMs.toFixed(1)} ms</span>`
+        : `<span>${esc(t("Edge handled"))}</span>`;
+    const reasonText =
+      r.error ||
+      r.block_reason ||
+      (r.waf_rule_id != null ? `CRS #${r.waf_rule_id}${r.waf_category ? ` (${r.waf_category})` : ""}` : r.waf_category || "");
+
+    const inspHtml = `
+      <div class="log-inspector-inner">
+        <div class="log-insp-head">
+          <div style="min-width:0;">
+            <div class="log-insp-title-row">
+              <span class="pill ${stCls}">${st}</span>
+              <strong>${esc(r.method || "HTTP")}</strong>
+              <span class="pill ${actCls}">${esc(act)}</span>
+              ${r.cache_status ? `<span class="pill info">${esc(r.cache_status)}</span>` : ""}
+              ${m.totalRepeats > 1 ? `<span class="pill warn">&times;${m.totalRepeats}</span>` : ""}
+            </div>
+            <div class="log-insp-sub">${esc(m.timeRangeLabel)} · ${esc(r.scheme || "-")} ${esc(r.protocol || "-")} · ${esc(r.ray_id || "-")}</div>
+          </div>
+          <div class="btn-row" style="flex-shrink:0;">
+            ${m.banIp ? `<button type="button" id="insp-log-ban" class="btn sm danger">${esc(m.reportReady ? t("Ban + Report IP…") : t("Ban IP…"))}</button>` : ""}
+          </div>
+        </div>
+
+        <div class="log-insp-body">
+          <div>
+            <div class="log-insp-lbl">${esc(t("Target Endpoint"))}</div>
+            <div class="log-insp-box">
+              <div class="muted-sm">${esc(r.host || "-")}</div>
+              <div class="log-url-path">${esc(r.path || "/")}</div>${r.query ? `<div class="log-url-query">?${esc(r.query)}</div>` : ""}
+            </div>
+          </div>
+
+          <div>
+            <div style="display:flex;justify-content:space-between;align-items:center;" class="log-insp-lbl">
+              <span>${esc(t("Latency Breakdown"))}</span>
+              <span class="mono">${m.totalMs.toFixed(1)} ms · ${formatBytes(m.bytesIn)} / ${formatBytes(m.bytesOut)}</span>
+            </div>
+            <div class="log-latency-bar">
+              ${latSegHtml}
+            </div>
+            <div class="log-latency-legend">
+              ${latLeftHtml}
+              ${latRightHtml}
+            </div>
+          </div>
+
+          <div class="log-timeline">
+            <div class="log-tl-node">
+              <div class="log-tl-title">${esc(t("Client Ingress"))} · ${esc(r.raw_ip || "-")} ${r.client_country ? `<span class="pill info">${esc(r.client_country)}</span>` : ""}</div>
+              <div class="log-tl-meta">HMAC ${esc((r.ip_hmac || "-").slice(0, 16))}${r.tls_ja3 ? ` · JA3 ${esc(r.tls_ja3)}` : ""}</div>
+            </div>
+            <div class="log-tl-node">
+              <div class="log-tl-title">${esc(t("Mesh Route"))} · ${esc(r.service_tag || "-")}</div>
+              <div class="log-tl-meta">${esc(hopChain || r.node_tag || "-")} (${esc(r.role || "-")}${Number(r.hops) > 1 ? ` · ${Number(r.hops)}h` : ""})</div>
+            </div>
+            <div class="log-tl-node ${tlTone}">
+              <div class="log-tl-title">${esc(t("Verdict"))} · ${esc(act)}${r.abuse_score != null ? ` · Abuse ${Number(r.abuse_score)}/100` : ""}</div>
+              ${
+                reasonText
+                  ? `<div class="${st >= 500 ? "log-tl-err" : "log-tl-warn"}">${esc(reasonText)}</div>`
+                  : `<div class="log-tl-meta">${esc(t("Completed normally"))}</div>`
+              }
+            </div>
+          </div>
+        </div>
+
+        <div class="log-insp-actions">
+          ${m.ipKey ? `<button type="button" id="insp-log-ip" class="btn sm ghost">${esc(t("Filter this IP"))}</button>` : ""}
+          ${r.path ? `<button type="button" id="insp-log-path" class="btn sm ghost">${esc(t("Filter this Path"))}</button>` : ""}
+          ${m.ipKey ? `<button type="button" id="insp-log-fp" class="btn sm ghost">${esc(t("Inspect Visitor & Fingerprints →"))}</button>` : ""}
+          ${r.service_tag && r.path && store.spec?.services?.[r.service_tag] ? `<button type="button" id="insp-log-exempt" class="btn sm accent-outline">${esc(t("Exempt Path in WAF"))}</button>` : ""}
+          <button type="button" id="insp-log-drawer" class="btn sm" style="margin-left:auto;">${esc(t("Full Details"))}</button>
+        </div>
+      </div>`;
+
+    pane.innerHTML = inspHtml;
+    el("insp-log-ban")?.addEventListener("click", () => banIpFromRecord(r));
+    el("insp-log-drawer")?.addEventListener("click", () => openAccessLogDrawer(r));
+    el("insp-log-ip")?.addEventListener("click", () => {
+      logFilters.ip = m.ipKey;
+      logFilters.offset = 0;
+      refreshLogs();
+    });
+    el("insp-log-path")?.addEventListener("click", () => {
+      logFilters.q = r.path;
+      logFilters.offset = 0;
+      refreshLogs();
+    });
+    el("insp-log-fp")?.addEventListener("click", () => {
+      loggingSubTab = "visitors";
+      fpFilters = { ...defaultFpFilters(), ip: m.ipKey };
+      updateLogging("subtab");
+      refreshVisitors();
+    });
+    el("insp-log-exempt")?.addEventListener("click", () => applyWafPathExemption(r));
+  }
+
+  function openAccessLogDrawer(r) {
+    const m = computeLogMetrics(r);
+    const { collapsedRows, totalRepeats, timeRangeLabel, netMs, backendMs, ipKey, banIp, reportReady } = m;
 
     const drawer = openDrawer({
       title: `${r.method || "HTTP"} ${r.path || "/"} (${r.status || 0})`,
@@ -1032,31 +1232,8 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
       refreshLogs();
     });
     el("dr-log-exempt-path")?.addEventListener("click", () => {
-      const cleanPath = String(r.path || "").split("?")[0].trim();
-      if (!cleanPath || !store.spec?.services?.[r.service_tag]) return;
-      store.mutate((s) => {
-        const svc = s.services[r.service_tag];
-        if (!svc) return;
-        if (!Array.isArray(svc.path_rules)) svc.path_rules = [];
-        const existing = svc.path_rules.find((pr) => pr.url_prefix === cleanPath);
-        if (existing) {
-          existing.waf = null;
-          existing.inline_waf = { mode: "off", crs_paranoia_level: 1, inspect_headers: true, inspect_body: true, exempt_paths: [] };
-        } else {
-          svc.path_rules.push({
-            url_prefix: cleanPath,
-            bucket: null,
-            antibot: null,
-            waf: null,
-            inline_bucket: null,
-            inline_antibot: null,
-            inline_waf: { mode: "off", crs_paranoia_level: 1, inspect_headers: true, inspect_body: true, exempt_paths: [] },
-            source_cidrs: [],
-          });
-        }
-      });
+      applyWafPathExemption(r);
       drawer.close();
-      showToast(t("Added WAF exemption for {path} on {svc} (deploy draft to apply)", { path: cleanPath, svc: r.service_tag }));
     });
   }
 
@@ -1082,23 +1259,30 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
           </div>
 
           <div class="panel">
-            <div class="fp-search-bar" style="margin-bottom:10px;">
-              <label style="flex:2;min-width:260px;"><span>${esc(t("Search Logs"))}</span><input id="log-search-q" type="search" placeholder="${esc(t("Path, host, ray_id, IP/HMAC, WAF rule, UA…"))}" /></label>
-              <div class="btn-row" style="align-self:flex-end;">
-                <button type="button" id="btn-log-search" class="btn primary">${esc(t("Search"))}</button>
-                <button type="button" id="btn-log-clear" class="btn ghost">${esc(t("Reset"))}</button>
+            <div class="log-filter-ribbon">
+              <div class="log-search-group">
+                <div class="log-search-wrap">
+                  <span class="log-search-ic" aria-hidden="true"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg></span>
+                  <input id="log-search-q" type="search" placeholder="${esc(t("Path, host, ray_id, IP/HMAC, WAF rule, UA…"))}" aria-label="${esc(t("Search Logs"))}" />
+                </div>
+                <button type="button" id="btn-log-search" class="btn sm primary">${esc(t("Search"))}</button>
+                <button type="button" id="btn-log-clear" class="btn sm ghost">${esc(t("Reset"))}</button>
                 <button type="button" id="btn-log-export" class="btn sm">${esc(t("Export JSON"))}</button>
               </div>
-            </div>
-            <div class="fp-filter-row">
-              <div class="fp-chip-group">
-                ${actionBuckets.map(([k, lbl]) => `<button type="button" class="fp-chip" data-log-act="${k}">${esc(lbl)}</button>`).join("")}
+              <div class="log-filter-controls">
+                <div class="fp-chip-group">
+                  ${actionBuckets.map(([k, lbl]) => `<button type="button" class="fp-chip" data-log-act="${k}">${esc(lbl)}</button>`).join("")}
+                </div>
+                <select id="log-status-filter" class="select-sm" aria-label="${esc(t("Status"))}">
+                  <option value="all">${esc(t("All Status"))}</option>
+                  <option value="2xx">2XX</option>
+                  <option value="3xx">3XX</option>
+                  <option value="4xx">4XX</option>
+                  <option value="5xx">5XX</option>
+                </select>
               </div>
-              <div class="fp-chip-group">
-                ${["all", "2xx", "3xx", "4xx", "5xx"].map((st) => `<button type="button" class="fp-chip" data-log-st="${st}">${st.toUpperCase()}</button>`).join("")}
-              </div>
             </div>
-            <details class="ef-advanced" style="margin-top:10px;">
+            <details class="ef-advanced">
               <summary>${esc(t("More Filters (IP / Host / Service / Node / Method / Action)"))}</summary>
               <div class="ef-advanced-body" style="display:flex;flex-direction:column;gap:10px;">
                 <div class="fp-search-bar">
@@ -1143,35 +1327,36 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
             </div>
           </details>
 
-          <div class="panel">
-            <div class="panel-header" style="flex-wrap:wrap;gap:8px;">
+          <div class="panel log-split-panel">
+            <div class="log-split-head">
               <h3 id="log-items-title">${esc(t("HTTP Access & URL Logs"))} (0)</h3>
               <div class="btn-row" style="align-items:center;gap:12px;">
                 <label class="filter-inline" style="cursor:pointer;user-select:none;" title="${esc(t("Merge consecutive identical requests from the same IP, fingerprint, path, status, and verdict into one row"))}">
                   <input type="checkbox" id="log-collapse-consecutive"${logCollapseConsecutive ? " checked" : ""} />
                   <span>${esc(t("Collapse identical consecutive requests"))}</span>
                 </label>
-                <span class="muted-sm">${esc(t("Click row for security verdict & visitor correlation"))}</span>
+                <span class="muted-sm">${esc(t("Click row to inspect lifecycle timeline"))}</span>
               </div>
             </div>
-            <div class="table-scroll">
-              <table class="table">
-                <thead>
-                  <tr>
-                    <th>${esc(t("Time"))}</th>
-                    <th>${esc(t("Status"))}</th>
-                    <th>${esc(t("Host & Request"))}</th>
-                    <th>${esc(t("Security Verdict"))}</th>
-                    <th>${esc(t("Client"))}</th>
-                    <th>${esc(t("Route"))}</th>
-                    <th>${esc(t("Latency / Size"))}</th>
-                    <th class="log-col-actions">${esc(t("Actions"))}</th>
-                  </tr>
-                </thead>
-                <tbody id="log-items-tbody"></tbody>
-              </table>
+            <div class="log-split-layout">
+              <div class="log-list-pane">
+                <div class="table-scroll">
+                  <table class="table">
+                    <thead>
+                      <tr>
+                        <th style="width:78px;">${esc(t("Time"))}</th>
+                        <th style="width:118px;">${esc(t("Status"))}</th>
+                        <th>${esc(t("Host & Request"))}</th>
+                        <th style="width:116px;text-align:right;">${esc(t("Latency / Verdict"))}</th>
+                      </tr>
+                    </thead>
+                    <tbody id="log-items-tbody"></tbody>
+                  </table>
+                </div>
+                ${renderPaginationShell("log")}
+              </div>
+              <aside id="log-inspector-pane" class="log-inspector-pane"></aside>
             </div>
-            ${renderPaginationShell("log")}
           </div>
         </div>`,
       onMount: (r) => {
@@ -1184,6 +1369,7 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
           logFilters.node = el("log-node-filter")?.value || "all";
           logFilters.service = el("log-svc-filter")?.value || "all";
           logFilters.country = el("log-country-filter")?.value || "all";
+          logFilters.status = el("log-status-filter")?.value || "all";
           logFilters.offset = 0;
           refreshLogs();
         };
@@ -1204,7 +1390,7 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
             refreshLogs();
           }
         });
-        ["log-method-filter", "log-role-filter", "log-node-filter", "log-svc-filter", "log-country-filter"].forEach((id) => {
+        ["log-status-filter", "log-method-filter", "log-role-filter", "log-node-filter", "log-svc-filter", "log-country-filter"].forEach((id) => {
           el(id)?.addEventListener("change", triggerLogSearch);
         });
         el("btn-log-clear")?.addEventListener("click", () => {
@@ -1213,13 +1399,6 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
         });
         el("btn-log-export")?.addEventListener("click", () => {
           downloadJson("exposure-access-logs.json", logData?.items || []);
-        });
-        r.querySelectorAll("[data-log-st]").forEach((btn) => {
-          btn.addEventListener("click", () => {
-            logFilters.status = btn.dataset.logSt;
-            logFilters.offset = 0;
-            refreshLogs();
-          });
         });
         r.querySelectorAll("[data-log-act]").forEach((btn) => {
           btn.addEventListener("click", () => {
@@ -1235,7 +1414,8 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
         el("log-collapse-consecutive")?.addEventListener("change", (ev) => {
           logCollapseConsecutive = Boolean(ev.target.checked);
           writeBoolPref(LOG_COLLAPSE_CONSECUTIVE_KEY, logCollapseConsecutive);
-          updateLogsSubTab();
+          logFilters.offset = 0;
+          refreshLogs();
         });
         wirePaginationShell(
           "log",
@@ -1270,6 +1450,7 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
     syncInputValue(el("log-search-q"), logFilters.q);
     syncInputValue(el("log-search-ip"), logFilters.ip);
     syncInputValue(el("log-search-host"), logFilters.host);
+    syncInputValue(el("log-status-filter"), logFilters.status);
     syncInputValue(el("log-method-filter"), logFilters.method);
     syncInputValue(el("log-role-filter"), logFilters.role);
     syncInputValue(el("log-action-filter"), EXACT_LOG_ACTIONS.includes(logFilters.action) ? logFilters.action : "all");
@@ -1278,7 +1459,6 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
     syncSelectOptions(el("log-country-filter"), [["all", t("All Countries")], ...countries.map((c) => [c, c])], logFilters.country);
 
     const body = el("log-sub-body");
-    body?.querySelectorAll("[data-log-st]").forEach((btn) => patchClass(btn, "active", btn.dataset.logSt === logFilters.status));
     body?.querySelectorAll("[data-log-act]").forEach((btn) => patchClass(btn, "active", btn.dataset.logAct === logFilters.action));
 
     const topPathsPanel = el("log-top-paths-panel");
@@ -1321,152 +1501,115 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
     if (collapseChk && collapseChk.checked !== logCollapseConsecutive) {
       collapseChk.checked = logCollapseConsecutive;
     }
-    const displayItems = logCollapseConsecutive ? collapseConsecutiveLogs(items) : items;
+    const isBackendCollapsed = data.raw_matched != null || items.some((r) => r.backend_collapsed !== undefined);
+    const displayItems = isBackendCollapsed ? items : (logCollapseConsecutive ? collapseConsecutiveLogs(items) : items);
+    const rawMatched = Number(data.raw_matched ?? items.length) || 0;
     const collapsedSuffix =
-      logCollapseConsecutive && displayItems.length < items.length
-        ? ` · ${items.length} → ${displayItems.length}`
-        : "";
+      logCollapseConsecutive && isBackendCollapsed && rawMatched > totalMatched
+        ? ` · ${rawMatched} → ${totalMatched}`
+        : !isBackendCollapsed && logCollapseConsecutive && displayItems.length < items.length
+          ? ` · ${items.length} → ${displayItems.length}`
+          : "";
     patchText(el("log-items-title"), `${t("HTTP Access & URL Logs")} (${totalMatched}${collapsedSuffix})`);
-    reconcileList(el("log-items-tbody"), displayItems, {
-      getKey: (r, idx) => `${r.ray_id || ""}:${r.timestamp_ms || 0}:${r.node_tag || ""}:${r._collapsedRows || 1}:${idx}`,
-      emptyHtml: `<tr><td colspan="8" class="muted">${esc(t("No access logs match current filters."))}</td></tr>`,
+
+    const keyedItems = displayItems.map((r, idx) => ({ r, key: logRowKey(r, idx) }));
+    const activeEntry = keyedItems.find((e) => e.key === selectedLogKey) || keyedItems[0] || null;
+    selectedLogKey = activeEntry ? activeEntry.key : null;
+
+    reconcileList(el("log-items-tbody"), keyedItems, {
+      getKey: (entry) => entry.key,
+      emptyHtml: `<tr><td colspan="4" class="muted">${esc(t("No access logs match current filters."))}</td></tr>`,
       create: () => {
         const tr = document.createElement("tr");
         tr.className = "fp-table-row";
         tr.innerHTML = `
-          <td data-lg-t-td><div data-lg-t></div><div class="muted-sm hidden" data-lg-t-sub></div></td>
-          <td>
-            <div style="display:flex;align-items:center;gap:4px;flex-wrap:wrap;" data-lg-st-row></div>
-            <div class="muted-sm" data-lg-proto></div>
+          <td data-lg-t-td style="white-space:nowrap;">
+            <div class="mono" data-lg-t></div>
+            <div class="muted-sm hidden" data-lg-t-sub></div>
           </td>
-          <td style="max-width:420px;">
-            <div><strong data-lg-host></strong></div>
-            <div class="log-url" data-lg-url></div>
+          <td style="white-space:nowrap;">
+            <div style="display:flex;align-items:center;gap:6px;" data-lg-st-row></div>
           </td>
-          <td>
-            <div style="display:flex;flex-wrap:wrap;gap:4px;align-items:center;" data-lg-verd></div>
-            <div class="muted-sm hidden" data-lg-reason style="margin-top:2px;"></div>
+          <td style="max-width:360px;">
+            <div class="log-endpoint-path">
+              <div class="log-url" data-lg-url></div>
+              <span class="pill warn hidden" data-lg-rep></span>
+            </div>
+            <div class="log-endpoint-host" data-lg-host></div>
           </td>
-          <td>
-            <div data-lg-ip></div>
-            <div class="muted-sm"><span class="fp-code" data-lg-hmac></span></div>
-          </td>
-          <td>
-            <div><code data-lg-svc></code></div>
-            <div class="muted-sm" data-lg-hops></div>
-          </td>
-          <td>
-            <div><strong data-lg-lat></strong></div>
-            <div class="muted-sm" data-lg-lat-sub></div>
-            <div class="muted-sm" data-lg-bytes></div>
-          </td>
-          <td class="log-col-actions">
-            <button type="button" class="btn sm ghost icon-only log-ban-btn" data-lg-ban>
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><line x1="5.6" y1="5.6" x2="18.4" y2="18.4"/></svg>
-            </button>
+          <td class="log-lat-cell">
+            <div class="log-lat-val" data-lg-lat></div>
+            <div class="log-verdict-sub" data-lg-verd></div>
           </td>`;
         tr.addEventListener("click", () => {
-          if (tr._logRec) openAccessLogDrawer(tr._logRec);
-        });
-        tr.querySelector("[data-lg-ban]")?.addEventListener("click", (ev) => {
-          ev.stopPropagation();
-          if (tr._logRec) banIpFromRecord(tr._logRec);
+          if (!tr._logRec) return;
+          selectedLogKey = tr._logKey;
+          el("log-items-tbody")?.querySelectorAll("tr").forEach((row) => {
+            row.classList.toggle("log-row-selected", row === tr);
+          });
+          renderLogInspector(tr._logRec);
         });
         return tr;
       },
-      update: (tr, r) => {
+      update: (tr, { r, key }) => {
         tr._logRec = r;
+        tr._logKey = key;
         const st = Number(r.status) || 0;
         const act = r.action || "allow";
         const evilpot = act === "evilpot" || act === "evilpot_canary" || act === "geo_evilpot" || act === "abuse_evilpot";
         const stCls = evilpot ? "warn" : st >= 500 ? "err" : st >= 400 ? "warn" : st >= 300 ? "info" : "ok";
         const actCls = actionPillCls(act, st);
-        const collapsedRows = Number(r._collapsedRows) || 1;
-        const repeat = Number(r._totalRepeats) || Number(r.repeat_count) || 1;
-        const enteredMs = Number(r._lastTsMs) || Number(r.ray_entered_ms) || Number(r.timestamp_ms) || 0;
-        const tsSec = Math.floor(enteredMs / 1000);
-        const isIngressHop = String(r.role || "").toLowerCase() === "ingress";
-        const totalMs = collapsedRows > 1 && r._latSum != null ? r._latSum / Math.max(1, repeat) : Number(r.latency_ms) || 0;
-        const backendMs =
-          isIngressHop && r.egress && r.egress.latency_ms != null
-            ? Number(r.egress.latency_ms) || 0
-            : !isIngressHop
-              ? totalMs
-              : null;
-        const netMs = backendMs != null && isIngressHop ? Math.max(0, totalMs - backendMs) : isIngressHop ? totalMs : null;
-        const hops = Number(r.hops) || 1;
-        const hopChain = [r.node_tag, r.egress?.node_tag].filter(Boolean).join(" → ");
+        const m = computeLogMetrics(r);
         const isMitigated = actCls === "warn" && act !== "unmatched";
-        tr.className = `fp-table-row ${!evilpot && st >= 500 ? "log-row-err" : isMitigated ? "log-row-mitigated" : ""}`;
+        const isSel = key === selectedLogKey;
+
+        tr.className = `fp-table-row ${isSel ? "log-row-selected" : ""} ${!evilpot && st >= 500 ? "log-row-err" : isMitigated ? "log-row-mitigated" : ""}`;
 
         patchAttr(
           tr.querySelector("[data-lg-t-td]"),
           "title",
-          collapsedRows > 1
-            ? `Ray: ${r.ray_id || "-"} · ${collapsedRows} ${t("consecutive rows")} (${formatDateTime(Math.floor((r._firstTsMs || enteredMs) / 1000))} → ${formatDateTime(tsSec)})`
+          m.collapsedRows > 1 || m.hasTimeSpan
+            ? `Ray: ${r.ray_id || "-"} · ${m.collapsedRows > 1 ? `${m.collapsedRows} ${t("consecutive rows")} · ` : ""}${formatDateTime(Math.floor(m.firstTsMs / 1000))} → ${formatDateTime(m.tsSec)}`
             : `Ray: ${r.ray_id || "-"}`
         );
-        patchText(tr.querySelector("[data-lg-t]"), formatDateTime(tsSec));
+        patchText(tr.querySelector("[data-lg-t]"), formatTimeOnly(m.tsSec));
         const tSubEl = tr.querySelector("[data-lg-t-sub]");
-        const showTimeSpan = collapsedRows > 1;
+        const showTimeSpan = m.collapsedRows > 1 || m.hasTimeSpan;
         patchClass(tSubEl, "hidden", !showTimeSpan);
         if (showTimeSpan) {
-          patchText(tSubEl, `← ${formatTimeOnly(Math.floor((r._firstTsMs || enteredMs) / 1000))} (${collapsedRows})`);
+          patchText(
+            tSubEl,
+            `← ${formatTimeOnly(Math.floor(m.firstTsMs / 1000))}${m.collapsedRows > 1 ? ` (${m.collapsedRows})` : ""}`
+          );
         }
 
-        const cachePill = r.cache_status
-          ? `<span class="pill ${["HIT", "MISS", "REVALIDATED", "STALE"].includes(r.cache_status) ? "info" : ""}" title="${esc(cacheStatusHint(r.cache_status))}">${esc(r.cache_status)}</span>`
-          : "";
-        patchHtml(tr.querySelector("[data-lg-st-row]"), `<span class="pill ${stCls}">${st}</span><strong>${esc(r.method || "-")}</strong>${cachePill}`);
-        patchText(tr.querySelector("[data-lg-proto]"), `${r.scheme || ""}${r.protocol ? ` · ${r.protocol}` : ""}`);
+        const cachePill = r.cache_status === "HIT" ? `<span class="pill info">HIT</span>` : "";
+        patchHtml(
+          tr.querySelector("[data-lg-st-row]"),
+          `<span class="status-dot-sm ${stCls}"></span><span class="pill ${stCls}">${st}</span><strong class="mono">${esc(r.method || "-")}</strong>${cachePill}`
+        );
 
-        patchText(tr.querySelector("[data-lg-host]"), r.host || "-");
         const urlEl = tr.querySelector("[data-lg-url]");
         patchAttr(urlEl, "title", `${r.method || "GET"} ${r.path || "/"}${r.query ? `?${r.query}` : ""}`);
         patchHtml(
           urlEl,
-          `<span class="fp-code log-url-path">${esc(r.path || "/")}</span>${r.query ? `<span class="log-url-query">?${esc(r.query)}</span>` : ""}`
+          `<span class="log-url-path">${esc(r.path || "/")}</span>${r.query ? `<span class="log-url-query">?${esc(r.query)}</span>` : ""}`
         );
+        const repEl = tr.querySelector("[data-lg-rep]");
+        patchClass(repEl, "hidden", m.totalRepeats <= 1);
+        if (m.totalRepeats > 1) patchText(repEl, `×${m.totalRepeats}`);
 
-        const abusePill =
-          r.abuse_score != null
-            ? `<span class="pill ${r.abuse_score >= 75 ? "err" : r.abuse_score >= 25 ? "warn" : "ok"}">Abuse ${Number(r.abuse_score)}</span>`
-            : "";
-        patchHtml(
-          tr.querySelector("[data-lg-verd]"),
-          `<span class="pill ${actCls}">${esc(act)}</span>${abusePill}${repeat > 1 ? `<span class="pill warn">&times;${repeat}</span>` : ""}`
-        );
-        const reasonText = r.block_reason || (r.waf_rule_id != null ? `CRS #${r.waf_rule_id}${r.waf_category ? ` (${r.waf_category})` : ""}` : r.waf_category || r.error || "");
-        const reasonEl = tr.querySelector("[data-lg-reason]");
-        patchClass(reasonEl, "hidden", !reasonText);
-        patchText(reasonEl, reasonText);
-
-        patchHtml(tr.querySelector("[data-lg-ip]"), `${esc(r.raw_ip || "-")} ${r.client_country ? `<span class="pill info">${esc(r.client_country)}</span>` : ""}`);
-        patchText(tr.querySelector("[data-lg-hmac]"), (r.ip_hmac || "").slice(0, 12));
-        patchText(tr.querySelector("[data-lg-svc]"), r.service_tag);
-        patchHtml(tr.querySelector("[data-lg-hops]"), `<code>${esc(hopChain)}</code>${hops > 1 ? ` <span class="pill">${hops}h</span>` : ""}`);
-        patchText(tr.querySelector("[data-lg-lat]"), `${totalMs.toFixed(1)} ms`);
+        const routeShort = [r.node_tag, r.egress?.node_tag].filter(Boolean).join(" → ");
         patchText(
-          tr.querySelector("[data-lg-lat-sub]"),
-          isIngressHop ? `net ${(netMs ?? 0).toFixed(1)} ms${backendMs != null ? ` · backend ${backendMs.toFixed(1)} ms` : ""}` : "backend only"
+          tr.querySelector("[data-lg-host]"),
+          `${r.host || "-"}${routeShort ? ` · ${routeShort}` : ""}`
         );
-        const bytesIn = collapsedRows > 1 && r._sumBytesIn != null ? r._sumBytesIn : (r.bytes_in || 0);
-        const bytesOut = collapsedRows > 1 && r._sumBytesOut != null ? r._sumBytesOut : (r.bytes_out || 0);
-        patchText(tr.querySelector("[data-lg-bytes]"), `${formatBytes(bytesIn)} / ${formatBytes(bytesOut)}`);
 
-        const banBtn = tr.querySelector("[data-lg-ban]");
-        const hasIp = Boolean(String(r.raw_ip || "").trim());
-        patchAttr(banBtn, "disabled", hasIp ? null : "disabled");
-        patchAttr(
-          banBtn,
-          "title",
-          hasIp
-            ? t("Ban this IP (and optionally report it to AbuseIPDB)")
-            : t("No raw client IP on this record (HMAC-only)")
-        );
-        patchAttr(banBtn, "aria-label", hasIp ? t("Ban this IP") : t("No raw client IP"));
+        patchText(tr.querySelector("[data-lg-lat]"), m.totalMs >= 1000 ? `${(m.totalMs / 1000).toFixed(2)} s` : `${m.totalMs.toFixed(1)} ms`);
+        patchText(tr.querySelector("[data-lg-verd]"), act);
       },
     });
+    renderLogInspector(activeEntry?.r || null);
     updatePaginationBar("log", { total: totalMatched, offset: logFilters.offset, limit: logFilters.limit });
   }
 
@@ -1484,6 +1627,7 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
     if (logFilters.country && logFilters.country !== "all") qs.set("country", logFilters.country);
     qs.set("offset", String(logFilters.offset || 0));
     qs.set("limit", String(logFilters.limit || 50));
+    qs.set("collapse", logCollapseConsecutive ? "1" : "0");
     applyGlobalTimeRange(qs);
     logData = await api(`/api/logs${qs.toString() ? `?${qs}` : ""}`);
     if (loggingSubTab === "access") updateLogging("live");

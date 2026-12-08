@@ -672,10 +672,11 @@ impl MaintainerService {
                 q_ip_hmac,
                 offset,
                 limit,
+                collapse,
             } => {
                 db.query_access_logs(
                     from_ms, to_ms, node, service, role, method, action, status, host, ip, ip_hmac,
-                    country, ray_id, q, q_ip_hmac, offset, limit,
+                    country, ray_id, q, q_ip_hmac, offset, limit, collapse,
                 )
                 .await
             }
@@ -815,7 +816,7 @@ impl MaintainerService {
         let recent_logs = db
             .query_access_logs(
                 None, None, None, None, None, None, None, None, None, None, None, None, None, None,
-                None, 0, 100,
+                None, 0, 100, false,
             )
             .await
             .ok()

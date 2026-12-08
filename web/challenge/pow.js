@@ -21,8 +21,6 @@ function hasLeadingZeroBits(bytes, bits) {
   return true;
 }
 
-const hasSubtle = typeof globalThis.crypto?.subtle?.digest === "function";
-
 const SHA256_K = new Uint32Array([
   0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
   0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
@@ -80,13 +78,6 @@ function sha256Sync(data) {
   return out;
 }
 
-async function sha256(bytes) {
-  if (hasSubtle) {
-    return new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
-  }
-  return sha256Sync(bytes);
-}
-
 function sanitizeSameOriginRedirect(raw) {
   if (typeof raw !== "string") return "/";
   const trimmed = raw.trim();
@@ -107,18 +98,32 @@ async function solveChallenge(challenge, difficulty, expiresAt) {
   if (!Number.isInteger(difficulty) || difficulty < 1 || difficulty > 28) {
     throw new Error(`Invalid challenge difficulty: ${difficulty}`);
   }
-  const encoder = new TextEncoder();
+  const prefix = new TextEncoder().encode(`${challenge}:`);
+  const prefixLen = prefix.length;
+  const buf = new Uint8Array(prefixLen + 24);
+  buf.set(prefix, 0);
+
   let nonce = 0;
   const expected = Math.pow(2, difficulty);
 
   while (true) {
-    const payload = encoder.encode(`${challenge}:${nonce}`);
-    const digest = await sha256(payload);
+    let digitLen = 0;
+    if (nonce === 0) {
+      buf[prefixLen] = 48;
+      digitLen = 1;
+    } else {
+      const s = String(nonce);
+      digitLen = s.length;
+      for (let i = 0; i < digitLen; i++) {
+        buf[prefixLen + i] = s.charCodeAt(i);
+      }
+    }
+    const digest = sha256Sync(buf.subarray(0, prefixLen + digitLen));
     if (hasLeadingZeroBits(digest, difficulty)) {
       return { nonce, hashes: nonce + 1 };
     }
     nonce++;
-    if (nonce % 500 === 0) {
+    if (nonce % 4096 === 0) {
       if (Number.isFinite(expiresAt) && Date.now() / 1000 >= expiresAt) {
         throw new Error("Challenge expired before verification completed. Please reload.");
       }
@@ -132,6 +137,9 @@ async function solveChallenge(challenge, difficulty, expiresAt) {
 
 async function run() {
   try {
+    if (navigator.cookieEnabled === false) {
+      throw new Error("Cookies are required to complete verification. Please enable cookies and reload.");
+    }
     const params = new URLSearchParams(window.location.search);
     const redirect = sanitizeSameOriginRedirect(params.get("redirect") || "/");
 
