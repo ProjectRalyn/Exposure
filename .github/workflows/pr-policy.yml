@@ -1,64 +1,67 @@
 name: Enforce PR policy
 
-# 目标 main 的 PR 只允许「同仓库 dev 发起 + collaborator 作者」。
-# 其余（fork、非 dev 分支、非协作者）自动评论并关闭。
-#
-# 用 pull_request_target 是为了在 fork PR 上也能拿到可写 token；
-# 本工作流只读取事件元数据，绝不 checkout / 执行 PR 代码，因此是安全的。
+# 公开仓库默认禁止 pull_request_target（GitHub 2026 安全策略），
+# 所以改用定时巡检：每 15 分钟扫一遍目标 main 的开放 PR，
+# 凡不是「同仓库 dev 发起 + collaborator」就评论并关闭。
+# 用 ShirahaRin0 App token 执行（定时任务可访问 secrets）。
 on:
-  pull_request_target:
-    types: [opened, reopened, edited, synchronize, ready_for_review]
+  schedule:
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
 
 permissions:
+  contents: read
   pull-requests: write
   issues: write
 
 jobs:
-  enforce:
-    name: Enforce main PR policy
-    if: github.event.pull_request.base.ref == 'main'
+  sweep:
+    name: Close disallowed PRs to main
+    if: ${{ vars.SHIRAHARIN0_APP_ID != '' }}
     runs-on: ubuntu-latest
     steps:
-      - name: Close disallowed PRs to main
+      - name: Mint ShirahaRin0 token
+        id: app
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349  # v2
+        with:
+          app-id: ${{ vars.SHIRAHARIN0_APP_ID }}
+          private-key: ${{ secrets.SHIRAHARIN0_PRIVATE_KEY }}
+
+      - name: Sweep PRs to main
         uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b  # v7
         with:
+          github-token: ${{ steps.app.outputs.token }}
           script: |
-            const pr = context.payload.pull_request;
-            const fullName = `${context.repo.owner}/${context.repo.repo}`;
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+            const fullName = `${owner}/${repo}`;
             const allowedAssoc = ['OWNER', 'MEMBER', 'COLLABORATOR'];
-            const fromRepoDev = pr.head.ref === 'dev' && pr.head.repo.full_name === fullName;
-            const trusted = allowedAssoc.includes(pr.author_association);
-
-            if (fromRepoDev && trusted) {
-              core.info(`Allowed: ${pr.head.repo.full_name}:${pr.head.ref} -> main by ${pr.user.login} (${pr.author_association}).`);
-              return;
-            }
-
-            const reasons = [];
-            if (!fromRepoDev) {
-              reasons.push('PR 必须来自本仓库的 `dev` 分支，不允许直接向 `main` 提 PR。');
-            }
-            if (!trusted) {
-              reasons.push('只有 collaborator 才能向 `main` 提 PR。');
-            }
-
-            await github.rest.issues.createComment({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              issue_number: pr.number,
-              body: [
-                '👋 这个 PR 违反了 `main` 分支策略，已自动关闭。',
-                '',
-                ...reasons.map((r) => `- ${r}`),
-                '',
-                '请参考 `CONTRIBUTING.md`：功能 PR 请对 `dev` 发起；只有发布时由 `dev` 向 `main` 发起 PR。',
-              ].join('\n'),
+            const { data: prs } = await github.rest.pulls.list({
+              owner, repo, state: 'open', base: 'main', per_page: 100,
             });
+            for (const pr of prs) {
+              const fromRepoDev = pr.head.ref === 'dev' && pr.head.repo.full_name === fullName;
+              const trusted = allowedAssoc.includes(pr.author_association);
+              if (fromRepoDev && trusted) continue;
 
-            await github.rest.pulls.update({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              pull_number: pr.number,
-              state: 'closed',
-            });
-            core.info(`Closed PR #${pr.number}.`);
+              const reasons = [];
+              if (!fromRepoDev) {
+                reasons.push('PR 必须来自本仓库的 `dev` 分支，不允许直接向 `main` 提 PR。');
+              }
+              if (!trusted) {
+                reasons.push('只有 collaborator 才能向 `main` 提 PR。');
+              }
+
+              await github.rest.issues.createComment({
+                owner, repo, issue_number: pr.number,
+                body: [
+                  '👋 这个 PR 违反了 `main` 分支策略，已自动关闭。',
+                  '',
+                  ...reasons.map((r) => `- ${r}`),
+                  '',
+                  '请参考 `CONTRIBUTING.md`：功能 PR 请对 `dev` 发起；只有发布时由 `dev` 向 `main` 发起 PR。',
+                ].join('\n'),
+              });
+              await github.rest.pulls.update({ owner, repo, pull_number: pr.number, state: 'closed' });
+              core.info(`Closed PR #${pr.number}`);
+            }

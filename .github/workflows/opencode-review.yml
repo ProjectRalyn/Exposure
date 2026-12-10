@@ -1,11 +1,7 @@
 name: OpenCode Review
 
-# 只审查"必要的"PR：同仓库的 dev -> main 发布 PR。
-# 其他情况一律跳过，避免外部 PR / feature PR 消耗免费额度：
-#   - fork 来的 PR：head.repo.full_name != 本仓库 -> 跳过
-#   - feature PR（目标 dev）：base.ref != main -> 跳过
-#   - 草稿 PR -> 跳过
-# 免费模型 opencode/deepseek-v4.1-flash-free（每日额度）。
+# 只审查同仓库的 dev -> main 发布 PR。
+# 若已配置 GitHub App「ShirahaRin0」，review 以它的身份发布；否则回退到 github-actions[bot]。
 on:
   pull_request:
     types: [opened, reopened, synchronize, ready_for_review]
@@ -23,24 +19,29 @@ concurrency:
 jobs:
   review:
     name: AI review
-    if: >-
-      ${{ github.event.pull_request.base.ref == 'main'
-          && github.event.pull_request.head.ref == 'dev'
-          && github.event.pull_request.head.repo.full_name == github.repository
-          && !github.event.pull_request.draft }}
+    if: ${{ github.event.pull_request.base.ref == 'main' && github.event.pull_request.head.ref == 'dev' && github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
+      - name: Mint ShirahaRin0 token (optional)
+        id: app
+        continue-on-error: true
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349  # v2
+        with:
+          app-id: ${{ vars.SHIRAHARIN0_APP_ID }}
+          private-key: ${{ secrets.SHIRAHARIN0_PRIVATE_KEY }}
+
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
         with:
           fetch-depth: 1
+          token: ${{ steps.app.outputs.token || github.token }}
           persist-credentials: true
 
       - name: Run OpenCode review
         uses: dceoy/opencode-action@cda16d479232f0998a3046425dc43747f1c4c66e  # v1.1.0
         env:
-          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ steps.app.outputs.token || github.token }}
           PR_REVIEW_URL: ${{ github.event.pull_request.html_url }}
           PR_REVIEW_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         with:
