@@ -1,8 +1,11 @@
 name: OpenCode Review
 
-# 直接调用 dceoy/opencode-action（不走它的 reusable workflow，避免内部 job if 误判 skip）。
-# 免费模型 opencode/deepseek-v4.1-flash-free，无需账号/API key（有每日免费额度）。
-# use-github-token: true —— 用仓库临时 token 发布评论，无需安装 OpenCode App。
+# 只审查"必要的"PR：同仓库的 dev -> main 发布 PR。
+# 其他情况一律跳过，避免外部 PR / feature PR 消耗免费额度：
+#   - fork 来的 PR：head.repo.full_name != 本仓库 -> 跳过
+#   - feature PR（目标 dev）：base.ref != main -> 跳过
+#   - 草稿 PR -> 跳过
+# 免费模型 opencode/deepseek-v4.1-flash-free（每日额度）。
 on:
   pull_request:
     types: [opened, reopened, synchronize, ready_for_review]
@@ -20,7 +23,11 @@ concurrency:
 jobs:
   review:
     name: AI review
-    if: ${{ !github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository }}
+    if: >-
+      ${{ github.event.pull_request.base.ref == 'main'
+          && github.event.pull_request.head.ref == 'dev'
+          && github.event.pull_request.head.repo.full_name == github.repository
+          && !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
