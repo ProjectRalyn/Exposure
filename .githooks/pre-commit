@@ -1,0 +1,16 @@
+#!/bin/sh
+# Reject direct commits on main; all work belongs on dev and reaches main via PR.
+# Enable once per clone: git config core.hooksPath .githooks
+# Intentional override: ALLOW_MAIN_COMMIT=1 git commit ...
+
+branch=$(git symbolic-ref --quiet --short HEAD 2>/dev/null || true)
+
+if [ "$branch" = "main" ] && [ "${ALLOW_MAIN_COMMIT:-0}" != "1" ]; then
+  echo "error: direct commits to 'main' are disabled." >&2
+  echo "       switch to the integration branch first: git switch dev" >&2
+  echo "       then promote via a 'dev' -> 'main' pull request on GitHub." >&2
+  echo "       override (not recommended): ALLOW_MAIN_COMMIT=1 git commit ..." >&2
+  exit 1
+fi
+
+exit 0

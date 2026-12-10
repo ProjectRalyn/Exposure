@@ -150,6 +150,22 @@ See [`bench/README.md`](bench/README.md) to reproduce benchmarks or generate the
 
 ---
 
+## Development & Branching
+
+Day-to-day commits land on the **`dev`** integration branch. **`main`** is release-ready and only moves forward through reviewed `dev` → `main` pull requests on GitHub; releases are tagged from `main`.
+
+```bash
+git checkout dev
+git pull --ff-only main dev
+# ... commit ...
+git push main dev
+# open a PR on GitHub: base main <- compare dev
+```
+
+Enable the bundled pre-commit guard once per clone (`git config core.hooksPath .githooks`) to block accidental commits on `main`. See [CONTRIBUTING.md](CONTRIBUTING.md) for the full workflow.
+
+---
+
 ## Testing & License
 
 ```bash
