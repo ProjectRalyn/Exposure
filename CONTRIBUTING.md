@@ -26,6 +26,7 @@ GitHub's default branch stays **`main`**: it is the stable, user-facing branch u
 
   For the rare intentional direct commit, override with `ALLOW_MAIN_COMMIT=1 git commit ...`.
 - **Promote changes with a pull request on GitHub:** open `dev` → `main`, let checks and review pass, then merge. Do not fast-forward or push `main` locally.
+- **Do not open a pull request directly to `main`.** The only PR allowed to target `main` is `dev` → `main`, opened by a repository collaborator. A bot (`.github/workflows/pr-policy.yml`) automatically comments on and closes any other PR that targets `main`.
 - **Releases are cut from `main`.** After a merge, tag the commit (`vX.Y.Z`) and publish a GitHub Release; `.github/workflows/release.yml` builds the binaries.
 
 ## Local workflow
