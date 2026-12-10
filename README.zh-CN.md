@@ -150,6 +150,22 @@ cargo build --release --bin exposure
 
 ---
 
+## 开发与分支流程
+
+日常提交全部进入 **`dev`** 集成分支；**`main`** 为可发布分支，仅通过 GitHub 上评审通过的 `dev` → `main` PR 更新，版本从 `main` 打标签发布。
+
+```bash
+git checkout dev
+git pull --ff-only main dev
+# ... 提交 ...
+git push main dev
+# 在 GitHub 发起 PR：base main <- compare dev
+```
+
+每个克隆执行一次 `git config core.hooksPath .githooks` 启用内置 pre-commit 钩子，阻止误提交到 `main`。完整流程见 [CONTRIBUTING.zh-CN.md](CONTRIBUTING.zh-CN.md)。
+
+---
+
 ## 测试与许可证
 
 ```bash
