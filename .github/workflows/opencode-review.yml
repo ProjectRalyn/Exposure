@@ -1,7 +1,7 @@
 name: OpenCode Review
 
 # 只审查同仓库的 dev -> main 发布 PR。
-# 若已配置 GitHub App「ShirahaRin0」，review 以它的身份发布；否则回退到 github-actions[bot]。
+# review 以 GitHub App「ShirahaRin0」身份发布；review 通过则投 APPROVE，发现高/严重问题则 REQUEST_CHANGES。
 on:
   pull_request:
     types: [opened, reopened, synchronize, ready_for_review]
@@ -39,6 +39,7 @@ jobs:
           persist-credentials: true
 
       - name: Run OpenCode review
+        id: review
         uses: dceoy/opencode-action@cda16d479232f0998a3046425dc43747f1c4c66e  # v1.1.0
         env:
           GITHUB_TOKEN: ${{ steps.app.outputs.token || github.token }}
@@ -48,3 +49,31 @@ jobs:
           model: opencode/deepseek-v4.1-flash-free
           use-github-token: true
           review-only: true
+
+      - name: Cast ShirahaRin0 vote
+        if: steps.review.outcome == 'success'
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b  # v7
+        env:
+          BOT_LOGIN: ${{ steps.app.outputs.token != '' && 'shiraharin0[bot]' || 'github-actions[bot]' }}
+        with:
+          github-token: ${{ steps.app.outputs.token || github.token }}
+          script: |
+            const { owner, repo } = context.repo;
+            const pull_number = context.issue.number;
+            const botLogin = process.env.BOT_LOGIN;
+            const { data: reviews } = await github.rest.pulls.listReviews({ owner, repo, pull_number, per_page: 100 });
+            const { data: comments } = await github.rest.pulls.listReviewComments({ owner, repo, pull_number, per_page: 100 });
+            const mine = reviews.filter((r) => r.user && r.user.login === botLogin);
+            const last = mine[mine.length - 1];
+            const text = [
+              last && last.body ? last.body : '',
+              ...comments.filter((c) => c.user && c.user.login === botLogin).map((c) => c.body || ''),
+            ].join('\n');
+            const blocking = /(严重|高|critical|high|blocker)/i.test(text);
+            await github.rest.pulls.createReview({
+              owner, repo, pull_number,
+              event: blocking ? 'REQUEST_CHANGES' : 'APPROVE',
+              body: blocking
+                ? 'ShirahaRin0 found high/critical issues; please address them before merging.'
+                : 'ShirahaRin0 reviewed this PR and approves.',
+            });
