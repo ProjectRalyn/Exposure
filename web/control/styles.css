@@ -2730,6 +2730,123 @@ input[type="radio"] {
   margin-top: 2px;
 }
 
+/* Client Burst Grouping & Mode Controls */
+.log-mode-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.log-mode-summary {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--subtle-line);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-2);
+}
+
+.table tbody tr.log-row-group td {
+  background: color-mix(in srgb, var(--surface-2) 65%, transparent);
+}
+
+.table tbody tr.log-row-group:hover td,
+.table tbody tr.log-row-group.log-row-selected td {
+  background: var(--surface-2);
+}
+
+.table tbody tr.log-row-group td:first-child {
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+
+.table tbody tr.log-row-group.log-row-selected td:first-child {
+  box-shadow: inset 3px 0 0 var(--accent-hi);
+}
+
+.log-group-time-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.log-group-caret {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  font-size: 11px;
+  color: var(--muted);
+  transition: transform 0.16s var(--ease-std), color 0.14s var(--ease-std);
+}
+
+.log-row-group.is-expanded .log-group-caret {
+  transform: rotate(90deg);
+  color: var(--accent-hi);
+}
+
+.table tbody tr.log-row-child td {
+  background: color-mix(in srgb, var(--bg-subtle) 55%, transparent);
+  font-size: 12px;
+}
+
+.table tbody tr.log-row-child td:first-child {
+  padding-left: 24px;
+  box-shadow: inset 2px 0 0 color-mix(in srgb, var(--accent) 45%, transparent);
+}
+
+.table tbody tr.log-row-child:hover td,
+.table tbody tr.log-row-child.log-row-selected td {
+  background: var(--surface-2);
+}
+
+.table tbody tr.log-row-child.log-row-selected td:first-child {
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+
+.table tbody tr.log-row-child-last td {
+  border-bottom: 1px solid var(--border);
+}
+
+.log-burst-ep-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.log-burst-ep-item {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  text-align: left;
+  padding: 6px 9px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--subtle-line);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 12px;
+  cursor: pointer;
+  transition: border-color 0.14s var(--ease-std), background-color 0.14s var(--ease-std);
+}
+
+.log-burst-ep-item:hover {
+  border-color: var(--accent-border);
+  background: var(--surface-3);
+}
+
+.log-burst-ep-path {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--text-2);
+}
+
 /* Docked Split Inspector (Monolith Tonal + Vertical Timeline) */
 .log-inspector-pane {
   background: var(--surface-2);

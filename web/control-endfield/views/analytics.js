@@ -32,6 +32,13 @@ import {
   showToast,
   syncInputValue,
 } from "../ui.js";
+import {
+  actionPillCls,
+  collapseConsecutiveLogs,
+  flattenDisplayRows,
+  groupLogsByClientBurst,
+  isProblematicLog,
+} from "../log-grouping.js";
 
 /** Human-readable meaning of each edge-cache status shown in the access log. */
 function cacheStatusHint(status) {
@@ -77,7 +84,7 @@ function syncSelectOptions(selectEl, options, selectedVal) {
   syncInputValue(selectEl, selectedVal ?? "");
 }
 
-function renderPaginationShell(prefix) {
+function renderPaginationShell(prefix, limits = [25, 50, 100]) {
   return `
     <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-top:12px;">
       <div id="${prefix}-pg-info" class="muted-sm"></div>
@@ -85,9 +92,7 @@ function renderPaginationShell(prefix) {
         <label class="filter-inline">
           <span>${esc(t("Per page"))}</span>
           <select id="${prefix}-pg-limit" class="select-sm">
-            <option value="25">25</option>
-            <option value="50" selected>50</option>
-            <option value="100">100</option>
+            ${limits.map((v) => `<option value="${v}"${v === 50 ? " selected" : ""}>${v}</option>`).join("")}
           </select>
         </label>
         <button type="button" id="${prefix}-pg-first" class="btn sm">&laquo;</button>
@@ -185,6 +190,8 @@ const EXACT_LOG_ACTIONS = [
 
 const LOG_TOP_PATHS_OPEN_KEY = "exposure_log_top_paths_open";
 const LOG_COLLAPSE_CONSECUTIVE_KEY = "exposure_log_collapse_consecutive";
+const LOG_GROUP_MODE_KEY = "exposure_log_group_mode";
+const LOG_GROUP_MODES = ["raw", "identical", "client"];
 
 function readBoolPref(key, fallback) {
   try {
@@ -201,90 +208,20 @@ function writeBoolPref(key, val) {
   } catch {}
 }
 
-function consecutiveLogKey(r) {
-  return [
-    r.raw_ip || "",
-    r.ip_hmac || "",
-    r.tls_ja3 || "",
-    r.user_agent || "",
-    r.host || "",
-    r.method || "",
-    r.path || "",
-    r.query || "",
-    r.status ?? "",
-    r.action || "allow",
-    r.cache_status || "",
-    r.waf_rule_id ?? "",
-    r.block_reason || "",
-    r.service_tag || "",
-    r.node_tag || "",
-    r.role || "",
-    r.egress?.node_tag || "",
-  ].join("\u001f");
+function readLogGroupMode() {
+  try {
+    const v = localStorage.getItem(LOG_GROUP_MODE_KEY);
+    if (LOG_GROUP_MODES.includes(v)) return v;
+  } catch {}
+  return readBoolPref(LOG_COLLAPSE_CONSECUTIVE_KEY, true) ? "client" : "raw";
 }
 
-function collapseConsecutiveLogs(items) {
-  if (!Array.isArray(items) || items.length <= 1) return items || [];
-  const out = [];
-  let prevKey = null;
-  let cur = null;
-  for (const r of items) {
-    const key = consecutiveLogKey(r);
-    const enteredMs = Number(r.ray_entered_ms) || Number(r.timestamp_ms) || 0;
-    const rep = Math.max(1, Number(r.repeat_count) || 1);
-    const lat = Number(r.latency_ms) || 0;
-    const bIn = Number(r.bytes_in) || 0;
-    const bOut = Number(r.bytes_out) || 0;
-    if (cur && key === prevKey) {
-      cur._collapsedRows += 1;
-      cur._totalRepeats += rep;
-      if (enteredMs > 0) {
-        cur._firstTsMs = cur._firstTsMs > 0 ? Math.min(cur._firstTsMs, enteredMs) : enteredMs;
-        cur._lastTsMs = Math.max(cur._lastTsMs, enteredMs);
-      }
-      cur._latSum += lat * rep;
-      cur._sumBytesIn += bIn;
-      cur._sumBytesOut += bOut;
-    } else {
-      cur = {
-        ...r,
-        _collapsedRows: 1,
-        _totalRepeats: rep,
-        _firstTsMs: enteredMs,
-        _lastTsMs: enteredMs,
-        _latSum: lat * rep,
-        _sumBytesIn: bIn,
-        _sumBytesOut: bOut,
-      };
-      out.push(cur);
-      prevKey = key;
-    }
-  }
-  return out;
-}
-
-function actionPillCls(act, status) {
-  if (act === "evilpot" || act === "evilpot_canary" || act === "geo_evilpot" || act === "abuse_evilpot") return "warn";
-  if (status >= 500 || act === "upstream_error" || act === "config_error" || act === "waf_overload") return "err";
-  if (
-    act === "autoban" ||
-    act === "waf_block" ||
-    act === "guard_reject" ||
-    act === "abuse_block" ||
-    act === "abuse_challenge" ||
-    act === "abuse_monitor" ||
-    act === "geo_block" ||
-    act === "rate_limit" ||
-    act === "challenge" ||
-    act === "geo_challenge" ||
-    act === "waf_monitor" ||
-    act === "unmatched" ||
-    status >= 400
-  ) {
-    return "warn";
-  }
-  if (act === "cache_hit" || act === "cache_stale" || act === "challenge_pass" || act === "exempt") return "info";
-  return "ok";
+function writeLogGroupMode(mode) {
+  const next = LOG_GROUP_MODES.includes(mode) ? mode : "client";
+  try {
+    localStorage.setItem(LOG_GROUP_MODE_KEY, next);
+  } catch {}
+  writeBoolPref(LOG_COLLAPSE_CONSECUTIVE_KEY, next !== "raw");
 }
 
 export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams }) {
@@ -360,7 +297,10 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
   let logFilters = defaultLogFilters();
   let logData = null;
   let selectedLogKey = null;
-  let logCollapseConsecutive = readBoolPref(LOG_COLLAPSE_CONSECUTIVE_KEY, true);
+  let logGroupMode = readLogGroupMode();
+  let expandedBurstKeys = new Set();
+  let lastLogsFetchCollapsed = null;
+  let lastBurstKeys = [];
   let logTopPathsOpen = readBoolPref(LOG_TOP_PATHS_OPEN_KEY, false);
 
   const defaultFpFilters = () => ({
@@ -936,9 +876,16 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
 
   /* ---------- Sub-tab: Access Logs ---------- */
 
-  function logRowKey(r, idx = 0) {
-    const rows = Number(r.collapsed_rows ?? r._collapsedRows) || 1;
-    return `${r.ray_id || ""}:${r.timestamp_ms || 0}:${r.node_tag || ""}:${rows}:${idx}`;
+  function formatLatency(ms) {
+    const val = Number(ms) || 0;
+    return val >= 1000 ? `${(val / 1000).toFixed(2)} s` : `${val.toFixed(1)} ms`;
+  }
+
+  function formatBurstDuration(spanMs) {
+    const ms = Math.max(0, Number(spanMs) || 0);
+    if (ms < 1000) return `${Math.round(ms)} ms`;
+    const secs = ms / 1000;
+    return secs < 10 ? `${secs.toFixed(1)}s` : `${Math.round(secs)}s`;
   }
 
   function computeLogMetrics(r) {
@@ -1139,11 +1086,13 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
     el("insp-log-ip")?.addEventListener("click", () => {
       logFilters.ip = m.ipKey;
       logFilters.offset = 0;
+      expandedBurstKeys.clear();
       refreshLogs();
     });
     el("insp-log-path")?.addEventListener("click", () => {
       logFilters.q = r.path;
       logFilters.offset = 0;
+      expandedBurstKeys.clear();
       refreshLogs();
     });
     el("insp-log-fp")?.addEventListener("click", () => {
@@ -1153,6 +1102,165 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
       refreshVisitors();
     });
     el("insp-log-exempt")?.addEventListener("click", () => applyWafPathExemption(r));
+  }
+
+  function renderBurstInspector(burst) {
+    const pane = el("log-inspector-pane");
+    if (!pane) return;
+    if (!burst) {
+      renderLogInspector(null);
+      return;
+    }
+
+    const firstSec = Math.floor((burst.firstTsMs || burst.lastTsMs) / 1000);
+    const lastSec = Math.floor((burst.lastTsMs || burst.firstTsMs) / 1000);
+    const hasSpan = burst.firstTsMs > 0 && burst.lastTsMs > burst.firstTsMs;
+    const timeRangeLabel =
+      hasSpan && firstSec !== lastSec
+        ? `${formatDateTime(firstSec)} → ${formatDateTime(lastSec)}`
+        : formatDateTime(lastSec);
+    const durLabel = formatBurstDuration(Math.max(0, (burst.lastTsMs || 0) - (burst.firstTsMs || 0)));
+    const ipKey = burst.raw_ip || burst.ip_hmac || "";
+    const banIp = String(burst.banCandidate?.raw_ip || burst.raw_ip || "").trim();
+    const reportReady = banIp ? abuseReportState(store, banNodeTag(burst.banCandidate)).ready : false;
+    const fpTags = [burst.browser_family, burst.os_family, burst.device_type]
+      .map((v) => String(v || "").trim())
+      .filter((v) => v && v.toLowerCase() !== "unknown");
+    const fpSummary = fpTags.join(" · ") || "-";
+    const isExpanded = expandedBurstKeys.has(burst.key);
+    const statusPillsHtml = burst.statusClasses
+      .map((s) => `<span class="pill ${s.cls}">${esc(s.label)} &times;${s.count}</span>`)
+      .join("");
+    const childEntries = flattenDisplayRows([burst], new Set([burst.key])).filter((e) => e.kind === "child");
+    const shownChildren = childEntries.slice(0, 12);
+    const epListHtml = shownChildren
+      .map((entry, idx) => {
+        const c = entry.r;
+        const st = Number(c.status) || 0;
+        const stCls = st >= 300 ? "info" : "ok";
+        const cm = computeLogMetrics(c);
+        return `
+          <button type="button" class="log-burst-ep-item" data-burst-ep="${idx}">
+            <span class="pill ${stCls}">${st}</span>
+            <strong class="mono">${esc(c.method || "GET")}</strong>
+            <span class="log-burst-ep-path">${esc(c.path || "/")}${c.query ? `?${esc(c.query)}` : ""}</span>
+            ${cm.totalRepeats > 1 ? `<span class="pill info">&times;${cm.totalRepeats}</span>` : ""}
+            <span class="mono muted-sm">${esc(formatLatency(cm.totalMs))}</span>
+          </button>`;
+      })
+      .join("");
+
+    const inspHtml = `
+      <div class="log-inspector-inner">
+        <div class="log-insp-head">
+          <div style="min-width:0;">
+            <div class="log-insp-title-row">
+              <span class="pill info">${esc(t("Client Burst"))}</span>
+              <span class="pill ok">${esc(t("{count} req", { count: burst.totalRequests }))}</span>
+              ${statusPillsHtml}
+              ${burst.cacheHits > 0 ? `<span class="pill info">${burst.cacheHits} HIT</span>` : ""}
+            </div>
+            <div class="log-insp-sub">${esc(timeRangeLabel)} (${esc(durLabel)}) · ${burst.distinctRows} ${esc(t("distinct"))}</div>
+          </div>
+          <div class="btn-row" style="flex-shrink:0;">
+            ${banIp ? `<button type="button" id="insp-burst-ban" class="btn sm danger">${esc(reportReady ? t("Ban + Report IP…") : t("Ban IP…"))}</button>` : ""}
+          </div>
+        </div>
+
+        <div class="log-insp-body">
+          <div>
+            <div class="log-insp-lbl">${esc(t("Client Fingerprint"))}</div>
+            <div class="log-insp-box">
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                <strong class="mono">${esc(burst.raw_ip || "-")}</strong>
+                ${burst.client_country ? `<span class="pill info">${esc(burst.client_country)}</span>` : ""}
+                ${burst.client_fp_verified ? `<span class="pill ok">${esc(t("JS-verified"))}</span>` : ""}
+              </div>
+              <div class="muted-sm" style="margin-top:4px;">${esc(fpSummary)} · HMAC <code>${esc((burst.ip_hmac || "-").slice(0, 16))}</code></div>
+              ${burst.tls_ja3 ? `<div class="muted-sm" style="margin-top:3px;">JA3: <code>${esc(burst.tls_ja3)}</code></div>` : ""}
+              ${burst.user_agent ? `<div class="muted-sm" style="margin-top:4px;word-break:break-word;">${esc(burst.user_agent)}</div>` : ""}
+            </div>
+          </div>
+
+          <div>
+            <div style="display:flex;justify-content:space-between;align-items:center;" class="log-insp-lbl">
+              <span>${esc(t("Burst Traffic"))}</span>
+              <span class="mono">${formatBytes(burst.bytesIn)} / ${formatBytes(burst.bytesOut)}</span>
+            </div>
+            <div class="log-timeline">
+              <div class="log-tl-node">
+                <div class="log-tl-title">${esc(t("{count} requests across {paths} distinct paths", { count: burst.totalRequests, paths: burst.distinctRows }))}</div>
+                <div class="log-tl-meta">${esc(t("avg {avg} · max {max}", { avg: formatLatency(burst.avgLatencyMs), max: formatLatency(burst.maxLatencyMs) }))}</div>
+              </div>
+              <div class="log-tl-node">
+                <div class="log-tl-title">${esc(burst.hosts.join(", ") || "-")}</div>
+                <div class="log-tl-meta">${esc(burst.services.join(", ") || "-")}${burst.nodes.length ? ` · ${esc(burst.nodes.join(", "))}` : ""}</div>
+              </div>
+            </div>
+          </div>
+
+          <div>
+            <div style="display:flex;justify-content:space-between;align-items:center;" class="log-insp-lbl">
+              <span>${esc(t("Requests in Burst"))} (${burst.children.length})</span>
+              <span class="muted-sm">${esc(t("Click any item to expand and inspect lifecycle"))}</span>
+            </div>
+            <div class="log-burst-ep-list">
+              ${epListHtml}
+            </div>
+            ${
+              burst.children.length > shownChildren.length
+                ? `<div class="muted-sm" style="margin-top:6px;">${esc(t("Showing first {shown} of {total} requests — expand row in table to view all", { shown: shownChildren.length, total: burst.children.length }))}</div>`
+                : ""
+            }
+          </div>
+        </div>
+
+        <div class="log-insp-actions">
+          <button type="button" id="insp-burst-toggle" class="btn sm">${esc(isExpanded ? t("Collapse Requests") : t("Expand Requests"))}</button>
+          ${ipKey ? `<button type="button" id="insp-burst-ip" class="btn sm ghost">${esc(t("Filter this IP"))}</button>` : ""}
+          ${ipKey ? `<button type="button" id="insp-burst-fp" class="btn sm ghost">${esc(t("Inspect Visitor & Fingerprints →"))}</button>` : ""}
+        </div>
+      </div>`;
+
+    pane.innerHTML = inspHtml;
+    el("insp-burst-ban")?.addEventListener("click", () => {
+      if (burst.banCandidate) banIpFromRecord(burst.banCandidate, "client burst");
+    });
+    el("insp-burst-toggle")?.addEventListener("click", () => {
+      if (expandedBurstKeys.has(burst.key)) expandedBurstKeys.delete(burst.key);
+      else expandedBurstKeys.add(burst.key);
+      selectedLogKey = burst.key;
+      updateLogsSubTab();
+    });
+    el("insp-burst-ip")?.addEventListener("click", () => {
+      logFilters.ip = ipKey;
+      logFilters.offset = 0;
+      expandedBurstKeys.clear();
+      refreshLogs();
+    });
+    el("insp-burst-fp")?.addEventListener("click", () => {
+      loggingSubTab = "visitors";
+      fpFilters = { ...defaultFpFilters(), ip: ipKey };
+      updateLogging("subtab");
+      refreshVisitors();
+    });
+    pane.querySelectorAll("[data-burst-ep]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const idx = Number(btn.dataset.burstEp);
+        const target = shownChildren[idx];
+        if (!target) return;
+        expandedBurstKeys.add(burst.key);
+        selectedLogKey = target.key;
+        updateLogsSubTab();
+        const rows = el("log-items-tbody")?.querySelectorAll("tr") || [];
+        for (const row of rows) {
+          if (row.dataset?.key === target.key) {
+            row.scrollIntoView({ block: "nearest" });
+            break;
+          }
+        }
+      });
+    });
   }
 
   function openAccessLogDrawer(r) {
@@ -1209,6 +1317,7 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
     el("dr-log-ip")?.addEventListener("click", () => {
       logFilters.ip = ipKey;
       logFilters.offset = 0;
+      expandedBurstKeys.clear();
       drawer.close();
       refreshLogs();
     });
@@ -1222,12 +1331,14 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
     el("dr-log-ray")?.addEventListener("click", () => {
       logFilters.q = r.ray_id;
       logFilters.offset = 0;
+      expandedBurstKeys.clear();
       drawer.close();
       refreshLogs();
     });
     el("dr-log-path")?.addEventListener("click", () => {
       logFilters.q = r.path;
       logFilters.offset = 0;
+      expandedBurstKeys.clear();
       drawer.close();
       refreshLogs();
     });
@@ -1330,12 +1441,15 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
           <div class="panel log-split-panel">
             <div class="log-split-head">
               <h3 id="log-items-title">${esc(t("HTTP Access & URL Logs"))} (0)</h3>
-              <div class="btn-row" style="align-items:center;gap:12px;">
-                <label class="filter-inline" style="cursor:pointer;user-select:none;" title="${esc(t("Merge consecutive identical requests from the same IP, fingerprint, path, status, and verdict into one row"))}">
-                  <input type="checkbox" id="log-collapse-consecutive"${logCollapseConsecutive ? " checked" : ""} />
-                  <span>${esc(t("Collapse identical consecutive requests"))}</span>
-                </label>
-                <span class="muted-sm">${esc(t("Click row to inspect lifecycle timeline"))}</span>
+              <div class="log-mode-controls">
+                <div class="fp-chip-group" role="group" aria-label="${esc(t("Log Grouping Mode"))}">
+                  <button type="button" class="fp-chip" data-log-mode="raw" title="${esc(t("Show every individual access log record"))}">${esc(t("Raw"))}</button>
+                  <button type="button" class="fp-chip" data-log-mode="identical" title="${esc(t("Merge consecutive identical requests from the same IP, fingerprint, path, status, and verdict into one row"))}">${esc(t("Same Request"))}</button>
+                  <button type="button" class="fp-chip" data-log-mode="client" title="${esc(t("Group short-window healthy requests from the same client fingerprint; keep errors and security events standalone"))}">${esc(t("Client Burst"))}</button>
+                </div>
+                <button type="button" id="btn-log-expand-all" class="btn sm ghost hidden">${esc(t("Expand all"))}</button>
+                <span id="log-mode-summary" class="log-mode-summary muted-sm hidden"></span>
+                <span id="log-split-hint" class="muted-sm">${esc(t("Click row to inspect lifecycle timeline"))}</span>
               </div>
             </div>
             <div class="log-split-layout">
@@ -1344,16 +1458,16 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
                   <table class="table">
                     <thead>
                       <tr>
-                        <th style="width:78px;">${esc(t("Time"))}</th>
-                        <th style="width:118px;">${esc(t("Status"))}</th>
+                        <th style="width:86px;">${esc(t("Time"))}</th>
+                        <th style="width:136px;">${esc(t("Status"))}</th>
                         <th>${esc(t("Host & Request"))}</th>
-                        <th style="width:116px;text-align:right;">${esc(t("Latency / Verdict"))}</th>
+                        <th style="width:120px;text-align:right;">${esc(t("Latency / Verdict"))}</th>
                       </tr>
                     </thead>
                     <tbody id="log-items-tbody"></tbody>
                   </table>
                 </div>
-                ${renderPaginationShell("log")}
+                ${renderPaginationShell("log", [25, 50, 100, 200])}
               </div>
               <aside id="log-inspector-pane" class="log-inspector-pane"></aside>
             </div>
@@ -1371,6 +1485,7 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
           logFilters.country = el("log-country-filter")?.value || "all";
           logFilters.status = el("log-status-filter")?.value || "all";
           logFilters.offset = 0;
+          expandedBurstKeys.clear();
           refreshLogs();
         };
         el("log-search-q")?.addEventListener("input", (ev) => { logFilters.q = ev.target.value; });
@@ -1387,6 +1502,7 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
           if (val && val !== "all") {
             logFilters.action = val;
             logFilters.offset = 0;
+            expandedBurstKeys.clear();
             refreshLogs();
           }
         });
@@ -1395,6 +1511,7 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
         });
         el("btn-log-clear")?.addEventListener("click", () => {
           logFilters = defaultLogFilters();
+          expandedBurstKeys.clear();
           refreshLogs();
         });
         el("btn-log-export")?.addEventListener("click", () => {
@@ -1404,6 +1521,7 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
           btn.addEventListener("click", () => {
             logFilters.action = btn.dataset.logAct;
             logFilters.offset = 0;
+            expandedBurstKeys.clear();
             refreshLogs();
           });
         });
@@ -1411,17 +1529,37 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
           logTopPathsOpen = Boolean(ev.currentTarget?.open);
           writeBoolPref(LOG_TOP_PATHS_OPEN_KEY, logTopPathsOpen);
         });
-        el("log-collapse-consecutive")?.addEventListener("change", (ev) => {
-          logCollapseConsecutive = Boolean(ev.target.checked);
-          writeBoolPref(LOG_COLLAPSE_CONSECUTIVE_KEY, logCollapseConsecutive);
-          logFilters.offset = 0;
-          refreshLogs();
+        r.querySelectorAll("[data-log-mode]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            const nextMode = btn.dataset.logMode;
+            if (!LOG_GROUP_MODES.includes(nextMode) || nextMode === logGroupMode) return;
+            const needCollapse = nextMode !== "raw";
+            logGroupMode = nextMode;
+            writeLogGroupMode(nextMode);
+            if (logData && lastLogsFetchCollapsed === needCollapse) {
+              updateLogsSubTab();
+            } else {
+              logFilters.offset = 0;
+              expandedBurstKeys.clear();
+              refreshLogs();
+            }
+          });
+        });
+        el("btn-log-expand-all")?.addEventListener("click", () => {
+          if (!lastBurstKeys.length) return;
+          const allExpanded = lastBurstKeys.every((k) => expandedBurstKeys.has(k));
+          if (allExpanded) expandedBurstKeys.clear();
+          else lastBurstKeys.forEach((k) => expandedBurstKeys.add(k));
+          updateLogsSubTab();
         });
         wirePaginationShell(
           "log",
           () => logFilters,
           () => Number(logData?.total_matched ?? (logData?.items || []).length) || 0,
-          refreshLogs
+          () => {
+            expandedBurstKeys.clear();
+            refreshLogs();
+          }
         );
       },
     });
@@ -1482,6 +1620,7 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
             logFilters.q = tr._tp.path || "";
             if (tr._tp.host) logFilters.host = tr._tp.host;
             logFilters.offset = 0;
+            expandedBurstKeys.clear();
             refreshLogs();
           });
           return tr;
@@ -1497,30 +1636,135 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
       });
     }
 
-    const collapseChk = el("log-collapse-consecutive");
-    if (collapseChk && collapseChk.checked !== logCollapseConsecutive) {
-      collapseChk.checked = logCollapseConsecutive;
-    }
-    const isBackendCollapsed = data.raw_matched != null || items.some((r) => r.backend_collapsed !== undefined);
-    const displayItems = isBackendCollapsed ? items : (logCollapseConsecutive ? collapseConsecutiveLogs(items) : items);
-    const rawMatched = Number(data.raw_matched ?? items.length) || 0;
-    const collapsedSuffix =
-      logCollapseConsecutive && isBackendCollapsed && rawMatched > totalMatched
-        ? ` · ${rawMatched} → ${totalMatched}`
-        : !isBackendCollapsed && logCollapseConsecutive && displayItems.length < items.length
-          ? ` · ${items.length} → ${displayItems.length}`
-          : "";
-    patchText(el("log-items-title"), `${t("HTTP Access & URL Logs")} (${totalMatched}${collapsedSuffix})`);
+    body?.querySelectorAll("[data-log-mode]").forEach((btn) => {
+      patchClass(btn, "active", btn.dataset.logMode === logGroupMode);
+    });
 
-    const keyedItems = displayItems.map((r, idx) => ({ r, key: logRowKey(r, idx) }));
-    const activeEntry = keyedItems.find((e) => e.key === selectedLogKey) || keyedItems[0] || null;
+    const isBackendCollapsed = data.raw_matched != null || items.some((r) => r.backend_collapsed !== undefined);
+    const baseItems =
+      logGroupMode === "raw"
+        ? items
+        : isBackendCollapsed
+          ? items
+          : collapseConsecutiveLogs(items);
+
+    let entries;
+    let burstCount = 0;
+    let flaggedCount = 0;
+    if (logGroupMode === "client") {
+      const grouped = groupLogsByClientBurst(baseItems);
+      entries = grouped.entries;
+      burstCount = grouped.burstCount;
+      flaggedCount = grouped.flaggedCount;
+    } else {
+      entries = baseItems.map((r, i) => ({
+        kind: "single",
+        r,
+        order: i,
+        problematic: isProblematicLog(r),
+      }));
+    }
+
+    lastBurstKeys = entries.filter((e) => e.kind === "burst").map((e) => e.key);
+    if (expandedBurstKeys.size > 200) {
+      const activeBurstSet = new Set(lastBurstKeys);
+      expandedBurstKeys = new Set([...expandedBurstKeys].filter((k) => activeBurstSet.has(k)));
+    }
+
+    const expandAllBtn = el("btn-log-expand-all");
+    if (expandAllBtn) {
+      const showExpandAll = logGroupMode === "client" && lastBurstKeys.length > 0;
+      patchClass(expandAllBtn, "hidden", !showExpandAll);
+      if (showExpandAll) {
+        const allOpen = lastBurstKeys.every((k) => expandedBurstKeys.has(k));
+        patchText(expandAllBtn, allOpen ? t("Collapse all") : t("Expand all"));
+      }
+    }
+
+    const rawMatched = Number(data.raw_matched ?? items.length) || 0;
+    let countNote = "";
+    if (logGroupMode === "client" && entries.length < baseItems.length) {
+      countNote = ` · ${baseItems.length} → ${entries.length}`;
+    } else if (logGroupMode !== "raw" && isBackendCollapsed && rawMatched > totalMatched) {
+      countNote = ` · ${rawMatched} → ${totalMatched}`;
+    } else if (logGroupMode !== "raw" && !isBackendCollapsed && baseItems.length < items.length) {
+      countNote = ` · ${items.length} → ${baseItems.length}`;
+    }
+    patchText(el("log-items-title"), `${t("HTTP Access & URL Logs")} (${totalMatched}${countNote})`);
+
+    const summaryEl = el("log-mode-summary");
+    if (summaryEl) {
+      if (logGroupMode === "client" && (burstCount > 0 || flaggedCount > 0)) {
+        const msg =
+          burstCount > 0 && flaggedCount > 0
+            ? t("{bursts} bursts · {flagged} flagged", { bursts: burstCount, flagged: flaggedCount })
+            : burstCount > 0
+              ? t("{bursts} bursts", { bursts: burstCount })
+              : t("{flagged} flagged", { flagged: flaggedCount });
+        patchText(summaryEl, msg);
+        patchClass(summaryEl, "hidden", false);
+      } else {
+        patchClass(summaryEl, "hidden", true);
+      }
+    }
+    patchText(
+      el("log-split-hint"),
+      logGroupMode === "client" && lastBurstKeys.length > 0
+        ? t("Click burst to expand · click row to inspect")
+        : t("Click row to inspect lifecycle timeline")
+    );
+
+    const flatRows = flattenDisplayRows(entries, expandedBurstKeys);
+    const activeEntry = flatRows.find((e) => e.key === selectedLogKey) || flatRows[0] || null;
     selectedLogKey = activeEntry ? activeEntry.key : null;
 
-    reconcileList(el("log-items-tbody"), keyedItems, {
+    reconcileList(el("log-items-tbody"), flatRows, {
       getKey: (entry) => entry.key,
       emptyHtml: `<tr><td colspan="4" class="muted">${esc(t("No access logs match current filters."))}</td></tr>`,
-      create: () => {
+      create: (entry) => {
         const tr = document.createElement("tr");
+        if (entry.kind === "burst") {
+          tr.className = "fp-table-row log-row-group";
+          tr.tabIndex = 0;
+          tr.innerHTML = `
+            <td data-lg-t-td style="white-space:nowrap;">
+              <div class="log-group-time-row">
+                <span class="log-group-caret" aria-hidden="true">&#9656;</span>
+                <span class="mono" data-lg-t></span>
+              </div>
+              <div class="muted-sm" data-lg-t-sub></div>
+            </td>
+            <td style="white-space:nowrap;">
+              <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;" data-lg-st-row></div>
+            </td>
+            <td style="max-width:360px;">
+              <div class="log-endpoint-path">
+                <div class="log-url" data-lg-url></div>
+                <span class="pill" data-lg-rep></span>
+              </div>
+              <div class="log-endpoint-host" data-lg-host></div>
+            </td>
+            <td class="log-lat-cell">
+              <div class="log-lat-val" data-lg-lat></div>
+              <div class="log-verdict-sub" data-lg-verd></div>
+            </td>`;
+          const toggleBurst = () => {
+            if (!tr._burstKey) return;
+            if (expandedBurstKeys.has(tr._burstKey)) expandedBurstKeys.delete(tr._burstKey);
+            else expandedBurstKeys.add(tr._burstKey);
+            selectedLogKey = tr._burstKey;
+            updateLogsSubTab();
+          };
+          tr.addEventListener("click", toggleBurst);
+          tr.addEventListener("keydown", (ev) => {
+            if (ev.key === "Enter" || ev.key === " ") {
+              ev.preventDefault();
+              toggleBurst();
+            }
+          });
+          return tr;
+        }
+
         tr.className = "fp-table-row";
         tr.innerHTML = `
           <td data-lg-t-td style="white-space:nowrap;">
@@ -1551,7 +1795,80 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
         });
         return tr;
       },
-      update: (tr, { r, key }) => {
+      update: (tr, entry) => {
+        if (entry.kind === "burst") {
+          const b = entry.burst;
+          tr._burst = b;
+          tr._burstKey = entry.key;
+          const isSel = entry.key === selectedLogKey;
+          tr.className = `fp-table-row log-row-group ${entry.expanded ? "is-expanded" : ""} ${isSel ? "log-row-selected" : ""}`;
+          tr.setAttribute("aria-expanded", entry.expanded ? "true" : "false");
+
+          const lastSec = Math.floor((b.lastTsMs || b.firstTsMs) / 1000);
+          const firstSec = Math.floor((b.firstTsMs || b.lastTsMs) / 1000);
+          const durStr = formatBurstDuration((b.lastTsMs || 0) - (b.firstTsMs || 0));
+          patchAttr(
+            tr.querySelector("[data-lg-t-td]"),
+            "title",
+            t("{total} req · {distinct} distinct · {range}", {
+              total: b.totalRequests,
+              distinct: b.distinctRows,
+              range: `${formatDateTime(firstSec)} → ${formatDateTime(lastSec)}`,
+            })
+          );
+          patchText(tr.querySelector("[data-lg-t]"), formatTimeOnly(lastSec));
+          patchText(
+            tr.querySelector("[data-lg-t-sub]"),
+            firstSec !== lastSec ? `← ${formatTimeOnly(firstSec)} (${durStr})` : durStr
+          );
+
+          const has2xx = b.statusClasses.some((s) => s.label === "2xx");
+          const statusPills = b.statusClasses.map((s) => `<span class="pill ${s.cls}">${esc(s.label)}</span>`).join("");
+          patchHtml(
+            tr.querySelector("[data-lg-st-row]"),
+            `<span class="status-dot-sm ${has2xx ? "ok" : "info"}"></span><span class="pill info">${esc(t("{count} req", { count: b.totalRequests }))}</span>${statusPills}`
+          );
+
+          const p = b.primaryChild || {};
+          const urlEl = tr.querySelector("[data-lg-url]");
+          patchAttr(urlEl, "title", `${p.method || "GET"} ${p.path || "/"}${p.query ? `?${p.query}` : ""} (+${b.distinctRows - 1})`);
+          patchHtml(
+            urlEl,
+            `<strong class="mono" style="margin-right:5px;">${esc(p.method || "GET")}</strong><span class="log-url-path">${esc(p.path || "/")}</span>${p.query ? `<span class="log-url-query">?${esc(p.query)}</span>` : ""}`
+          );
+          patchText(tr.querySelector("[data-lg-rep]"), `+${b.distinctRows - 1}`);
+
+          const visitorIp = b.raw_ip || (b.ip_hmac ? `HMAC:${b.ip_hmac.slice(0, 10)}` : "");
+          const geoBadge = b.client_country ? `<span class="pill info">${esc(b.client_country)}</span>` : "";
+          const fpBadge = b.clientLabel ? esc(b.clientLabel) : "";
+          const hostLead = b.hosts[0] || "-";
+          const hostExtra = b.hosts.length > 1 ? ` (+${b.hosts.length - 1})` : "";
+          const visitorPart = [visitorIp ? `<span class="mono">${esc(visitorIp)}</span>` : "", geoBadge]
+            .filter(Boolean)
+            .join(" ");
+          const hostMeta = [fpBadge, esc(`${hostLead}${hostExtra}`)].filter(Boolean).join(" · ");
+          const hostEl = tr.querySelector("[data-lg-host]");
+          patchAttr(
+            hostEl,
+            "title",
+            [b.raw_ip || b.ip_hmac, b.client_country, b.user_agent, b.tls_ja3 ? `JA3 ${b.tls_ja3}` : ""]
+              .filter(Boolean)
+              .join(" · ")
+          );
+          patchHtml(
+            hostEl,
+            visitorPart ? `${visitorPart}${hostMeta ? ` · ${hostMeta}` : ""}` : hostMeta
+          );
+
+          patchText(tr.querySelector("[data-lg-lat]"), t("avg {val}", { val: formatLatency(b.avgLatencyMs) }));
+          const hitPart = b.cacheHits > 0 ? `${b.cacheHits} HIT · ` : "";
+          patchText(tr.querySelector("[data-lg-verd]"), `${hitPart}${formatBytes(b.bytesOut)}`);
+          return;
+        }
+
+        const r = entry.r;
+        const key = entry.key;
+        const isChild = entry.kind === "child";
         tr._logRec = r;
         tr._logKey = key;
         const st = Number(r.status) || 0;
@@ -1562,8 +1879,15 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
         const m = computeLogMetrics(r);
         const isMitigated = actCls === "warn" && act !== "unmatched";
         const isSel = key === selectedLogKey;
+        const childCls = isChild ? `log-row-child ${entry.isLastChild ? "log-row-child-last" : ""}` : "";
+        const toneCls =
+          !evilpot && (st >= 500 || actCls === "err")
+            ? "log-row-err"
+            : isMitigated || entry.problematic
+              ? "log-row-mitigated"
+              : "";
 
-        tr.className = `fp-table-row ${isSel ? "log-row-selected" : ""} ${!evilpot && st >= 500 ? "log-row-err" : isMitigated ? "log-row-mitigated" : ""}`;
+        tr.className = `fp-table-row ${childCls} ${isSel ? "log-row-selected" : ""} ${toneCls}`;
 
         patchAttr(
           tr.querySelector("[data-lg-t-td]"),
@@ -1612,14 +1936,18 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
         );
         patchHtml(
           hostEl,
-          visitorPart ? `${visitorPart} · ${esc(ingressInfo)}` : esc(ingressInfo)
+          !isChild && visitorPart ? `${visitorPart} · ${esc(ingressInfo)}` : esc(ingressInfo)
         );
 
-        patchText(tr.querySelector("[data-lg-lat]"), m.totalMs >= 1000 ? `${(m.totalMs / 1000).toFixed(2)} s` : `${m.totalMs.toFixed(1)} ms`);
+        patchText(tr.querySelector("[data-lg-lat]"), formatLatency(m.totalMs));
         patchText(tr.querySelector("[data-lg-verd]"), act);
       },
     });
-    renderLogInspector(activeEntry?.r || null);
+    if (activeEntry?.kind === "burst") {
+      renderBurstInspector(activeEntry.burst);
+    } else {
+      renderLogInspector(activeEntry?.r || null);
+    }
     updatePaginationBar("log", { total: totalMatched, offset: logFilters.offset, limit: logFilters.limit });
   }
 
@@ -1637,9 +1965,11 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
     if (logFilters.country && logFilters.country !== "all") qs.set("country", logFilters.country);
     qs.set("offset", String(logFilters.offset || 0));
     qs.set("limit", String(logFilters.limit || 50));
-    qs.set("collapse", logCollapseConsecutive ? "1" : "0");
+    const wantCollapse = logGroupMode !== "raw";
+    qs.set("collapse", wantCollapse ? "1" : "0");
     applyGlobalTimeRange(qs);
     logData = await api(`/api/logs${qs.toString() ? `?${qs}` : ""}`);
+    lastLogsFetchCollapsed = wantCollapse;
     if (loggingSubTab === "access") updateLogging("live");
     return logData;
   }
@@ -1732,6 +2062,7 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
     el("dr-fp-logs")?.addEventListener("click", () => {
       loggingSubTab = "access";
       logFilters = { ...defaultLogFilters(), ip: ipKey };
+      expandedBurstKeys.clear();
       drawer.close();
       updateLogging("subtab");
       refreshLogs();
@@ -2209,6 +2540,7 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
           if (!rec) return;
           logFilters.ip = rec.target;
           logFilters.offset = 0;
+          expandedBurstKeys.clear();
           loggingSubTab = "access";
           updateLogging("subtab");
           refreshLogs();

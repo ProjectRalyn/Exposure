@@ -2307,6 +2307,129 @@ details.ef-advanced > .ef-advanced-body {
   margin-top: 2px;
 }
 
+/* Client Burst Grouping & Mode Controls */
+.log-mode-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+}
+
+.log-mode-summary {
+  padding: 0.12rem 0.5rem;
+  border: 1px solid var(--ef-rule);
+  background: var(--ef-paper);
+  font-family: var(--ef-font-mono);
+  font-size: 0.7rem;
+  color: var(--ef-ink-2);
+}
+
+.log-endpoint-path .log-url {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.table tbody tr.log-row-group td {
+  background: var(--ef-paper);
+}
+
+.table tbody tr.log-row-group:hover td,
+.table tbody tr.log-row-group.log-row-selected td {
+  background: var(--ef-chip);
+}
+
+.table tbody tr.log-row-group td:first-child {
+  box-shadow: inset 3px 0 0 var(--ef-trace);
+}
+
+.table tbody tr.log-row-group.log-row-selected td:first-child {
+  box-shadow: inset 4px 0 0 var(--ef-ink);
+}
+
+.log-group-time-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+}
+
+.log-group-caret {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 0.8rem;
+  font-size: 0.7rem;
+  color: var(--ef-ink-2);
+  transition: transform 0.14s var(--ef-ease), color 0.14s var(--ef-ease);
+}
+
+.log-row-group.is-expanded .log-group-caret {
+  transform: rotate(90deg);
+  color: var(--ef-ink);
+}
+
+.table tbody tr.log-row-child td {
+  background: var(--ef-panel);
+  font-size: 0.76rem;
+}
+
+.table tbody tr.log-row-child td:first-child {
+  padding-left: 1.45rem;
+  box-shadow: inset 2px 0 0 var(--ef-rule);
+}
+
+.table tbody tr.log-row-child:hover td,
+.table tbody tr.log-row-child.log-row-selected td {
+  background: var(--ef-paper);
+}
+
+.table tbody tr.log-row-child.log-row-selected td:first-child {
+  box-shadow: inset 4px 0 0 var(--ef-trace);
+}
+
+.table tbody tr.log-row-child-last td {
+  border-bottom: 1px solid var(--ef-ink);
+}
+
+.log-burst-ep-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+}
+
+.log-burst-ep-item {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  width: 100%;
+  text-align: left;
+  padding: 0.35rem 0.55rem;
+  border: 1px solid var(--ef-rule);
+  background: var(--ef-panel);
+  color: var(--ef-ink);
+  font-size: 0.75rem;
+  cursor: pointer;
+  transition: border-color 0.14s var(--ef-ease), background-color 0.14s var(--ef-ease);
+}
+
+.log-burst-ep-item:hover {
+  border-color: var(--ef-ink);
+  background: var(--ef-chip);
+}
+
+.log-burst-ep-path {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--ef-font-mono);
+  font-size: 0.72rem;
+  color: var(--ef-ink-2);
+}
+
 .log-inspector-pane {
   background: var(--ef-paper);
   display: flex;
