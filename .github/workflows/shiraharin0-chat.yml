@@ -1,0 +1,42 @@
+name: ShirahaRin0 chat
+
+# 在 PR 的 review 评论（行级评论）里 @ShirahaRin0 提问，bot 会以 App 身份在原线程回复。
+# 需要先配置 GitHub App：SHIRAHARIN0_APP_ID（变量）+ SHIRAHARIN0_PRIVATE_KEY（secret）。
+# 只响应 collaborator 的提问，且评论里要包含 ShirahaRin0。
+on:
+  pull_request_review_comment:
+    types: [created]
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+
+jobs:
+  reply:
+    name: Reply as ShirahaRin0
+    if: ${{ vars.SHIRAHARIN0_APP_ID != '' && contains(github.event.comment.body, 'ShirahaRin0') && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Mint ShirahaRin0 token
+        id: app
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349  # v2
+        with:
+          app-id: ${{ vars.SHIRAHARIN0_APP_ID }}
+          private-key: ${{ secrets.SHIRAHARIN0_PRIVATE_KEY }}
+
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+        with:
+          fetch-depth: 1
+          token: ${{ steps.app.outputs.token }}
+          persist-credentials: true
+
+      - name: Run OpenCode chat
+        uses: dceoy/opencode-action@cda16d479232f0998a3046425dc43747f1c4c66e  # v1.1.0
+        env:
+          GITHUB_TOKEN: ${{ steps.app.outputs.token }}
+        with:
+          model: opencode/deepseek-v4.1-flash-free
+          use-github-token: true
