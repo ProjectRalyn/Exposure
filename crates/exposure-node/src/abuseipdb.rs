@@ -57,17 +57,18 @@ pub struct AbuseIpReport {
 /// Facts about an offense that are published to AbuseIPDB.
 ///
 /// The comment carries *evidence*, not bookkeeping: the attacked host, the request line and the
-/// User-Agent are what a AbuseIPDB analyst can correlate, so ban TTLs and escalation levels are
-/// deliberately left out. Query strings are never included (the caller passes a path only) because
-/// they routinely carry tokens, emails or session IDs and reports are public and permanent.
+/// Public evidence attached to an AbuseIPDB report.
+///
+/// Only the attacker's IP, the internal rule token, and the request method, path (without query
+/// string) and User-Agent are included. Target `Host`, ban TTLs, escalation levels and query
+/// strings are deliberately omitted so reports never leak operator infrastructure or sensitive
+/// parameters.
 #[derive(Debug, Clone)]
 pub struct AbuseReportFacts {
     pub ip: IpAddr,
     /// Internal rule token, e.g. `evilpot:verified_exploit:canary` or `manual ban · waf_block`.
     pub reason: String,
     pub offense_level: u8,
-    /// Host the attacker hit (`Host` header / matched service host).
-    pub host: Option<String>,
     /// Request method, e.g. `POST`.
     pub method: Option<String>,
     /// Request path with the query string already stripped.
@@ -759,9 +760,10 @@ fn resolve_report_categories(overrides: &[u16], reason: &str) -> Vec<u16> {
 
 /// Build the public comment from request evidence only.
 ///
-/// Shape: `<verdict sentence> host=…; method=…; path=…; ua="…"; rule=…`. Fields we do not have are
-/// omitted, every field is control-char free and length bounded, and the query string is stripped
-/// from the path. The final string is capped at `MAX_REPORT_COMMENT_BYTES`.
+/// Shape: `<verdict sentence> method=…; path=…; ua="…"; rule=…`. Fields we do not have are
+/// omitted, every field is control-char free and length bounded, the target `Host` is never
+/// included, and the query string is stripped from the path. The final string is capped at
+/// `MAX_REPORT_COMMENT_BYTES`.
 fn build_report_comment(facts: &AbuseReportFacts) -> String {
     let mut out = String::with_capacity(MAX_REPORT_COMMENT_BYTES);
     out.push_str(if facts.manual {
@@ -770,13 +772,6 @@ fn build_report_comment(facts: &AbuseReportFacts) -> String {
         "Web attack blocked by Exposure evilpot (honeypot-confirmed)."
     });
 
-    if let Some(host) = facts
-        .host
-        .as_deref()
-        .and_then(|v| sanitize_evidence(v, 128))
-    {
-        out.push_str(&format!(" host={host};"));
-    }
     if let Some(method) = facts
         .method
         .as_deref()
@@ -1047,7 +1042,6 @@ mod tests {
             ip,
             reason: "evilpot:verified_exploit:canary".to_string(),
             offense_level: level,
-            host: Some("app.example.com".to_string()),
             method: Some("POST".to_string()),
             // The query string must never reach the public comment.
             path: Some("/admin/setup.php?token=super-secret".to_string()),
@@ -1062,7 +1056,6 @@ mod tests {
             ip,
             reason: "manual ban · waf_block".to_string(),
             offense_level: 1,
-            host: Some("shop.example.com".to_string()),
             method: Some("GET".to_string()),
             path: Some("/.env".to_string()),
             user_agent: Some("Mozilla/5.0 (compatible; Nuclei)".to_string()),
@@ -1228,7 +1221,7 @@ mod tests {
             c.starts_with("Abusive web request reported by an Exposure edge operator."),
             "manual reports must be labeled in the public comment: {c}"
         );
-        assert!(c.contains("host=shop.example.com;"));
+        assert!(!c.contains("host="));
         assert!(c.contains("method=GET;"));
         assert!(c.contains("path=/.env;"));
         assert!(c.contains("ua=\"Mozilla/5.0 (compatible; Nuclei)\""));
@@ -1261,7 +1254,7 @@ mod tests {
     fn report_comment_carries_evidence_without_query_or_bookkeeping() {
         let c = build_report_comment(&facts("8.8.8.8".parse().unwrap(), 2));
         assert!(c.starts_with("Web attack blocked by Exposure evilpot"));
-        assert!(c.contains("host=app.example.com;"));
+        assert!(!c.contains("host="));
         assert!(c.contains("method=POST;"));
         assert!(c.contains("path=/admin/setup.php;"));
         assert!(c.contains("ua=\"sqlmap/1.7#stable"));

@@ -1437,7 +1437,6 @@ impl IngressServer {
                 client_ip,
                 reason,
                 out.offense_level,
-                Some(host),
                 Some(ua_str),
                 req,
             );
@@ -1450,7 +1449,6 @@ impl IngressServer {
         client_ip: IpAddr,
         reason: &str,
         offense_level: u8,
-        host: Option<&str>,
         user_agent: Option<&str>,
         req: Option<OffenseRequest<'_>>,
     ) {
@@ -1464,7 +1462,6 @@ impl IngressServer {
             ip: client_ip,
             reason: reason.to_string(),
             offense_level,
-            host: clean_evidence(host),
             method: req.map(|r| r.method.to_string()),
             path: req.map(|r| r.path.to_string()),
             user_agent: clean_evidence(user_agent),
@@ -1490,13 +1487,12 @@ impl IngressServer {
     /// and 24h dedupe ledger. The `manual` flag bypasses `report_min_offense_level` — an explicit
     /// human decision outranks the heuristic escalation gate — and changes the published comment
     /// to state that an operator filed it. The evidence arguments carry the request line the
-    /// operator picked from the access log: only host / method / path / UA are published, and
-    /// query strings are stripped by the comment builder.
+    /// operator picked from the access log: only method / path / UA are published (target host
+    /// is omitted and query strings are stripped by the comment builder).
     pub(crate) async fn report_abuse_manual(
         &self,
         client_ip: IpAddr,
         reason: &str,
-        host: Option<&str>,
         method: Option<&str>,
         path: Option<&str>,
         user_agent: Option<&str>,
@@ -1505,7 +1501,6 @@ impl IngressServer {
             ip: client_ip,
             reason: reason.to_string(),
             offense_level: 1,
-            host: clean_evidence(host),
             method: clean_evidence(method),
             path: clean_evidence(path),
             user_agent: clean_evidence(user_agent),

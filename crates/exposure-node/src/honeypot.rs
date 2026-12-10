@@ -226,7 +226,6 @@ impl Drop for BoundedEvilpotBody {
                         ip: hook.client_ip,
                         reason: "evilpot:verified_exploit:tarpit".to_string(),
                         offense_level: outcome.offense_level,
-                        host: Some(hook.host.clone()),
                         method: Some(hook.method.clone()),
                         path: Some(hook.path.clone()),
                         user_agent: Some(hook.user_agent.clone()),

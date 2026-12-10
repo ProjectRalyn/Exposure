@@ -1677,7 +1677,6 @@ impl NodeRuntime {
             .report_abuse_manual(
                 addr,
                 &reason,
-                host.as_deref(),
                 method.as_deref(),
                 path.as_deref(),
                 user_agent.as_deref(),
