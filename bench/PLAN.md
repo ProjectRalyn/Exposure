@@ -1,5 +1,10 @@
 # Exposure 性能评测方案（与 nginx 对比）
 
+> **实现说明（脚本拆分）**：nginx 基准已从 Exposure 主流程剥离，单独由
+> `scripts/run_nginx_baseline.py` 按需运行；`scripts/run_proxy_bench.py` 与
+> `scripts/run_prod_scenarios.py` 只测 Exposure，不再要求安装 nginx。
+> `scripts/build_dashboard.py` 检测到 `results/proxy/nginx_baseline.json` 时会自动合并 nginx 对比。
+
 目标：给出可复现的数字，回答三个问题：
 
 1. 在**重叠功能**范围内，Exposure 作为反向代理相对 nginx 的开销是多少？

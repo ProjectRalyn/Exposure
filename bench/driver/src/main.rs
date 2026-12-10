@@ -170,30 +170,63 @@ async fn handle_backend_conn(stream: TcpStream) -> std::io::Result<()> {
     Ok(())
 }
 
+fn apply_timing_stage(sample: &mut TimingSample, name: &str, us: u64) -> bool {
+    match name {
+        "route" => sample.route_us = us,
+        "guard" => sample.guard_us = us,
+        "waf" => sample.waf_us = us,
+        "cache" => sample.cache_us = us,
+        "mesh" => sample.mesh_us = us,
+        "egress" => sample.egress_us = us,
+        "upstream" => sample.upstream_us = us,
+        "post" => sample.post_us = us,
+        "total" => sample.server_total_us = us,
+        _ => return false,
+    }
+    true
+}
+
 fn parse_timing_header(val: &str, sample: &mut TimingSample) {
     let mut found = false;
-    for part in val.split(';') {
-        let part = part.trim();
-        let Some((k, v)) = part.split_once('=') else {
-            continue;
-        };
-        let Ok(num) = v.trim().parse::<u64>() else {
-            continue;
-        };
-        found = true;
-        match k.trim() {
-            "route" => sample.route_us = num,
-            "guard" => sample.guard_us = num,
-            "waf" => sample.waf_us = num,
-            "cache" => sample.cache_us = num,
-            "mesh" => sample.mesh_us = num,
-            "egress" => sample.egress_us = num,
-            "upstream" => sample.upstream_us = num,
-            "post" => sample.post_us = num,
-            "total" => sample.server_total_us = num,
-            _ => {}
+
+    if val.contains("dur=") {
+        // Server-Timing format emitted by Exposure:
+        //   route;dur=0.123, guard;dur=0.004, ..., total;dur=1.234   (dur in ms)
+        for entry in val.split(',') {
+            let entry = entry.trim();
+            if entry.is_empty() {
+                continue;
+            }
+            let mut segs = entry.split(';');
+            let name = segs.next().unwrap_or("").trim();
+            if name.is_empty() {
+                continue;
+            }
+            for seg in segs {
+                if let Some(v) = seg.trim().strip_prefix("dur=") {
+                    if let Ok(ms) = v.trim().parse::<f64>() {
+                        let us = (ms * 1000.0).round() as u64;
+                        if apply_timing_stage(sample, name, us) {
+                            found = true;
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        // Legacy format: route=123;guard=4;... (microseconds)
+        for part in val.split(';') {
+            let part = part.trim();
+            if let Some((k, v)) = part.split_once('=') {
+                if let Ok(us) = v.trim().parse::<u64>() {
+                    if apply_timing_stage(sample, k.trim(), us) {
+                        found = true;
+                    }
+                }
+            }
         }
     }
+
     if found {
         let sum = sample.route_us
             + sample.guard_us
@@ -252,7 +285,7 @@ async fn send_one_http1(
                 content_len = v_trim.parse().ok();
             } else if k_low == "transfer-encoding" && v_trim.to_ascii_lowercase().contains("chunked") {
                 is_chunked = true;
-            } else if k_low == "x-exposure-timing" {
+            } else if k_low == "server-timing" || k_low == "x-exposure-timing" {
                 parse_timing_header(v_trim, &mut sample);
             }
         }

@@ -92,6 +92,16 @@ def collect_data() -> dict:
         )
     proxy_data = json.loads(proxy_summary_path.read_text(encoding="utf-8"))
 
+    # Merge the separately-run nginx baseline, if it exists.
+    results = dict(proxy_data.get("results", {}))
+    rss_kb = dict(proxy_data.get("rss_kb", {}))
+    nginx_path = RES_PROXY / "nginx_baseline.json"
+    if nginx_path.exists():
+        nginx_data = json.loads(nginx_path.read_text(encoding="utf-8"))
+        results.update(nginx_data.get("results", {}))
+        rss_kb.update(nginx_data.get("rss_kb", {}))
+    has_nginx = "nginx_onereq" in results and "nginx_block128" in results
+
     mesh_maint = None
     mesh_path = RES_MESH / "mesh_maint_summary.json"
     if mesh_path.exists():
@@ -109,8 +119,9 @@ def collect_data() -> dict:
             "cpus": os.cpu_count() or 0,
             "platform": f"{platform.system()} {platform.release()} ({platform.machine()})",
         },
-        "summary": proxy_data["results"],
-        "rss_kb": proxy_data.get("rss_kb", {}),
+        "summary": results,
+        "rss_kb": rss_kb,
+        "has_nginx": has_nginx,
         "mesh_maint": mesh_maint,
         "prod": prod,
         "onereq_seq": load_onereq_seq(RES_PROXY / "full_onereq.csv", 120),
@@ -152,18 +163,18 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       <div id="kpiStrip" class="grid grid-cols-2 lg:grid-cols-4 gap-3 mt-5"></div>
     </header>
 
-    <section class="bg-white rounded-2xl border border-slate-200 shadow-sm p-5 sm:p-6">
+    <section id="ngSection" class="bg-white rounded-2xl border border-slate-200 shadow-sm p-5 sm:p-6">
       <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 mb-4">
         <div>
-          <h2 class="text-lg font-bold text-slate-900">1. nginx vs Exposure Pure Single-Node</h2>
-          <p class="text-xs text-slate-500 mt-0.5">HTTP/1.1 Keep-Alive with 1 KiB response body (Guard / WAF / Cache disabled)</p>
+          <h2 id="ngTitle" class="text-lg font-bold text-slate-900">1. nginx vs Exposure Pure Single-Node</h2>
+          <p id="ngSubtitle" class="text-xs text-slate-500 mt-0.5">HTTP/1.1 Keep-Alive with 1 KiB response body (Guard / WAF / Cache disabled)</p>
         </div>
         <div class="inline-flex items-center gap-1.5 bg-slate-100 p-1 rounded-lg self-start">
           <button id="btnScaleLog" class="px-3 py-1.5 text-xs font-medium rounded-md tab-active transition">Latency: Log</button>
           <button id="btnScaleLin" class="px-3 py-1.5 text-xs font-medium rounded-md tab-idle transition">Latency: Linear</button>
         </div>
       </div>
-      <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+      <div id="ngCharts" class="grid grid-cols-1 lg:grid-cols-2 gap-6">
         <div>
           <div class="text-sm font-semibold text-slate-700 mb-2">Throughput (RPS)</div>
           <div class="relative h-80"><canvas id="chartNgVsPureRps"></canvas></div>
@@ -175,7 +186,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       </div>
     </section>
 
-    <section class="bg-white rounded-2xl border border-slate-200 shadow-sm p-5 sm:p-6">
+    <section id="stageSection" class="bg-white rounded-2xl border border-slate-200 shadow-sm p-5 sm:p-6">
       <div class="flex flex-col xl:flex-row xl:items-center xl:justify-between gap-3 mb-4">
         <div>
           <h2 class="text-lg font-bold text-slate-900">2. Exposure Full-Featured Per-Stage Latency Breakdown</h2>
@@ -194,7 +205,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           </button>
         </div>
       </div>
-      <div class="relative h-96"><canvas id="chartStacked"></canvas></div>
+      <div id="stageChartWrap" class="relative h-96"><canvas id="chartStacked"></canvas></div>
+      <div id="stageUnavailable" class="hidden rounded-xl bg-amber-50 border border-amber-200 text-amber-900 p-4 text-sm"></div>
       <div id="stagePills" class="grid grid-cols-3 sm:grid-cols-5 lg:grid-cols-9 gap-2 mt-4"></div>
     </section>
 
@@ -202,9 +214,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       <h2 class="text-lg font-bold text-slate-900 mb-1">3. Microsecond Stage Detail &amp; Three-Way Throughput</h2>
       <p id="moduleDetailSubtitle" class="text-xs text-slate-500 mb-4"></p>
       <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        <div>
+        <div id="stageDetailWrap">
           <div class="text-sm font-semibold text-slate-700 mb-2">Stage p50 Latency (µs)</div>
-          <div class="relative h-80"><canvas id="chartModuleDetail"></canvas></div>
+          <div id="stageDetailChart" class="relative h-80"><canvas id="chartModuleDetail"></canvas></div>
+          <div id="stageDetailUnavailable" class="hidden rounded-xl bg-amber-50 border border-amber-200 text-amber-900 p-4 text-sm"></div>
         </div>
         <div>
           <div class="text-sm font-semibold text-slate-700 mb-2">Three-Way Throughput &amp; RSS</div>
@@ -252,6 +265,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     const R = DATA.summary;
     const RSS = DATA.rss_kb || {};
     const META = DATA.meta || {};
+    const HAS_NG = !!DATA.has_nginx;
+    const STAGES_OK = !!(R.full_onereq && R.full_onereq.stages && R.full_onereq.stages.server_total);
 
     document.getElementById("hdrTitle").textContent = `Exposure Benchmark Report (commit ${META.commit || "local"})`;
     document.getElementById("envBadges").innerHTML = [
@@ -260,28 +275,62 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       `Exposure ${META.commit || "local"}`,
     ].map(t => `<span class="px-2.5 py-1 rounded-full bg-slate-100 text-slate-700 border border-slate-200">${t}</span>`).join("");
 
-    const ngBlock = R.nginx_block128 ? R.nginx_block128.rps : 1;
-    const pureBlockPct = R.pure_block128 ? (R.pure_block128.rps / ngBlock * 100).toFixed(1) : "-";
-    const fullBlockPct = R.full_block128 ? (R.full_block128.rps / ngBlock * 100).toFixed(1) : "-";
+    const rebuildHint = `<code class="bg-slate-100 px-1 rounded">cargo build --release -p exposure-cli --features exposure-node/bench-timing</code>`;
+
+    // Section 1 is always visible; nginx is just an optional extra series.
+    if (HAS_NG) {
+      document.getElementById("ngTitle").textContent = "1. Throughput & Client Latency: nginx vs Exposure";
+      document.getElementById("ngSubtitle").textContent = "HTTP/1.1 Keep-Alive, 1 KiB response body (nginx fair proxy vs Exposure Pure/Full)";
+    } else {
+      document.getElementById("ngTitle").textContent = "1. Throughput & Client Latency: Exposure Pure vs Full";
+      document.getElementById("ngSubtitle").textContent = "No nginx baseline found — run bench/scripts/run_nginx_baseline.py to add nginx to this comparison";
+    }
+
+    // Sections 2/3 stay visible; explain inline where stage timing is missing.
+    if (!STAGES_OK) {
+      document.getElementById("stageChartWrap").classList.add("hidden");
+      document.getElementById("stagePills").classList.add("hidden");
+      document.getElementById("stackedTabs").classList.add("hidden");
+      document.getElementById("btnToggleUpstream").classList.add("hidden");
+      document.getElementById("stackedSubtitle").textContent = "Per-stage timing unavailable (this build has no instrumentation)";
+      const su = document.getElementById("stageUnavailable");
+      su.classList.remove("hidden");
+      su.innerHTML = `<strong>Per-stage timing unavailable.</strong> This Exposure binary was built without instrumentation, so the per-stage breakdown cannot be shown. Rebuild with ${rebuildHint}, then rerun the benchmark.`;
+
+      document.getElementById("stageDetailChart").classList.add("hidden");
+      document.getElementById("moduleDetailSubtitle").textContent = "Stage detail unavailable; the throughput/RSS chart is still shown.";
+      const du = document.getElementById("stageDetailUnavailable");
+      du.classList.remove("hidden");
+      du.innerHTML = `Stage detail needs per-stage timing. Rebuild with ${rebuildHint} to populate this chart.`;
+    }
+
+    const ngBlock = HAS_NG && R.nginx_block128 ? R.nginx_block128.rps : 0;
+    const pureBlockPct = (HAS_NG && ngBlock && R.pure_block128) ? (R.pure_block128.rps / ngBlock * 100).toFixed(1) : "-";
+    const fullBlockPct = (HAS_NG && ngBlock && R.full_block128) ? (R.full_block128.rps / ngBlock * 100).toFixed(1) : "-";
+    const pureBlockSuffix = HAS_NG ? `(${pureBlockPct}% of nginx)` : "";
+    const fullBlockSuffix = HAS_NG ? `(${fullBlockPct}%)` : "";
+    const onereqVsNg = HAS_NG
+      ? `<span class="text-xs font-normal text-slate-500">vs nginx ${(R.nginx_onereq.client_latency.p50_us/1000).toFixed(3)} ms</span>`
+      : "";
     document.getElementById("kpiStrip").innerHTML = `
       <div class="rounded-xl bg-slate-50 border border-slate-200 p-3.5">
         <div class="text-xs text-slate-500">OneReq Latency (p50)</div>
-        <div class="text-lg font-bold text-slate-900 mt-1">${(R.pure_onereq.client_latency.p50_us/1000).toFixed(3)} ms <span class="text-xs font-normal text-slate-500">vs nginx ${(R.nginx_onereq.client_latency.p50_us/1000).toFixed(3)} ms</span></div>
+        <div class="text-lg font-bold text-slate-900 mt-1">${(R.pure_onereq.client_latency.p50_us/1000).toFixed(3)} ms ${onereqVsNg}</div>
         <div class="text-xs text-slate-500 mt-0.5">Pure ${Math.round(R.pure_onereq.rps).toLocaleString()} RPS · Full ${(R.full_onereq.client_latency.p50_us/1000).toFixed(3)} ms</div>
       </div>
       <div class="rounded-xl bg-slate-50 border border-slate-200 p-3.5">
         <div class="text-xs text-slate-500">20ms Slow Upstream (c=128)</div>
-        <div class="text-lg font-bold text-emerald-700 mt-1">${Math.round(R.pure_block128.rps).toLocaleString()} RPS <span class="text-xs font-normal text-slate-500">(${pureBlockPct}% of nginx)</span></div>
-        <div class="text-xs text-slate-500 mt-0.5">Full ${Math.round(R.full_block128.rps).toLocaleString()} RPS (${fullBlockPct}%)</div>
+        <div class="text-lg font-bold text-emerald-700 mt-1">${Math.round(R.pure_block128.rps).toLocaleString()} RPS <span class="text-xs font-normal text-slate-500">${pureBlockSuffix}</span></div>
+        <div class="text-xs text-slate-500 mt-0.5">Full ${Math.round(R.full_block128.rps).toLocaleString()} RPS ${fullBlockSuffix}</div>
       </div>
       <div class="rounded-xl bg-amber-50 border border-amber-200 p-3.5">
         <div class="text-xs text-amber-800 font-medium">POST 1KB + WAF Body (c=64)</div>
-        <div class="text-lg font-bold text-amber-900 mt-1">${Math.round(R.full_post64.rps).toLocaleString()} RPS <span class="text-xs font-normal text-amber-700">(WAF p50 ${R.full_post64.stages.waf.p50_us} µs)</span></div>
-        <div class="text-xs text-amber-800 mt-0.5">WAF p99: ${R.full_post64.stages.waf.p99_us} µs</div>
+        <div class="text-lg font-bold text-amber-900 mt-1">${Math.round(R.full_post64.rps).toLocaleString()} RPS ${STAGES_OK ? `<span class="text-xs font-normal text-amber-700">(WAF p50 ${R.full_post64.stages.waf.p50_us} µs)</span>` : `<span class="text-xs font-normal text-amber-700">(stage timing off)</span>`}</div>
+        <div class="text-xs text-amber-800 mt-0.5">WAF p99: ${STAGES_OK ? `${R.full_post64.stages.waf.p99_us} µs` : "n/a"}</div>
       </div>
       <div class="rounded-xl bg-emerald-50 border border-emerald-200 p-3.5">
         <div class="text-xs text-emerald-800 font-medium">EdgeCache Hit (c=64)</div>
-        <div class="text-lg font-bold text-emerald-900 mt-1">${Math.round(R.full_cache64.rps).toLocaleString()} RPS <span class="text-xs font-normal text-emerald-700">(server p50 ${R.full_cache64.stages.server_total.p50_us} µs)</span></div>
+        <div class="text-lg font-bold text-emerald-900 mt-1">${Math.round(R.full_cache64.rps).toLocaleString()} RPS ${STAGES_OK ? `<span class="text-xs font-normal text-emerald-700">(server p50 ${R.full_cache64.stages.server_total.p50_us} µs)</span>` : `<span class="text-xs font-normal text-emerald-700">(stage timing off)</span>`}</div>
         <div class="text-xs text-emerald-800 mt-0.5">Full GET c=64: ${Math.round(R.full_conc64.rps).toLocaleString()} RPS</div>
       </div>`;
 
@@ -305,29 +354,35 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       { label: "Slow 20ms (c=128)", ng: "nginx_block128", pu: "pure_block128", fu: "full_block128" },
     ];
 
+    const rpsDatasets = [];
+    const latDatasets = [];
+    if (HAS_NG) {
+      rpsDatasets.push({ label: `nginx (${((RSS.nginx_kb||0)/1024).toFixed(1)} MB)`, data: DIMS.map(d => Math.round(R[d.ng].rps)), backgroundColor: "#2563EB", borderRadius: 6 });
+      latDatasets.push(
+        { label: "nginx p50", data: DIMS.map(d => +(R[d.ng].client_latency.p50_us/1000).toFixed(3)), backgroundColor: "#60A5FA", borderRadius: 4 },
+        { label: "nginx p99", data: DIMS.map(d => +(R[d.ng].client_latency.p99_us/1000).toFixed(3)), backgroundColor: "#1D4ED8", borderRadius: 4 },
+      );
+    }
+    rpsDatasets.push(
+      { label: `Exposure Pure (${((RSS.exposure_pure_kb||0)/1024).toFixed(1)} MB)`, data: DIMS.map(d => Math.round(R[d.pu].rps)), backgroundColor: "#F97316", borderRadius: 6 },
+      { label: `Exposure Full (${((RSS.exposure_full_kb||0)/1024).toFixed(1)} MB)`, data: DIMS.map(d => Math.round(R[d.fu].rps)), backgroundColor: "#10B981", borderRadius: 6 },
+    );
+    latDatasets.push(
+      { label: "Exposure Pure p50", data: DIMS.map(d => +(R[d.pu].client_latency.p50_us/1000).toFixed(3)), backgroundColor: "#FDBA74", borderRadius: 4 },
+      { label: "Exposure Pure p99", data: DIMS.map(d => +(R[d.pu].client_latency.p99_us/1000).toFixed(3)), backgroundColor: "#EA580C", borderRadius: 4 },
+      { label: "Exposure Full p50", data: DIMS.map(d => +(R[d.fu].client_latency.p50_us/1000).toFixed(3)), backgroundColor: "#6EE7B7", borderRadius: 4 },
+      { label: "Exposure Full p99", data: DIMS.map(d => +(R[d.fu].client_latency.p99_us/1000).toFixed(3)), backgroundColor: "#059669", borderRadius: 4 },
+    );
+
     new Chart(document.getElementById("chartNgVsPureRps"), {
       type: "bar",
-      data: {
-        labels: DIMS.map(d => d.label),
-        datasets: [
-          { label: `nginx (${((RSS.nginx_kb||0)/1024).toFixed(1)} MB)`, data: DIMS.map(d => Math.round(R[d.ng].rps)), backgroundColor: "#2563EB", borderRadius: 6 },
-          { label: `Exposure Pure (${((RSS.exposure_pure_kb||0)/1024).toFixed(1)} MB)`, data: DIMS.map(d => Math.round(R[d.pu].rps)), backgroundColor: "#F97316", borderRadius: 6 },
-        ]
-      },
+      data: { labels: DIMS.map(d => d.label), datasets: rpsDatasets },
       options: { responsive: true, maintainAspectRatio: false, interaction: { mode: "index", intersect: false }, scales: { y: { beginAtZero: true } } }
     });
 
     const latChart = new Chart(document.getElementById("chartNgVsPureLat"), {
       type: "bar",
-      data: {
-        labels: DIMS.map(d => d.label),
-        datasets: [
-          { label: "nginx p50", data: DIMS.map(d => +(R[d.ng].client_latency.p50_us/1000).toFixed(3)), backgroundColor: "#60A5FA", borderRadius: 4 },
-          { label: "nginx p99", data: DIMS.map(d => +(R[d.ng].client_latency.p99_us/1000).toFixed(3)), backgroundColor: "#1D4ED8", borderRadius: 4 },
-          { label: "Exposure Pure p50", data: DIMS.map(d => +(R[d.pu].client_latency.p50_us/1000).toFixed(3)), backgroundColor: "#FDBA74", borderRadius: 4 },
-          { label: "Exposure Pure p99", data: DIMS.map(d => +(R[d.pu].client_latency.p99_us/1000).toFixed(3)), backgroundColor: "#EA580C", borderRadius: 4 },
-        ]
-      },
+      data: { labels: DIMS.map(d => d.label), datasets: latDatasets },
       options: {
         responsive: true, maintainAspectRatio: false, interaction: { mode: "index", intersect: false },
         scales: { y: { type: "logarithmic", min: 0.02, title: { display: true, text: "Latency (ms)" } } }
@@ -356,6 +411,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     let moduleDetailChart = null;
 
     function renderStacked(sceneKey) {
+      if (!STAGES_OK) return;
       currentScene = sceneKey;
       const sc = SCENES[sceneKey];
       const activeStages = hideUpstream ? STAGE_META.filter(m => m.key !== "upstream_us") : STAGE_META;
@@ -405,14 +461,14 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         }
       });
 
-      const stObj = R[sc.sumKey].stages;
+      const stObj = R[sc.sumKey].stages || {};
       const denom = hideUpstream
-        ? Math.max(1, activeStages.reduce((a, m) => a + (stObj[m.short].p50_us || 0), 0))
-        : (stObj.server_total.p50_us || 1);
+        ? Math.max(1, activeStages.reduce((a, m) => a + ((stObj[m.short] || {}).p50_us || 0), 0))
+        : ((stObj.server_total || {}).p50_us || 1);
       document.getElementById("stagePills").innerHTML = STAGE_META.map(m => {
         const hid = hideUpstream && m.key === "upstream_us";
-        const p50 = stObj[m.short].p50_us;
-        const p99 = stObj[m.short].p99_us;
+        const p50 = (stObj[m.short] || {}).p50_us || 0;
+        const p99 = (stObj[m.short] || {}).p99_us || 0;
         const fmt = v => v >= 1000 ? `${(v/1000).toFixed(2)} ms` : `${v} µs`;
         return `<div class="rounded-lg border px-2.5 py-2 ${hid ? "border-dashed border-slate-300 bg-slate-100/70 opacity-45" : "border-slate-200 bg-slate-50"}">
           <div class="flex items-center gap-1.5 text-[11px] font-medium text-slate-600"><span class="w-2 h-2 rounded-full" style="background:${m.color}"></span>${m.label}</div>
@@ -429,6 +485,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       { key: "upstream", label: "Upstream" }, { key: "post", label: "Post" },
     ];
     function renderModuleDetail() {
+      if (!STAGES_OK) return;
       const mods = hideUpstream ? ALL_MODS.filter(m => m.key !== "upstream") : ALL_MODS;
       const keys = mods.map(m => m.key);
       document.getElementById("moduleDetailSubtitle").textContent = hideUpstream
@@ -475,15 +532,18 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     renderStacked("onereq");
     renderModuleDetail();
 
+    const threeWayDatasets = [
+      { label: `Exposure Pure (${((RSS.exposure_pure_kb||0)/1024).toFixed(1)} MB)`, data: [...DIMS.map(d => Math.round(R[d.pu].rps)), null], backgroundColor: "#F97316", borderRadius: 5 },
+      { label: `Exposure Full (${((RSS.exposure_full_kb||0)/1024).toFixed(1)} MB)`, data: [...DIMS.map(d => Math.round(R[d.fu].rps)), Math.round(R.full_cache64.rps)], backgroundColor: "#10B981", borderRadius: 5 },
+    ];
+    if (HAS_NG) {
+      threeWayDatasets.unshift({ label: `nginx (${((RSS.nginx_kb||0)/1024).toFixed(1)} MB)`, data: [...DIMS.map(d => Math.round(R[d.ng].rps)), null], backgroundColor: "#2563EB", borderRadius: 5 });
+    }
     new Chart(document.getElementById("chartThreeWay"), {
       type: "bar",
       data: {
         labels: [...DIMS.map(d => d.label), "CacheHit (c=64)"],
-        datasets: [
-          { label: `nginx (${((RSS.nginx_kb||0)/1024).toFixed(1)} MB)`, data: [...DIMS.map(d => Math.round(R[d.ng].rps)), null], backgroundColor: "#2563EB", borderRadius: 5 },
-          { label: `Exposure Pure (${((RSS.exposure_pure_kb||0)/1024).toFixed(1)} MB)`, data: [...DIMS.map(d => Math.round(R[d.pu].rps)), null], backgroundColor: "#F97316", borderRadius: 5 },
-          { label: `Exposure Full (${((RSS.exposure_full_kb||0)/1024).toFixed(1)} MB)`, data: [...DIMS.map(d => Math.round(R[d.fu].rps)), Math.round(R.full_cache64.rps)], backgroundColor: "#10B981", borderRadius: 5 },
-        ]
+        datasets: threeWayDatasets
       },
       options: { responsive: true, maintainAspectRatio: false, interaction: { mode: "index", intersect: false }, scales: { y: { beginAtZero: true } } }
     });
