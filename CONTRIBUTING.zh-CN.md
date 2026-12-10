@@ -15,6 +15,8 @@ Exposure 采用双分支模型：
 功能开发 ──► dev ──► Pull Request ──► main ──► 打标签 ──► GitHub Release
 ```
 
+GitHub 默认分支保持 **`main`**：它是稳定的对外分支，安装脚本与 Release 都以它为准；`dev` 是集成分支。功能 PR 的 base 选 `dev`，只有发布 PR 的 base 选 `main`。
+
 - **默认提交到 `dev`。** 开始工作前先执行 `git checkout dev && git pull`。
 - **不要直接向 `main` 提交。** 仓库内置了 pre-commit 钩子，会拒绝在 `main` 上的提交；每个克隆只需启用一次：
 
@@ -40,8 +42,8 @@ git checkout dev
 git merge --ff-only feat/my-change
 git push main dev
 
-# 然后在 GitHub 页面发起 PR：
-#   base: main   <-   compare: dev
+# 功能 PR：base: dev  <-  compare: feat/my-change
+# 发布 PR：base: main <-  compare: dev
 ```
 
 小修复可以直接提交到 `dev`。请沿用现有提交风格，使用 Conventional Commits（`feat:`、`fix:`、`docs:`、`chore:`、`refactor:`、`test:`）保持历史清晰。
@@ -60,15 +62,10 @@ PR 描述中请写清变更摘要、动机，以及对部署或配置的影响�
 
 ## 合并策略
 
-- PR 目标为 `main`，来源为 `dev`（或已合入 `dev` 的主题分支）。
+- 功能 PR 目标为 `dev`；发布 PR 目标为 `main`，来源为 `dev`。
 - 主题分支建议使用 **Squash merge**，`dev` → `main` 建议使用 **Merge commit**，以便追溯发布历史。
 - 合并后 `main` 即为发布基准，`dev` 继续接收新开发内容。
 
 ## 仓库设置（维护者）
 
-GitHub 的默认分支应设为 `dev`，这样新克隆、PR 以及 base 选择器都会默认指向集成分支。可在 **Settings → Branches → Default branch** 中修改，并保护 `main`（要求 PR 与检查通过）。命令行等价操作：
-
-```bash
-gh api -X PATCH repos/ProjectRalyn/Exposure \
-  -f default_branch=dev
-```
+GitHub 默认分支保持 `main`，让新克隆和安装说明落在稳定代码上。在 **Settings → Branches** 中保护 `main`（要求 PR、要求检查通过、禁止直接 push）；`dev` 可选只要求检查通过。无需修改默认分支。

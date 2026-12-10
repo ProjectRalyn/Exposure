@@ -4,8 +4,8 @@
 
 ## Branch checklist
 
-- [ ] Base branch is **`main`**
-- [ ] Head branch is **`dev`** (or a topic branch already merged into `dev`)
+- [ ] Feature PR: base is **`dev`**
+- [ ] Release PR: base is **`main`**, head is **`dev`**
 - [ ] I did not commit directly to `main`
 
 ## Validation
