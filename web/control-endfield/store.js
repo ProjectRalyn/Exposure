@@ -670,7 +670,6 @@ export function defaultNodeSpec() {
       default_antibot: null,
       default_waf: null,
       default_geo: null,
-      default_geo: null,
       server_header: "",
       js_fp_beacon: null,
       js_fp_ttl_secs: null,
