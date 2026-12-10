@@ -2691,6 +2691,13 @@ input[type="radio"] {
   white-space: nowrap;
 }
 
+.log-endpoint-host .pill {
+  padding: 0 5px;
+  font-size: 10px;
+  line-height: 1.4;
+  vertical-align: baseline;
+}
+
 .log-endpoint-path {
   display: flex;
   align-items: center;

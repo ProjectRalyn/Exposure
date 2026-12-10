@@ -1600,9 +1600,19 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
         if (m.totalRepeats > 1) patchText(repEl, `×${m.totalRepeats}`);
 
         const routeShort = [r.node_tag, r.egress?.node_tag].filter(Boolean).join(" → ");
-        patchText(
-          tr.querySelector("[data-lg-host]"),
-          `${r.host || "-"}${routeShort ? ` · ${routeShort}` : ""}`
+        const ingressInfo = `${r.host || "-"}${routeShort ? ` · ${routeShort}` : ""}`;
+        const visitorIp = r.raw_ip || "";
+        const geoBadge = r.client_country ? `<span class="pill info">${esc(r.client_country)}</span>` : "";
+        const visitorPart = [visitorIp ? `<span class="mono">${esc(visitorIp)}</span>` : "", geoBadge].filter(Boolean).join(" ");
+        const hostEl = tr.querySelector("[data-lg-host]");
+        patchAttr(
+          hostEl,
+          "title",
+          [visitorIp, r.client_country, ingressInfo].filter(Boolean).join(" · ")
+        );
+        patchHtml(
+          hostEl,
+          visitorPart ? `${visitorPart} · ${esc(ingressInfo)}` : esc(ingressInfo)
         );
 
         patchText(tr.querySelector("[data-lg-lat]"), m.totalMs >= 1000 ? `${(m.totalMs / 1000).toFixed(2)} s` : `${m.totalMs.toFixed(1)} ms`);
