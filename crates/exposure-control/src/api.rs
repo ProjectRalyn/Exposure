@@ -4318,6 +4318,27 @@ fn log_protection_totals(
     prot_totals
 }
 
+fn build_link_rtts_map(
+    links: &[exposure_core::telemetry::LinkStatusSnapshot],
+) -> serde_json::Value {
+    let mut map: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
+    for l in links {
+        let Some(rtt) = l.rtt_ms else { continue };
+        if l.node_tag.is_empty() || l.peer_tag.is_empty() {
+            continue;
+        }
+        let key = format!("{}->{}", l.node_tag, l.peer_tag);
+        map.entry(key)
+            .and_modify(|cur| {
+                if rtt < *cur {
+                    *cur = rtt;
+                }
+            })
+            .or_insert(rtt);
+    }
+    serde_json::to_value(map).unwrap_or_else(|_| serde_json::json!({}))
+}
+
 async fn list_logs(
     State(state): State<ApiState>,
     headers: HeaderMap,
@@ -4406,6 +4427,7 @@ async fn list_logs(
                 serde_json::json!(log_protection_totals(&tel)),
             );
             obj.insert("node_log_stats".into(), serde_json::json!(tel.log_stats));
+            obj.insert("link_rtts".into(), build_link_rtts_map(&tel.links));
         }
         return Json(val).into_response();
     } else if maint_replies.len() > 1 {
@@ -4522,6 +4544,16 @@ fn consecutive_log_collapse_key(v: &serde_json::Value) -> String {
         .and_then(|x| x.as_str())
         .unwrap_or("")
         .to_string();
+    let hop_sig = v
+        .get("hop_nodes")
+        .and_then(|a| a.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str())
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .unwrap_or_else(|| s("hop_path"));
     [
         s("raw_ip"),
         s("ip_hmac"),
@@ -4540,6 +4572,7 @@ fn consecutive_log_collapse_key(v: &serde_json::Value) -> String {
         s("node_tag"),
         s("role"),
         egr,
+        hop_sig,
     ]
     .join("\u{001f}")
 }
@@ -4555,6 +4588,8 @@ fn collapse_consecutive_log_items(items: Vec<serde_json::Value>) -> Vec<serde_js
         sum_bytes_in: u64,
         sum_bytes_out: u64,
         lat_sum: f64,
+        proc_sum: f64,
+        proc_rep: u64,
     }
     let mut groups: Vec<Acc> = Vec::with_capacity(items.len());
     for item in items {
@@ -4583,6 +4618,7 @@ fn collapse_consecutive_log_items(items: Vec<serde_json::Value>) -> Vec<serde_js
             .get("latency_ms")
             .and_then(|v| v.as_f64())
             .unwrap_or(0.0);
+        let proc_opt = item.get("proc_ms").and_then(|v| v.as_f64());
         let b_in = item.get("bytes_in").and_then(|v| v.as_u64()).unwrap_or(0);
         let b_out = item.get("bytes_out").and_then(|v| v.as_u64()).unwrap_or(0);
 
@@ -4600,6 +4636,10 @@ fn collapse_consecutive_log_items(items: Vec<serde_json::Value>) -> Vec<serde_js
             cur.sum_bytes_in = cur.sum_bytes_in.saturating_add(b_in);
             cur.sum_bytes_out = cur.sum_bytes_out.saturating_add(b_out);
             cur.lat_sum += lat * (rep as f64);
+            if let Some(p) = proc_opt {
+                cur.proc_sum += p * (rep as f64);
+                cur.proc_rep = cur.proc_rep.saturating_add(rep);
+            }
         } else {
             groups.push(Acc {
                 val: item,
@@ -4611,6 +4651,8 @@ fn collapse_consecutive_log_items(items: Vec<serde_json::Value>) -> Vec<serde_js
                 sum_bytes_in: b_in,
                 sum_bytes_out: b_out,
                 lat_sum: lat * (rep as f64),
+                proc_sum: proc_opt.map(|p| p * (rep as f64)).unwrap_or(0.0),
+                proc_rep: if proc_opt.is_some() { rep } else { 0 },
             });
         }
     }
@@ -4624,6 +4666,12 @@ fn collapse_consecutive_log_items(items: Vec<serde_json::Value>) -> Vec<serde_js
                 o.insert("bytes_in".into(), serde_json::json!(g.sum_bytes_in));
                 o.insert("bytes_out".into(), serde_json::json!(g.sum_bytes_out));
                 o.insert("latency_ms".into(), serde_json::json!(avg_lat));
+                if g.proc_rep > 0 {
+                    o.insert(
+                        "proc_ms".into(),
+                        serde_json::json!(g.proc_sum / (g.proc_rep as f64)),
+                    );
+                }
                 o.insert("ray_entered_ms".into(), serde_json::json!(g.last_ts));
                 o.insert("collapsed_rows".into(), serde_json::json!(g.collapsed_rows));
                 o.insert("collapsed_first_ts_ms".into(), serde_json::json!(g.first_ts));
@@ -4928,6 +4976,7 @@ fn build_logs_response_json(
         hops: u32,
         entered_ms: i64,
         egress: Option<serde_json::Value>,
+        hop_nodes: Option<Vec<String>>,
     }
 
     let mut logical: Vec<LogicalRequest> = Vec::with_capacity(groups.len());
@@ -4947,30 +4996,44 @@ fn build_logs_response_json(
             .map(|r| r.timestamp_ms)
             .or_else(|| hops.iter().map(|r| r.timestamp_ms).min())
             .unwrap_or(0);
-        let egress = hops
-            .iter()
-            .find(|r| r.role.eq_ignore_ascii_case("egress"))
-            .map(|e| {
-                serde_json::json!({
-                    "node_tag": e.node_tag,
-                    "status": e.status,
-                    "latency_ms": e.latency_ms,
-                    "protocol": e.protocol,
-                })
+        let egress_rec = hops.iter().find(|r| r.role.eq_ignore_ascii_case("egress"));
+        let egress_hop_path = egress_rec.and_then(|e| e.hop_path.clone());
+        let egress = egress_rec.map(|e| {
+            serde_json::json!({
+                "node_tag": e.node_tag,
+                "status": e.status,
+                "latency_ms": e.latency_ms,
+                "proc_ms": e.proc_ms,
+                "protocol": e.protocol,
+            })
+        });
+        let primary = hops.remove(0);
+        let hop_nodes = egress_hop_path
+            .as_deref()
+            .or(primary.hop_path.as_deref())
+            .and_then(|hp| {
+                let nodes: Vec<String> = hp
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                (nodes.len() >= 2).then_some(nodes)
             });
-        // Only a real egress row is a second proxy hop; any other row sharing the Ray ID
-        // (e.g. a folded repeat aggregate) must not inflate the hop count.
-        let hop_count = if egress.is_some() {
+        // Only a real egress row is a second proxy hop; ordered hop_nodes reveals relay hops too.
+        let hop_count = if let Some(ref nodes) = hop_nodes {
+            nodes.len() as u32
+        } else if egress.is_some() {
             hop_count.max(2)
         } else {
             1
         };
-        let primary = hops.remove(0);
         logical.push(LogicalRequest {
             primary,
             hops: hop_count,
             entered_ms,
             egress,
+            hop_nodes,
         });
     }
     // Newest client entry first; requests that never reached egress still sort by ingress time.
@@ -5017,6 +5080,9 @@ fn build_logs_response_json(
         let mut val = serde_json::to_value(rec).unwrap_or_default();
         if let Some(o) = val.as_object_mut() {
             o.insert("hops".into(), serde_json::json!(l.hops));
+            if let Some(ref nodes) = l.hop_nodes {
+                o.insert("hop_nodes".into(), serde_json::json!(nodes));
+            }
             o.insert("ray_entered_ms".into(), serde_json::json!(l.entered_ms));
             if let Some(ref e) = l.egress {
                 o.insert("egress".into(), e.clone());
@@ -5102,6 +5168,7 @@ fn build_logs_response_json(
         "status_class_counts": status_class_counts,
         "log_protection": prot_totals,
         "node_log_stats": tel.log_stats,
+        "link_rtts": build_link_rtts_map(&tel.links),
         "available_nodes": available_nodes.into_iter().collect::<Vec<_>>(),
         "available_services": available_services.into_iter().collect::<Vec<_>>(),
         "available_hosts": available_hosts.into_iter().collect::<Vec<_>>(),

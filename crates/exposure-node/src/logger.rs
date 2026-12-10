@@ -96,6 +96,8 @@ pub struct AccessLogMeta<'a> {
     pub abuse_score: Option<u8>,
     pub block_reason: Option<&'a str>,
     pub client_country: Option<&'a str>,
+    pub proc_ms: Option<f64>,
+    pub hop_path: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1063,6 +1065,8 @@ impl NodeLogger {
                     abuse_score: meta.abuse_score,
                     block_reason: meta.block_reason.map(str::to_string),
                     repeat_count: 1,
+                    proc_ms: meta.proc_ms,
+                    hop_path: meta.hop_path.map(str::to_string),
                 };
                 rec.sanitize();
                 rec

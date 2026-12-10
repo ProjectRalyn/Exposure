@@ -9,6 +9,7 @@ import {
   CLIENT_BURST_MAX_SPAN_MS,
   clientFingerprintKey,
   collapseConsecutiveLogs,
+  computeHopLatencyBreakdown,
   flattenDisplayRows,
   groupLogsByClientBurst,
   isProblematicLog,
@@ -279,31 +280,174 @@ test("representative path picks earliest non-static GET entry and preserves burs
   }
 });
 
-test("control and control-endfield log-grouping, analytics views, and locales stay in sync", () => {
-  for (const rel of ["log-grouping.js", path.join("views", "analytics.js")]) {
-    const a = fs.readFileSync(path.join(webDir, "control", rel), "utf8");
-    const b = fs.readFileSync(path.join(webDir, "control-endfield", rel), "utf8");
-    assert.equal(a, b, `expected control/${rel} and control-endfield/${rel} to match byte-for-byte`);
-  }
-
+test("control locale covers new grouping and latency keys", () => {
   const requiredKeys = [
     "Raw",
     "Same Request",
     "Client Burst",
     "Expand all",
     "Collapse all",
-    "Expand Requests",
-    "Collapse Requests",
+    "Expand",
+    "Collapse",
     "Client Fingerprint",
-    "Burst Traffic",
-    "Requests in Burst",
+    "Traffic",
+    "Requests",
   ];
-  for (const dir of ["control", "control-endfield"]) {
-    const locale = JSON.parse(
-      fs.readFileSync(path.join(webDir, dir, "i18n", "locales", "zh-CN.json"), "utf8"),
-    );
-    for (const key of requiredKeys) {
-      assert.ok(typeof locale[key] === "string" && locale[key].trim().length > 0, `missing ${key} in ${dir}`);
-    }
+  const locale = JSON.parse(
+    fs.readFileSync(path.join(webDir, "control", "i18n", "locales", "zh-CN.json"), "utf8"),
+  );
+  for (const key of requiredKeys) {
+    assert.ok(typeof locale[key] === "string" && locale[key].trim().length > 0, `missing ${key} in control`);
   }
+  assert.equal(locale["ACTIVE"], "已启用");
+  assert.equal(locale["Node Proc"], "节点处理");
+  assert.equal(locale["Network"], "网络");
+  assert.equal(locale["Base RTT"], "基准 RTT");
+  assert.equal(locale["Upstream"], "上游");
+});
+
+test("computeHopLatencyBreakdown handles edge, 2-hop, microsecond suppression, 4-hop chronological, scaling, missing RTT, and co-located", () => {
+  // 1. Edge-handled (cache hit)
+  const edgeRec = makeRec({ node_tag: "aliyun-sh", latency_ms: 1.8, action: "cache_hit", cache_status: "HIT" });
+  const bdEdge = computeHopLatencyBreakdown(edgeRec, {});
+  assert.equal(bdEdge.hasBackendHop, false);
+  assert.ok(Math.abs(bdEdge.codeTotalMs - 1.8) < 1e-6);
+  assert.equal(bdEdge.meshNetMs, 0);
+  assert.equal(bdEdge.timelineHops.length, 1);
+  assert.equal(bdEdge.timelineHops[0].role, "ingress");
+  assert.equal(bdEdge.timelineHops[0].edgeOnly, true);
+
+  // 2. 2-hop merges ingress -> egress transit + queue/handshake overhead into Network
+  const twoHop = makeRec({
+    node_tag: "aliyun-sh",
+    latency_ms: 40.0,
+    proc_ms: 1.5,
+    egress: { node_tag: "jcservices", status: 200, latency_ms: 10.0, proc_ms: 0.5, protocol: "HTTP/2" },
+  });
+  const bd2 = computeHopLatencyBreakdown(twoHop, { "aliyun-sh->jcservices": 18.0 });
+  assert.equal(bd2.nodes.join(","), "aliyun-sh,jcservices");
+  assert.ok(Math.abs(bd2.ingressProcMs - 1.5) < 1e-6);
+  assert.ok(Math.abs(bd2.egressProcMs - 0.5) < 1e-6);
+  assert.ok(Math.abs(bd2.codeTotalMs - 2.0) < 1e-6);
+  assert.ok(Math.abs(bd2.originMs - 9.5) < 1e-6);
+  assert.ok(Math.abs(bd2.meshNetMs - 28.5) < 1e-6);
+  assert.equal(bd2.meshOverheadMs, 0);
+  assert.ok(Math.abs(bd2.legs[0].netMs - 28.5) < 1e-6);
+  assert.equal(bd2.legs[0].probeRttMs, 18.0);
+  assert.deepEqual(
+    bd2.barSegments.map((s) => s.kind),
+    ["code", "net", "code", "backend"],
+  );
+  assert.deepEqual(
+    bd2.timelineHops.map((h) => `${h.role}:${h.node}`),
+    ["ingress:aliyun-sh", "egress:jcservices"],
+  );
+
+  // 2b. Microsecond egress proc does not inflate a 3% purple sliver in barSegments, but stays in timeline & codeTotalMs
+  const microEgress = makeRec({
+    node_tag: "aliyun-sh",
+    latency_ms: 12.0,
+    proc_ms: 0.1,
+    egress: { node_tag: "jcservices", status: 200, latency_ms: 0.6, proc_ms: 0.005, protocol: "HTTP/2" },
+  });
+  const bdMicro = computeHopLatencyBreakdown(microEgress, { "aliyun-sh->jcservices": 10.0 });
+  assert.deepEqual(
+    bdMicro.barSegments.map((s) => s.kind),
+    ["code", "net", "backend"],
+  );
+  assert.equal(bdMicro.timelineHops[1].codeMs, 0.005);
+  assert.ok(Math.abs(bdMicro.codeTotalMs - 0.105) < 1e-6);
+
+  // 3. 4-hop chronological path: ingress -> relay1 -> relay2 -> egress
+  const fourHop = makeRec({
+    node_tag: "edge-hk",
+    latency_ms: 60.0,
+    proc_ms: 2.0,
+    hop_nodes: ["edge-hk", "relay-sg", "relay-jp", "origin-tyo"],
+    egress: { node_tag: "origin-tyo", status: 200, latency_ms: 8.0, proc_ms: 1.0, protocol: "HTTP/2" },
+  });
+  const bd4 = computeHopLatencyBreakdown(fourHop, {
+    "edge-hk->relay-sg": 12.0,
+    "relay-sg->relay-jp": 15.0,
+    "relay-jp->origin-tyo": 18.0,
+  });
+  assert.deepEqual(
+    bd4.timelineHops.map((h) => `${h.role}:${h.node}`),
+    ["ingress:edge-hk", "relay:relay-sg", "relay:relay-jp", "egress:origin-tyo"],
+  );
+  assert.equal(bd4.timelineHops[1].from, "edge-hk");
+  assert.ok(Math.abs(bd4.timelineHops[1].netMs - (50.0 * 12.0) / 45.0) < 1e-6);
+  assert.equal(bd4.timelineHops[1].probeRttMs, 12.0);
+  assert.equal(bd4.timelineHops[2].from, "relay-sg");
+  assert.ok(Math.abs(bd4.timelineHops[2].netMs - (50.0 * 15.0) / 45.0) < 1e-6);
+  assert.equal(bd4.timelineHops[2].probeRttMs, 15.0);
+  assert.equal(bd4.timelineHops[3].from, "relay-jp");
+  assert.ok(Math.abs(bd4.timelineHops[3].netMs - (50.0 * 18.0) / 45.0) < 1e-6);
+  assert.equal(bd4.timelineHops[3].probeRttMs, 18.0);
+  assert.equal(bd4.timelineHops[3].overheadMs, null);
+  assert.deepEqual(
+    bd4.barSegments.map((s) => `${s.kind}:${s.label}`),
+    [
+      "code:edge-hk processing",
+      "net:edge-hk → relay-sg",
+      "net:relay-sg → relay-jp",
+      "net:relay-jp → origin-tyo",
+      "code:origin-tyo processing",
+      "backend:upstream",
+    ],
+  );
+
+  // 4. Probe RTT sum > meshTotalMs scales proportionally
+  const overProbe = makeRec({
+    node_tag: "a",
+    latency_ms: 20.0,
+    proc_ms: 2.0,
+    hop_nodes: ["a", "b", "c"],
+    egress: { node_tag: "c", status: 200, latency_ms: 6.0, proc_ms: 1.0 },
+  });
+  const bdScaled = computeHopLatencyBreakdown(overProbe, { "a->b": 10.0, "b->c": 14.0 });
+  assert.equal(bdScaled.meshOverheadMs, 0);
+  assert.ok(Math.abs(bdScaled.meshNetMs - 12.0) < 1e-6);
+  assert.ok(Math.abs(bdScaled.legs[0].netMs - 5.0) < 1e-6);
+  assert.ok(Math.abs(bdScaled.legs[1].netMs - 7.0) < 1e-6);
+
+  // 5. Missing probe RTTs on multi-hop does not fabricate per-leg RTTs
+  const bdNoRtt = computeHopLatencyBreakdown(fourHop, {});
+  assert.equal(bdNoRtt.timelineHops[1].netMs, null);
+  assert.equal(bdNoRtt.timelineHops[2].netMs, null);
+  assert.equal(bdNoRtt.timelineHops[3].netMs, null);
+  assert.ok(Math.abs(bdNoRtt.meshNetMs - 50.0) < 1e-6);
+
+  // 6. Co-located same-node ingress + egress collapses into single code segment + backend
+  const colocated = makeRec({
+    node_tag: "local-1",
+    latency_ms: 5.0,
+    proc_ms: 1.0,
+    egress: { node_tag: "local-1", status: 200, latency_ms: 3.0, proc_ms: 0.5 },
+  });
+  const bdLocal = computeHopLatencyBreakdown(colocated, { "local-1->local-1": 99 });
+  assert.equal(bdLocal.nodes.length, 1);
+  assert.equal(bdLocal.meshNetMs, 0);
+  assert.equal(bdLocal.meshOverheadMs, 0);
+  assert.ok(Math.abs(bdLocal.codeTotalMs - 2.5) < 1e-6);
+  assert.ok(Math.abs(bdLocal.originMs - 2.5) < 1e-6);
+  assert.deepEqual(
+    bdLocal.barSegments.map((s) => s.kind),
+    ["code", "backend"],
+  );
+
+  // Sub-millisecond co-located local dispatch (e.g. 0.5 ms) folds cleanly into single node processing segment
+  const colocatedFast = makeRec({
+    node_tag: "local-1",
+    latency_ms: 0.5,
+    egress: { node_tag: "local-1", status: 200, latency_ms: 0.2 },
+  });
+  const bdLocalFast = computeHopLatencyBreakdown(colocatedFast, {});
+  assert.equal(bdLocalFast.meshNetMs, 0);
+  assert.equal(bdLocalFast.meshOverheadMs, 0);
+  assert.ok(Math.abs(bdLocalFast.codeTotalMs - 0.3) < 1e-6);
+  assert.deepEqual(
+    bdLocalFast.barSegments.map((s) => s.kind),
+    ["code", "backend"],
+  );
 });

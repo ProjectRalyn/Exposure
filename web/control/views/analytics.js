@@ -35,6 +35,7 @@ import {
 import {
   actionPillCls,
   collapseConsecutiveLogs,
+  computeHopLatencyBreakdown,
   flattenDisplayRows,
   groupLogsByClientBurst,
   isProblematicLog,
@@ -192,6 +193,7 @@ const LOG_TOP_PATHS_OPEN_KEY = "exposure_log_top_paths_open";
 const LOG_COLLAPSE_CONSECUTIVE_KEY = "exposure_log_collapse_consecutive";
 const LOG_GROUP_MODE_KEY = "exposure_log_group_mode";
 const LOG_GROUP_MODES = ["raw", "identical", "client"];
+const CARET_SVG = `<svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M5.2 3.1L12.1 8l-6.9 4.9z"/></svg>`;
 
 function readBoolPref(key, fallback) {
   try {
@@ -451,8 +453,14 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
           <div id="obs-fp-breakdown" class="dashboard-grid-3" style="margin-bottom:0;"></div>
         </div>
 
-        <details class="panel">
-          <summary class="panel-summary">Raw Minute Buckets</summary>
+        <details class="panel panel-collapsible">
+          <summary class="panel-summary">
+            <span class="panel-summary-lead">
+              <span class="panel-summary-caret">${CARET_SVG}</span>
+              <span>${esc(t("Raw Minute Buckets"))}</span>
+            </span>
+            <span class="panel-summary-toggle-lbl muted-sm"><span class="when-closed">${esc(t("Expand"))}</span><span class="when-open">${esc(t("Collapse"))}</span></span>
+          </summary>
           <div class="table-scroll" style="margin-top:12px;">
             <table class="table">
               <thead><tr><th>Time</th><th>Host</th><th>Role</th><th>Service</th><th>Req</th><th>UV</th><th>Err</th><th>429</th><th>PoW</th><th>Bytes</th><th>p50/p95/p99</th></tr></thead>
@@ -878,7 +886,10 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
 
   function formatLatency(ms) {
     const val = Number(ms) || 0;
-    return val >= 1000 ? `${(val / 1000).toFixed(2)} s` : `${val.toFixed(1)} ms`;
+    if (val >= 1000) return `${(val / 1000).toFixed(2)} s`;
+    if (val > 0 && val < 0.005) return "<0.01 ms";
+    if (val > 0 && val < 0.1) return `${val.toFixed(2)} ms`;
+    return `${val.toFixed(1)} ms`;
   }
 
   function formatBurstDuration(spanMs) {
@@ -962,6 +973,21 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
     showToast(t("Added WAF exemption for {path} on {svc} (deploy draft to apply)", { path: cleanPath, svc: r.service_tag }));
   }
 
+  function formatHopNetPart(h) {
+    if (h.netMs == null) return null;
+    const base = `${t("Network")} ${formatLatency(h.netMs)}`;
+    if (
+      h.probeKnown &&
+      h.probeRttMs != null &&
+      h.probeRttMs > 0 &&
+      h.netMs >= h.probeRttMs + 3 &&
+      h.netMs >= h.probeRttMs * 1.25
+    ) {
+      return `${base} (${t("Base RTT")} ${formatLatency(h.probeRttMs)})`;
+    }
+    return base;
+  }
+
   function renderLogInspector(r) {
     const pane = el("log-inspector-pane");
     if (!pane) return;
@@ -980,31 +1006,64 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
     const stCls = evilpot ? "warn" : st >= 500 ? "err" : st >= 400 ? "warn" : st >= 300 ? "info" : "ok";
     const actCls = actionPillCls(act, st);
     const tlTone = st >= 500 || actCls === "err" ? "err" : actCls === "warn" ? "warn" : "";
-    const hopChain = [r.node_tag, r.egress?.node_tag].filter(Boolean).join(" → ");
-    const hasTwoHops = m.isIngressHop && m.backendMs != null;
-    const isEgressOnly = !m.isIngressHop && m.backendMs != null;
-    const netPct = hasTwoHops
-      ? m.totalMs > 0
-        ? Math.max(4, Math.min(96, Math.round(((m.netMs ?? 0) / m.totalMs) * 100)))
-        : 50
-      : 100;
-    const backPct = hasTwoHops ? 100 - netPct : 100;
-    const latSegHtml = hasTwoHops
-      ? `<div class="log-latency-seg net" style="width:${netPct}%;"></div>
-         <div class="log-latency-seg backend ${st >= 500 ? "err" : ""}" style="width:${backPct}%;"></div>`
-      : isEgressOnly
-        ? `<div class="log-latency-seg backend ${st >= 500 ? "err" : ""}" style="width:100%;"></div>`
-        : `<div class="log-latency-seg net" style="width:100%;"></div>`;
-    const latLeftHtml = hasTwoHops
-      ? `<span class="log-latency-legend-item"><span class="log-latency-dot net"></span>${esc(t("Mesh / Edge"))} ${(m.netMs ?? 0).toFixed(1)} ms (${netPct}%)</span>`
-      : isEgressOnly
-        ? `<span class="muted-sm">${esc(t("Mesh / Edge"))} —</span>`
-        : `<span class="log-latency-legend-item"><span class="log-latency-dot net"></span>${esc(t("Mesh / Edge"))} ${m.totalMs.toFixed(1)} ms</span>`;
-    const latRightHtml = hasTwoHops
-      ? `<span class="log-latency-legend-item"><span class="log-latency-dot backend ${st >= 500 ? "err" : ""}"></span>${esc(t("Backend"))} ${m.backendMs.toFixed(1)} ms (${backPct}%)</span>`
-      : isEgressOnly
-        ? `<span class="log-latency-legend-item"><span class="log-latency-dot backend ${st >= 500 ? "err" : ""}"></span>${esc(t("Backend"))} ${m.backendMs.toFixed(1)} ms</span>`
-        : `<span>${esc(t("Edge handled"))}</span>`;
+    const bd = computeHopLatencyBreakdown(r, logData?.link_rtts, store.liveLinks);
+    const barTotal = bd.barSegments.reduce((acc, s) => acc + s.ms, 0) || 1;
+    const latSegHtml = bd.barSegments
+      .map((seg) => {
+        const pct = Math.max(3, (seg.ms / barTotal) * 100);
+        const errCls = seg.kind === "backend" && st >= 500 ? " err" : "";
+        return `<div class="log-latency-seg ${seg.kind}${errCls}" style="flex:${pct.toFixed(2)} 1 0;" title="${esc(seg.label)}: ${esc(formatLatency(seg.ms))}"></div>`;
+      })
+      .join("");
+    const legendItems = [];
+    if (bd.codeTotalMs != null) {
+      legendItems.push(`<span class="log-latency-legend-item"><span class="log-latency-dot code"></span>${esc(t("Node Proc"))} ${esc(formatLatency(bd.codeTotalMs))}</span>`);
+    }
+    if (bd.meshNetMs > 0.005) {
+      legendItems.push(`<span class="log-latency-legend-item"><span class="log-latency-dot net"></span>${esc(t("Network"))} ${esc(formatLatency(bd.meshNetMs))}</span>`);
+    }
+    if (bd.originMs != null) {
+      legendItems.push(`<span class="log-latency-legend-item"><span class="log-latency-dot backend ${st >= 500 ? "err" : ""}"></span>${esc(t("Upstream"))} ${esc(formatLatency(bd.originMs))}</span>`);
+    }
+    if (!bd.hasBackendHop && bd.isIngressHop) {
+      legendItems.push(`<span class="muted-sm">${esc(t("Edge handled"))}</span>`);
+    }
+    const hopsHtml = bd.timelineHops
+      .map((h) => {
+        if (h.role === "ingress") {
+          const parts = [];
+          if (h.codeMs != null) parts.push(`${t("Node Proc")} ${formatLatency(h.codeMs)}`);
+          if (h.edgeOnly) parts.push(t("Edge handled"));
+          return `
+            <div class="log-tl-node">
+              <div class="log-tl-title">${esc(h.node)} <span class="pill">ingress</span>${h.edgeOnly && r.service_tag ? ` · ${esc(r.service_tag)}` : ""}</div>
+              ${parts.length ? `<div class="log-tl-meta">${esc(parts.join(" · "))}</div>` : ""}
+            </div>`;
+        }
+        if (h.role === "relay") {
+          const parts = [];
+          if (h.from) parts.push(`← ${h.from}`);
+          const netText = formatHopNetPart(h);
+          if (netText) parts.push(netText);
+          return `
+            <div class="log-tl-node">
+              <div class="log-tl-title">${esc(h.node)} <span class="pill">relay</span></div>
+              ${parts.length ? `<div class="log-tl-meta">${esc(parts.join(" · "))}</div>` : ""}
+            </div>`;
+        }
+        const parts = [];
+        if (h.from) parts.push(`← ${h.from}`);
+        const netText = formatHopNetPart(h);
+        if (netText) parts.push(netText);
+        if (h.codeMs != null) parts.push(`${t("Node Proc")} ${formatLatency(h.codeMs)}`);
+        if (h.originMs != null) parts.push(`${t("Upstream")} ${formatLatency(h.originMs)}`);
+        return `
+          <div class="log-tl-node">
+            <div class="log-tl-title">${esc(h.node)} <span class="pill">egress</span>${r.service_tag ? ` · ${esc(r.service_tag)}` : ""}</div>
+            ${parts.length ? `<div class="log-tl-meta">${esc(parts.join(" · "))}</div>` : ""}
+          </div>`;
+      })
+      .join("");
     const reasonText =
       r.error ||
       r.block_reason ||
@@ -1040,14 +1099,13 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
           <div>
             <div style="display:flex;justify-content:space-between;align-items:center;" class="log-insp-lbl">
               <span>${esc(t("Latency Breakdown"))}</span>
-              <span class="mono">${m.totalMs.toFixed(1)} ms · ${formatBytes(m.bytesIn)} / ${formatBytes(m.bytesOut)}</span>
+              <span class="mono">${esc(formatLatency(m.totalMs))} · ${formatBytes(m.bytesIn)} / ${formatBytes(m.bytesOut)}</span>
             </div>
             <div class="log-latency-bar">
               ${latSegHtml}
             </div>
             <div class="log-latency-legend">
-              ${latLeftHtml}
-              ${latRightHtml}
+              ${legendItems.join("")}
             </div>
           </div>
 
@@ -1056,27 +1114,20 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
               <div class="log-tl-title">${esc(t("Client Ingress"))} · ${esc(r.raw_ip || "-")} ${r.client_country ? `<span class="pill info">${esc(r.client_country)}</span>` : ""}</div>
               <div class="log-tl-meta">HMAC ${esc((r.ip_hmac || "-").slice(0, 16))}${r.tls_ja3 ? ` · JA3 ${esc(r.tls_ja3)}` : ""}</div>
             </div>
-            <div class="log-tl-node">
-              <div class="log-tl-title">${esc(t("Mesh Route"))} · ${esc(r.service_tag || "-")}</div>
-              <div class="log-tl-meta">${esc(hopChain || r.node_tag || "-")} (${esc(r.role || "-")}${Number(r.hops) > 1 ? ` · ${Number(r.hops)}h` : ""})</div>
-            </div>
+            ${hopsHtml}
             <div class="log-tl-node ${tlTone}">
               <div class="log-tl-title">${esc(t("Verdict"))} · ${esc(act)}${r.abuse_score != null ? ` · Abuse ${Number(r.abuse_score)}/100` : ""}</div>
-              ${
-                reasonText
-                  ? `<div class="${st >= 500 ? "log-tl-err" : "log-tl-warn"}">${esc(reasonText)}</div>`
-                  : `<div class="log-tl-meta">${esc(t("Completed normally"))}</div>`
-              }
+              ${reasonText ? `<div class="${st >= 500 ? "log-tl-err" : "log-tl-warn"}">${esc(reasonText)}</div>` : ""}
             </div>
           </div>
         </div>
 
         <div class="log-insp-actions">
-          ${m.ipKey ? `<button type="button" id="insp-log-ip" class="btn sm ghost">${esc(t("Filter this IP"))}</button>` : ""}
-          ${r.path ? `<button type="button" id="insp-log-path" class="btn sm ghost">${esc(t("Filter this Path"))}</button>` : ""}
-          ${m.ipKey ? `<button type="button" id="insp-log-fp" class="btn sm ghost">${esc(t("Inspect Visitor & Fingerprints →"))}</button>` : ""}
-          ${r.service_tag && r.path && store.spec?.services?.[r.service_tag] ? `<button type="button" id="insp-log-exempt" class="btn sm accent-outline">${esc(t("Exempt Path in WAF"))}</button>` : ""}
-          <button type="button" id="insp-log-drawer" class="btn sm" style="margin-left:auto;">${esc(t("Full Details"))}</button>
+          ${m.ipKey ? `<button type="button" id="insp-log-ip" class="btn sm ghost">${esc(t("Filter IP"))}</button>` : ""}
+          ${r.path ? `<button type="button" id="insp-log-path" class="btn sm ghost">${esc(t("Filter Path"))}</button>` : ""}
+          ${m.ipKey ? `<button type="button" id="insp-log-fp" class="btn sm ghost">${esc(t("Visitor →"))}</button>` : ""}
+          ${r.service_tag && r.path && store.spec?.services?.[r.service_tag] ? `<button type="button" id="insp-log-exempt" class="btn sm accent-outline">${esc(t("Exempt WAF"))}</button>` : ""}
+          <button type="button" id="insp-log-drawer" class="btn sm" style="margin-left:auto;">${esc(t("Details"))}</button>
         </div>
       </div>`;
 
@@ -1160,7 +1211,7 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
               ${statusPillsHtml}
               ${burst.cacheHits > 0 ? `<span class="pill info">${burst.cacheHits} HIT</span>` : ""}
             </div>
-            <div class="log-insp-sub">${esc(timeRangeLabel)} (${esc(durLabel)}) · ${burst.distinctRows} ${esc(t("distinct"))}</div>
+            <div class="log-insp-sub">${esc(timeRangeLabel)} · ${esc(durLabel)}</div>
           </div>
           <div class="btn-row" style="flex-shrink:0;">
             ${banIp ? `<button type="button" id="insp-burst-ban" class="btn sm danger">${esc(reportReady ? t("Ban + Report IP…") : t("Ban IP…"))}</button>` : ""}
@@ -1184,12 +1235,12 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
 
           <div>
             <div style="display:flex;justify-content:space-between;align-items:center;" class="log-insp-lbl">
-              <span>${esc(t("Burst Traffic"))}</span>
+              <span>${esc(t("Traffic"))}</span>
               <span class="mono">${formatBytes(burst.bytesIn)} / ${formatBytes(burst.bytesOut)}</span>
             </div>
             <div class="log-timeline">
               <div class="log-tl-node">
-                <div class="log-tl-title">${esc(t("{count} requests across {paths} distinct paths", { count: burst.totalRequests, paths: burst.distinctRows }))}</div>
+                <div class="log-tl-title">${esc(t("{count} req · {paths} paths", { count: burst.totalRequests, paths: burst.distinctRows }))}</div>
                 <div class="log-tl-meta">${esc(t("avg {avg} · max {max}", { avg: formatLatency(burst.avgLatencyMs), max: formatLatency(burst.maxLatencyMs) }))}</div>
               </div>
               <div class="log-tl-node">
@@ -1200,25 +1251,22 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
           </div>
 
           <div>
-            <div style="display:flex;justify-content:space-between;align-items:center;" class="log-insp-lbl">
-              <span>${esc(t("Requests in Burst"))} (${burst.children.length})</span>
-              <span class="muted-sm">${esc(t("Click any item to expand and inspect lifecycle"))}</span>
-            </div>
+            <div class="log-insp-lbl">${esc(t("Requests"))} (${burst.children.length})</div>
             <div class="log-burst-ep-list">
               ${epListHtml}
             </div>
             ${
               burst.children.length > shownChildren.length
-                ? `<div class="muted-sm" style="margin-top:6px;">${esc(t("Showing first {shown} of {total} requests — expand row in table to view all", { shown: shownChildren.length, total: burst.children.length }))}</div>`
+                ? `<div class="muted-sm" style="margin-top:6px;">${esc(t("Showing {shown} / {total}", { shown: shownChildren.length, total: burst.children.length }))}</div>`
                 : ""
             }
           </div>
         </div>
 
         <div class="log-insp-actions">
-          <button type="button" id="insp-burst-toggle" class="btn sm">${esc(isExpanded ? t("Collapse Requests") : t("Expand Requests"))}</button>
-          ${ipKey ? `<button type="button" id="insp-burst-ip" class="btn sm ghost">${esc(t("Filter this IP"))}</button>` : ""}
-          ${ipKey ? `<button type="button" id="insp-burst-fp" class="btn sm ghost">${esc(t("Inspect Visitor & Fingerprints →"))}</button>` : ""}
+          <button type="button" id="insp-burst-toggle" class="btn sm">${esc(isExpanded ? t("Collapse") : t("Expand"))}</button>
+          ${ipKey ? `<button type="button" id="insp-burst-ip" class="btn sm ghost">${esc(t("Filter IP"))}</button>` : ""}
+          ${ipKey ? `<button type="button" id="insp-burst-fp" class="btn sm ghost">${esc(t("Visitor →"))}</button>` : ""}
         </div>
       </div>`;
 
@@ -1265,7 +1313,21 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
 
   function openAccessLogDrawer(r) {
     const m = computeLogMetrics(r);
-    const { collapsedRows, totalRepeats, timeRangeLabel, netMs, backendMs, ipKey, banIp, reportReady } = m;
+    const bd = computeHopLatencyBreakdown(r, logData?.link_rtts, store.liveLinks);
+    const { collapsedRows, totalRepeats, timeRangeLabel, ipKey, banIp, reportReady } = m;
+    const routeChain = bd.nodes.join(" → ") || r.node_tag || "-";
+    const drawerHopLines = bd.timelineHops
+      .map((h) => {
+        const parts = [];
+        if (h.from) parts.push(`← ${h.from}`);
+        const netText = formatHopNetPart(h);
+        if (netText) parts.push(netText);
+        if (h.codeMs != null) parts.push(`${t("Node Proc")} ${formatLatency(h.codeMs)}`);
+        if (h.originMs != null) parts.push(`${t("Upstream")} ${formatLatency(h.originMs)}`);
+        if (h.edgeOnly) parts.push(t("Edge handled"));
+        return `<div><strong>${esc(h.node)}</strong> (${esc(h.role)})${parts.length ? ` · <span class="muted-sm">${esc(parts.join(" · "))}</span>` : ""}</div>`;
+      })
+      .join("");
 
     const drawer = openDrawer({
       title: `${r.method || "HTTP"} ${r.path || "/"} (${r.status || 0})`,
@@ -1285,16 +1347,8 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
           <div class="fp-kv"><div class="fp-kv-lbl">Host · Scheme · Proto</div><div class="fp-kv-val"><strong>${esc(r.host || "-")}</strong><br/><span class="muted-sm">${esc(r.scheme || "-")} · ${esc(r.protocol || "-")}</span></div></div>
           <div class="fp-kv"><div class="fp-kv-lbl">Path &amp; Query (Redacted)</div><div class="fp-kv-val" style="word-break:break-all;"><code>${esc(r.path || "/")}</code>${r.query ? `<br/><span class="muted-sm">?${esc(r.query)}</span>` : ""}</div></div>
           <div class="fp-kv"><div class="fp-kv-lbl">Client IP / Geo / HMAC</div><div class="fp-kv-val">${esc(r.raw_ip || "-")} ${r.client_country ? `<span class="pill info">${esc(r.client_country)}</span>` : ""}<br/><code>${esc(r.ip_hmac || "-")}</code></div></div>
-          <div class="fp-kv"><div class="fp-kv-lbl">Node · Service · Perf</div><div class="fp-kv-val">${esc(r.node_tag)} (${esc(r.role)}) → <code>${esc(r.service_tag)}</code><br/><span class="muted-sm">${(Number(r.latency_ms) || 0).toFixed(2)} ms · in ${formatBytes(r.bytes_in || 0)} · out ${formatBytes(r.bytes_out || 0)}</span></div></div>
-          ${
-            r.egress
-              ? `<div class="fp-kv"><div class="fp-kv-lbl">${esc(t("Latency Breakdown"))}</div><div class="fp-kv-val">
-                  ${esc(t("On Exposure network"))} · <strong>${(netMs ?? 0).toFixed(2)} ms</strong> <span class="muted-sm">(${esc(r.node_tag)} → ${esc(r.egress.node_tag || "-")})</span><br/>
-                  <span class="muted-sm">${esc(t("Backend service"))} · <strong>${(backendMs ?? 0).toFixed(2)} ms</strong> · ${esc(r.egress.protocol || "-")} · status ${esc(r.egress.status ?? "-")}</span><br/>
-                  <span class="muted-sm">${esc(t("Total"))} · ${(Number(r.latency_ms) || 0).toFixed(2)} ms</span>
-                </div></div>`
-              : `<div class="fp-kv"><div class="fp-kv-lbl">${esc(t("Latency Breakdown"))}</div><div class="fp-kv-val">${esc(t("Handled at the edge (no backend hop)"))} · <strong>${(Number(r.latency_ms) || 0).toFixed(2)} ms</strong></div></div>`
-          }
+          <div class="fp-kv"><div class="fp-kv-lbl">Node · Service · Perf</div><div class="fp-kv-val">${esc(routeChain)} → <code>${esc(r.service_tag)}</code><br/><span class="muted-sm">${(Number(r.latency_ms) || 0).toFixed(2)} ms · in ${formatBytes(r.bytes_in || 0)} · out ${formatBytes(r.bytes_out || 0)}</span></div></div>
+          <div class="fp-kv"><div class="fp-kv-lbl">${esc(t("Latency Breakdown"))}</div><div class="fp-kv-val">${drawerHopLines}<div class="muted-sm" style="margin-top:2px;">${esc(t("Total"))} · ${(Number(r.latency_ms) || 0).toFixed(2)} ms</div></div></div>
         </div>
         <div><strong>Referer:</strong> <code>${esc(r.referer || "-")}</code></div>
         <div class="fp-ua-box">${esc(r.user_agent || "(empty User-Agent)")}</div>
@@ -1422,13 +1476,17 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
             </details>
           </div>
 
-          <details id="log-top-paths-panel" class="panel hidden"${logTopPathsOpen ? " open" : ""}>
-            <summary class="panel-summary" style="display:flex;align-items:center;justify-content:space-between;gap:10px;cursor:pointer;">
-              <span style="display:inline-flex;align-items:center;gap:8px;">
+          <details id="log-top-paths-panel" class="panel panel-collapsible hidden"${logTopPathsOpen ? " open" : ""}>
+            <summary class="panel-summary">
+              <span class="panel-summary-lead">
+                <span class="panel-summary-caret">${CARET_SVG}</span>
                 <strong>${esc(t("Top Requested URLs / Paths"))}</strong>
                 <span id="log-top-paths-cnt" class="pill">0</span>
               </span>
-              <span class="muted-sm">${esc(t("Click a path to filter"))}</span>
+              <span class="panel-summary-meta">
+                <span class="muted-sm panel-summary-open-only">${esc(t("Click a path to filter"))}</span>
+                <span class="panel-summary-toggle-lbl muted-sm"><span class="when-closed">${esc(t("Expand"))}</span><span class="when-open">${esc(t("Collapse"))}</span></span>
+              </span>
             </summary>
             <div class="table-scroll" style="margin-top:10px;">
               <table class="table">
@@ -1458,10 +1516,10 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
                   <table class="table">
                     <thead>
                       <tr>
-                        <th style="width:86px;">${esc(t("Time"))}</th>
-                        <th style="width:136px;">${esc(t("Status"))}</th>
+                        <th style="width:128px;">${esc(t("Time"))}</th>
+                        <th style="width:156px;">${esc(t("Status"))}</th>
                         <th>${esc(t("Host & Request"))}</th>
-                        <th style="width:120px;text-align:right;">${esc(t("Latency / Verdict"))}</th>
+                        <th style="width:118px;text-align:right;">${esc(t("Latency / Verdict"))}</th>
                       </tr>
                     </thead>
                     <tbody id="log-items-tbody"></tbody>
@@ -1601,7 +1659,6 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
 
     const topPathsPanel = el("log-top-paths-panel");
     patchClass(topPathsPanel, "hidden", !topPaths.length);
-    if (topPathsPanel && topPathsPanel.open !== logTopPathsOpen) topPathsPanel.open = logTopPathsOpen;
     patchText(el("log-top-paths-cnt"), String(topPaths.length));
     if (topPaths.length) {
       reconcileList(el("log-top-paths-tbody"), topPaths, {
@@ -1729,13 +1786,13 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
           tr.innerHTML = `
             <td data-lg-t-td style="white-space:nowrap;">
               <div class="log-group-time-row">
-                <span class="log-group-caret" aria-hidden="true">&#9656;</span>
+                <span class="log-group-caret" aria-hidden="true">${CARET_SVG}</span>
                 <span class="mono" data-lg-t></span>
               </div>
-              <div class="muted-sm" data-lg-t-sub></div>
+              <div class="muted-sm log-time-sub" data-lg-t-sub></div>
             </td>
             <td style="white-space:nowrap;">
-              <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;" data-lg-st-row></div>
+              <div style="display:flex;align-items:center;gap:4px;flex-wrap:nowrap;" data-lg-st-row></div>
             </td>
             <td style="max-width:360px;">
               <div class="log-endpoint-path">
@@ -1819,7 +1876,7 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
           patchText(tr.querySelector("[data-lg-t]"), formatTimeOnly(lastSec));
           patchText(
             tr.querySelector("[data-lg-t-sub]"),
-            firstSec !== lastSec ? `← ${formatTimeOnly(firstSec)} (${durStr})` : durStr
+            firstSec !== lastSec ? `← ${formatTimeOnly(firstSec)}` : durStr
           );
 
           const has2xx = b.statusClasses.some((s) => s.label === "2xx");
@@ -1923,7 +1980,10 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
         patchClass(repEl, "hidden", m.totalRepeats <= 1);
         if (m.totalRepeats > 1) patchText(repEl, `×${m.totalRepeats}`);
 
-        const routeShort = [r.node_tag, r.egress?.node_tag].filter(Boolean).join(" → ");
+        const routeShort =
+          Array.isArray(r.hop_nodes) && r.hop_nodes.length >= 2
+            ? r.hop_nodes.join(" → ")
+            : [r.node_tag, r.egress?.node_tag].filter(Boolean).join(" → ");
         const ingressInfo = `${r.host || "-"}${routeShort ? ` · ${routeShort}` : ""}`;
         const visitorIp = r.raw_ip || "";
         const geoBadge = r.client_country ? `<span class="pill info">${esc(r.client_country)}</span>` : "";

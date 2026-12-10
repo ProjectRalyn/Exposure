@@ -275,6 +275,8 @@ pub(crate) struct OwnedAccessLogMeta {
     pub(crate) abuse_score: Option<u8>,
     pub(crate) block_reason: Option<String>,
     pub(crate) client_country: Option<String>,
+    pub(crate) proc_ms: Option<f64>,
+    pub(crate) hop_path: Option<Arc<str>>,
 }
 
 impl OwnedAccessLogMeta {
@@ -298,6 +300,8 @@ impl OwnedAccessLogMeta {
             abuse_score: m.abuse_score,
             block_reason: m.block_reason.map(str::to_string),
             client_country: m.client_country.map(str::to_string),
+            proc_ms: m.proc_ms,
+            hop_path: m.hop_path.map(Arc::from),
         }
     }
 
@@ -321,6 +325,8 @@ impl OwnedAccessLogMeta {
             abuse_score: self.abuse_score,
             block_reason: self.block_reason.as_deref(),
             client_country: self.client_country.as_deref(),
+            proc_ms: self.proc_ms,
+            hop_path: self.hop_path.as_deref(),
         }
     }
 }
@@ -1210,6 +1216,8 @@ impl EgressHandler {
             return self.proxy_raw_tcp_stream(stream, &svc, &header).await;
         }
 
+        let hop_path_arc: Option<Arc<str>> =
+            (header.visited.len() >= 2).then(|| Arc::from(header.visited.join(",")));
         let this = Arc::clone(self);
         let svc_arc = Arc::new(svc);
         let hdr_arc = Arc::new(header);
@@ -1220,10 +1228,11 @@ impl EgressHandler {
             let svc2 = Arc::clone(&svc_arc);
             let hdr2 = Arc::clone(&hdr_arc);
             let tpl2 = Arc::clone(&tpl_arc);
+            let hop_path2 = hop_path_arc.clone();
             async move {
                 Ok::<_, hyper::Error>(
                     this2
-                        .proxy_http_request(req.map(|b| b.boxed()), &svc2, &hdr2, tpl2.as_deref())
+                        .proxy_http_request(req.map(|b| b.boxed()), &svc2, &hdr2, tpl2.as_deref(), hop_path2)
                         .await,
                 )
             }
@@ -1307,7 +1316,7 @@ impl EgressHandler {
             }
         }
         Ok(self
-            .proxy_http_request(req, &svc, header, error_html_tpl.as_deref())
+            .proxy_http_request(req, &svc, header, error_html_tpl.as_deref(), None)
             .await)
     }
 
@@ -1317,6 +1326,7 @@ impl EgressHandler {
         svc: &EgressServiceConfig,
         hdr: &ServiceStreamHeader,
         error_html_tpl: Option<&str>,
+        hop_path: Option<Arc<str>>,
     ) -> Response<ProxyBody> {
         let start = Instant::now();
         let ray_id = req
@@ -1414,6 +1424,8 @@ impl EgressHandler {
 
         if !self.is_local_backend_healthy(&hdr.service_tag) {
             let msg = "backend unhealthy";
+            let mut unhealthy_meta = make_meta("upstream_error", proto_hint);
+            unhealthy_meta.hop_path = hop_path.as_deref();
             self.logger
                 .record_access_log(
                     "egress",
@@ -1431,7 +1443,7 @@ impl EgressHandler {
                     None,
                     None,
                     false,
-                    make_meta("upstream_error", proto_hint),
+                    unhealthy_meta,
                 )
                 .await;
             return self.build_error_response(
@@ -1446,6 +1458,7 @@ impl EgressHandler {
             );
         }
 
+        let upstream_start = Instant::now();
         #[cfg(feature = "bench-timing")]
         let bench_trace = req.headers().contains_key(exposure_core::bench_timing::BENCH_TRACE_HEADER);
         #[cfg(feature = "bench-timing")]
@@ -1725,11 +1738,14 @@ impl EgressHandler {
 
         drop(h2_dial_guard);
 
+        let upstream_elapsed_us = upstream_start.elapsed().as_micros().min(u32::MAX as u128) as u32;
+        let total_elapsed_us = start.elapsed().as_micros().min(u32::MAX as u128) as u32;
+        let elapsed_ms = (total_elapsed_us as f64) / 1000.0;
+        let egress_proc_ms = Some((total_elapsed_us.saturating_sub(upstream_elapsed_us) as f64) / 1000.0);
         #[cfg(feature = "bench-timing")]
         let bench_up_us: u32 = if bench_trace {
             bench_up_start.elapsed().as_micros().min(u32::MAX as u128) as u32
         } else { 0 };
-        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
         match resp_res {
             Ok(mut resp) => {
                 #[cfg(feature = "bench-timing")]
@@ -1765,7 +1781,7 @@ impl EgressHandler {
                 } else {
                     (resp, None)
                 };
-                let meta = OwnedAccessLogMeta::from_meta(make_meta(
+                let mut meta = OwnedAccessLogMeta::from_meta(make_meta(
                     if status >= 500 {
                         "upstream_error"
                     } else {
@@ -1773,6 +1789,8 @@ impl EgressHandler {
                     },
                     upstream_proto,
                 ));
+                meta.proc_ms = egress_proc_ms;
+                meta.hop_path = hop_path;
                 let (resp_parts, resp_body) = final_resp.into_parts();
                 let logged_body = LoggedResponseBody::wrap(
                     resp_body,
@@ -1805,6 +1823,9 @@ impl EgressHandler {
                     warn!(service = %hdr.service_tag, backend = %svc.backend, error = %err_msg, suppressed, "egress request failed");
                 }
                 self.logger.emit_alert("error", err_msg.clone()).await;
+                let mut err_meta = make_meta("upstream_error", upstream_proto);
+                err_meta.proc_ms = egress_proc_ms;
+                err_meta.hop_path = hop_path.as_deref();
                 self.logger
                     .record_access_log(
                         "egress",
@@ -1822,7 +1843,7 @@ impl EgressHandler {
                         None,
                         None,
                         false,
-                        make_meta("upstream_error", upstream_proto),
+                        err_meta,
                     )
                     .await;
                 let (title, detail) = status_title_and_detail(err_status);

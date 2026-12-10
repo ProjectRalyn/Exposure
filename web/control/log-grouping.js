@@ -78,6 +78,7 @@ export function consecutiveLogKey(r) {
     r.node_tag || "",
     r.role || "",
     r.egress?.node_tag || "",
+    Array.isArray(r.hop_nodes) ? r.hop_nodes.join(",") : (r.hop_path || ""),
   ].join("\u001f");
 }
 
@@ -493,4 +494,285 @@ export function flattenDisplayRows(entries, expandedBurstKeys) {
     }
   }
   return flat;
+}
+
+function lookupLinkProbeRtt(a, b, linkRtts, liveLinks) {
+  if (!a || !b || a === b) return null;
+  if (linkRtts && typeof linkRtts === "object") {
+    const fwd = linkRtts[`${a}->${b}`];
+    if (fwd != null && Number.isFinite(Number(fwd)) && Number(fwd) >= 0) return Number(fwd);
+    const rev = linkRtts[`${b}->${a}`];
+    if (rev != null && Number.isFinite(Number(rev)) && Number(rev) >= 0) return Number(rev);
+  }
+  if (Array.isArray(liveLinks)) {
+    let best = null;
+    for (const l of liveLinks) {
+      if (!l || l.rtt_ms == null) continue;
+      const match =
+        (l.node_tag === a && l.peer_tag === b) || (l.node_tag === b && l.peer_tag === a);
+      if (!match) continue;
+      const v = Number(l.rtt_ms);
+      if (Number.isFinite(v) && v >= 0 && (best == null || v < best)) {
+        best = v;
+      }
+    }
+    if (best != null) return best;
+  }
+  return null;
+}
+
+function extractOrderedHopNodes(r) {
+  if (Array.isArray(r?.hop_nodes) && r.hop_nodes.length >= 2) {
+    const cleaned = r.hop_nodes.map((s) => String(s || "").trim()).filter(Boolean);
+    if (cleaned.length >= 2) return cleaned;
+  }
+  if (typeof r?.hop_path === "string" && r.hop_path.trim()) {
+    const cleaned = r.hop_path
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (cleaned.length >= 2) return cleaned;
+  }
+  const ing = String(r?.node_tag || "").trim();
+  const egr = String(r?.egress?.node_tag || "").trim();
+  if (ing && egr) return ing === egr ? [ing] : [ing, egr];
+  return [ing || egr].filter(Boolean);
+}
+
+/**
+ * Splits request latency into chronological per-hop segments separating local node
+ * code execution (`proc_ms`), physical link RTTs (`link_rtts`), mesh queuing/handshake
+ * overhead, and origin backend processing.
+ */
+export function computeHopLatencyBreakdown(r, linkRtts = {}, liveLinks = []) {
+  const collapsedRows = Number(r?.collapsed_rows ?? r?._collapsedRows) || 1;
+  const totalRepeats = Number(r?._totalRepeats ?? r?.repeat_count) || 1;
+  const totalMs = Math.max(
+    0,
+    r?._latSum != null && collapsedRows > 1
+      ? r._latSum / Math.max(1, totalRepeats)
+      : Number(r?.latency_ms) || 0,
+  );
+  const role = String(r?.role || "").toLowerCase();
+  const isIngressHop = role === "" || role === "ingress";
+  const hasBackendHop = isIngressHop && r?.egress != null && r.egress.latency_ms != null;
+  const nodes = extractOrderedHopNodes(r);
+
+  let ingressProcMs = null;
+  let egressProcMs = null;
+  let originMs = null;
+  let meshTotalMs = 0;
+  let meshNetMs = 0;
+  let meshOverheadMs = 0;
+  let codeTotalMs = null;
+  const legs = [];
+
+  if (hasBackendHop) {
+    const egressTotalMs = Math.max(0, Number(r.egress.latency_ms) || 0);
+    if (r?.proc_ms != null && Number.isFinite(Number(r.proc_ms))) {
+      ingressProcMs = Math.max(
+        0,
+        Math.min(Number(r.proc_ms), Math.max(0, totalMs - egressTotalMs)),
+      );
+    }
+    if (r.egress.proc_ms != null && Number.isFinite(Number(r.egress.proc_ms))) {
+      egressProcMs = Math.max(0, Math.min(Number(r.egress.proc_ms), egressTotalMs));
+    }
+    originMs = egressProcMs != null ? Math.max(0, egressTotalMs - egressProcMs) : egressTotalMs;
+    meshTotalMs = Math.max(0, totalMs - egressTotalMs - (ingressProcMs ?? 0));
+
+    for (let i = 0; i < nodes.length - 1; i += 1) {
+      legs.push({
+        from: nodes[i],
+        to: nodes[i + 1],
+        probeRttMs: lookupLinkProbeRtt(nodes[i], nodes[i + 1], linkRtts, liveLinks),
+        netMs: null,
+        probeKnown: false,
+      });
+    }
+
+    meshOverheadMs = 0;
+    if (legs.length === 0) {
+      meshNetMs = 0;
+      ingressProcMs = (ingressProcMs ?? 0) + meshTotalMs;
+    } else if (legs.length === 1) {
+      legs[0].netMs = meshTotalMs;
+      legs[0].probeKnown = legs[0].probeRttMs != null && Number.isFinite(legs[0].probeRttMs);
+      meshNetMs = meshTotalMs;
+    } else {
+      const knownLegs = legs.filter((l) => l.probeRttMs != null && Number.isFinite(l.probeRttMs));
+      const unknownLegs = legs.filter((l) => l.probeRttMs == null || !Number.isFinite(l.probeRttMs));
+      meshNetMs = meshTotalMs;
+
+      if (knownLegs.length === legs.length) {
+        const sumProbe = knownLegs.reduce((acc, l) => acc + l.probeRttMs, 0);
+        if (sumProbe > 0) {
+          for (const l of legs) {
+            l.netMs = meshTotalMs * (l.probeRttMs / sumProbe);
+            l.probeKnown = true;
+          }
+        } else {
+          const perLeg = meshTotalMs / legs.length;
+          for (const l of legs) {
+            l.netMs = perLeg;
+            l.probeKnown = true;
+          }
+        }
+      } else if (knownLegs.length > 0) {
+        const sumKnown = knownLegs.reduce((acc, l) => acc + l.probeRttMs, 0);
+        const scale = sumKnown > meshTotalMs && sumKnown > 0 ? meshTotalMs / sumKnown : 1;
+        let used = 0;
+        for (const l of knownLegs) {
+          l.netMs = l.probeRttMs * scale;
+          l.probeKnown = true;
+          used += l.netMs;
+        }
+        const rem = Math.max(0, meshTotalMs - used);
+        const perUnknown = rem / unknownLegs.length;
+        for (const l of unknownLegs) {
+          l.netMs = perUnknown;
+          l.probeKnown = false;
+        }
+      }
+    }
+
+    if (ingressProcMs != null || egressProcMs != null) {
+      codeTotalMs = (ingressProcMs ?? 0) + (egressProcMs ?? 0);
+    }
+  } else if (!isIngressHop) {
+    if (r?.proc_ms != null && Number.isFinite(Number(r.proc_ms))) {
+      egressProcMs = Math.max(0, Math.min(Number(r.proc_ms), totalMs));
+    }
+    originMs = egressProcMs != null ? Math.max(0, totalMs - egressProcMs) : totalMs;
+    codeTotalMs = egressProcMs;
+  } else {
+    if (r?.proc_ms != null && Number.isFinite(Number(r.proc_ms))) {
+      ingressProcMs = Math.max(0, Math.min(Number(r.proc_ms), totalMs));
+    } else {
+      ingressProcMs = totalMs;
+    }
+    codeTotalMs = ingressProcMs;
+  }
+
+  const barSegments = [];
+  const pushSeg = (kind, ms, label) => {
+    if (ms == null || !Number.isFinite(ms) || ms <= 0.001) return;
+    const prev = barSegments[barSegments.length - 1];
+    if (prev && kind !== "net" && prev.kind === kind) {
+      prev.ms += ms;
+      return;
+    }
+    barSegments.push({ kind, ms, label });
+  };
+
+  if (legs.length === 0) {
+    if (codeTotalMs != null) {
+      pushSeg("code", codeTotalMs, `${nodes[0] || "node"} processing`);
+    }
+  } else {
+    if (ingressProcMs != null) {
+      pushSeg("code", ingressProcMs, `${nodes[0] || "ingress"} processing`);
+    }
+    if (legs.every((l) => l.netMs != null)) {
+      for (const l of legs) {
+        pushSeg("net", l.netMs, `${l.from} → ${l.to}`);
+      }
+    } else if (meshNetMs > 0.005) {
+      pushSeg("net", meshNetMs, nodes.join(" → "));
+    }
+    if (
+      egressProcMs != null &&
+      (egressProcMs >= 0.05 || (totalMs > 0 && egressProcMs / totalMs >= 0.02))
+    ) {
+      pushSeg("code", egressProcMs, `${nodes[nodes.length - 1] || "egress"} processing`);
+    }
+  }
+  if (originMs != null) {
+    pushSeg("backend", originMs, "upstream");
+  }
+
+  if (barSegments.length === 0) {
+    if (!hasBackendHop && isIngressHop) {
+      barSegments.push({ kind: "code", ms: Math.max(totalMs, 0.02), label: nodes[0] || "edge" });
+    } else if (!isIngressHop) {
+      barSegments.push({ kind: "backend", ms: Math.max(originMs ?? totalMs, 0.02), label: "upstream" });
+    } else {
+      barSegments.push({ kind: "net", ms: Math.max(totalMs, 0.02), label: nodes.join(" → ") });
+    }
+  }
+
+  const timelineHops = [];
+  if (isIngressHop) {
+    timelineHops.push({
+      node: nodes[0] || String(r?.node_tag || "-"),
+      role: "ingress",
+      codeMs: ingressProcMs,
+      edgeOnly: !hasBackendHop,
+    });
+    for (let i = 1; i < nodes.length - 1; i += 1) {
+      const leg = legs[i - 1];
+      timelineHops.push({
+        node: nodes[i],
+        role: "relay",
+        from: nodes[i - 1],
+        netMs: leg?.netMs ?? null,
+        probeRttMs: leg?.probeRttMs ?? null,
+        probeKnown: Boolean(leg?.probeKnown),
+      });
+    }
+    if (hasBackendHop) {
+      const lastLeg = legs.length ? legs[legs.length - 1] : null;
+      timelineHops.push({
+        node: nodes[nodes.length - 1] || String(r?.egress?.node_tag || "-"),
+        role: "egress",
+        from: nodes.length >= 2 ? nodes[nodes.length - 2] : nodes[0] || null,
+        netMs: lastLeg?.netMs ?? null,
+        probeRttMs: lastLeg?.probeRttMs ?? null,
+        probeKnown: Boolean(lastLeg?.probeKnown),
+        overheadMs: null,
+        codeMs: egressProcMs,
+        originMs,
+        status: r?.egress?.status ?? null,
+        protocol: r?.egress?.protocol ?? null,
+      });
+    }
+  } else {
+    for (let i = 0; i < nodes.length - 1; i += 1) {
+      timelineHops.push({
+        node: nodes[i],
+        role: i === 0 ? "ingress" : "relay",
+        from: i > 0 ? nodes[i - 1] : null,
+        netMs: null,
+        codeMs: null,
+      });
+    }
+    timelineHops.push({
+      node: nodes[nodes.length - 1] || String(r?.node_tag || "-"),
+      role: "egress",
+      from: nodes.length >= 2 ? nodes[nodes.length - 2] : null,
+      netMs: null,
+      overheadMs: null,
+      codeMs: egressProcMs,
+      originMs,
+      status: r?.status ?? null,
+      protocol: r?.protocol ?? null,
+    });
+  }
+
+  return {
+    totalMs,
+    isIngressHop,
+    hasBackendHop,
+    nodes,
+    legs,
+    ingressProcMs,
+    egressProcMs,
+    originMs,
+    meshTotalMs,
+    meshNetMs,
+    meshOverheadMs,
+    codeTotalMs,
+    barSegments,
+    timelineHops,
+  };
 }

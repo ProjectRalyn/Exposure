@@ -306,7 +306,9 @@ impl MaintainerDb {
                     suspicion_score INTEGER,
                     abuse_score INTEGER,
                     block_reason TEXT,
-                    repeat_count INTEGER NOT NULL DEFAULT 1
+                    repeat_count INTEGER NOT NULL DEFAULT 1,
+                    proc_ms REAL,
+                    hop_path TEXT
                 );
                 CREATE INDEX IF NOT EXISTS idx_access_ts ON access_logs(timestamp_ms DESC, id DESC);
                 CREATE INDEX IF NOT EXISTS idx_access_act_ts ON access_logs(action, timestamp_ms DESC);
@@ -514,6 +516,16 @@ impl MaintainerDb {
                     .execute("ALTER TABLE access_logs ADD COLUMN first_timestamp_ms INTEGER", [])
                     .map_err(|e| ExposureError::Storage(format!("migrate first_timestamp_ms column: {e}")))?;
             }
+            if !cols.iter().any(|c| c == "proc_ms") {
+                write_conn
+                    .execute("ALTER TABLE access_logs ADD COLUMN proc_ms REAL", [])
+                    .map_err(|e| ExposureError::Storage(format!("migrate proc_ms column: {e}")))?;
+            }
+            if !cols.iter().any(|c| c == "hop_path") {
+                write_conn
+                    .execute("ALTER TABLE access_logs ADD COLUMN hop_path TEXT", [])
+                    .map_err(|e| ExposureError::Storage(format!("migrate hop_path column: {e}")))?;
+            }
         }
 
         let wal_path = PathBuf::from(format!("{}-wal", db_path.display()));
@@ -705,11 +717,12 @@ impl MaintainerDb {
                             challenged, challenge_passed, error, device_type, browser_family,
                             os_family, client_fp_verified, ray_id, method, host, path, query,
                             protocol, scheme, user_agent, referer, action, cache_status, tls_ja3,
-                            waf_rule_id, waf_category, suspicion_score, abuse_score, block_reason, repeat_count
+                            waf_rule_id, waf_category, suspicion_score, abuse_score, block_reason, repeat_count,
+                            proc_ms, hop_path
                         ) VALUES (
                             ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
                             ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28,
-                            ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39
+                            ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41
                         )
                         ON CONFLICT(dedup_key) DO UPDATE SET
                             repeat_count = MAX(access_logs.repeat_count, excluded.repeat_count)",
@@ -891,6 +904,8 @@ impl MaintainerDb {
                             r.abuse_score.map(i64::from),
                             r.block_reason,
                             i64::from(rep_u32),
+                            r.proc_ms,
+                            r.hop_path,
                         ])
                         .map_err(|e| ExposureError::Storage(e.to_string()))?;
                     }
@@ -2534,7 +2549,11 @@ impl MaintainerDb {
                                      MAX(CASE WHEN LOWER(role) = 'egress' THEN latency_ms END)
                                          OVER (PARTITION BY ray_key) AS egress_latency_ms,
                                      MAX(CASE WHEN LOWER(role) = 'egress' THEN protocol END)
-                                         OVER (PARTITION BY ray_key) AS egress_protocol
+                                         OVER (PARTITION BY ray_key) AS egress_protocol,
+                                     MAX(CASE WHEN LOWER(role) = 'egress' THEN proc_ms END)
+                                         OVER (PARTITION BY ray_key) AS egress_proc_ms,
+                                     MAX(CASE WHEN LOWER(role) = 'egress' THEN hop_path END)
+                                         OVER (PARTITION BY ray_key) AS egress_hop_path
                               FROM grp g
                           ) WHERE rn = 1
                       )
@@ -2649,6 +2668,16 @@ impl MaintainerDb {
             let lim = limit.clamp(1, 2000);
             let raw_tot = total_matched.max(0) as usize;
 
+            let parse_hop_nodes = |hp: Option<&str>| -> Option<Vec<String>> {
+                let nodes: Vec<String> = hp?
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                (nodes.len() >= 2).then_some(nodes)
+            };
+
             let map_row = |r: &rusqlite::Row<'_>, is_collapsed: bool| -> rusqlite::Result<serde_json::Value> {
                 let repeat_u32 = r.get::<_, i64>(36)?.clamp(1, u32::MAX as i64) as u32;
                 let latency_raw: f64 = r.get(5)?;
@@ -2657,6 +2686,14 @@ impl MaintainerDb {
                 } else {
                     latency_raw
                 };
+                let base_idx = if is_collapsed { 47 } else { 45 };
+                let proc_ms: Option<f64> = r
+                    .get::<_, Option<f64>>(base_idx)?
+                    .map(|p| p.min(latency_ms.max(0.0)));
+                let hop_path: Option<String> = r.get(base_idx + 1)?;
+                let egress_proc_ms: Option<f64> = r.get(base_idx + 2)?;
+                let egress_hop_path: Option<String> = r.get(base_idx + 3)?;
+
                 let summary = SessionSummary {
                     timestamp_ms: r.get(0)?,
                     node_tag: r.get(1)?,
@@ -2695,6 +2732,8 @@ impl MaintainerDb {
                     abuse_score: r.get::<_, Option<i64>>(34)?.map(|v| v.clamp(0, 100) as u8),
                     block_reason: r.get(35)?,
                     repeat_count: repeat_u32,
+                    proc_ms,
+                    hop_path,
                 };
                 let hop_rows = r.get::<_, i64>(37)?.max(1) as u32;
                 let ingress_ts_ms: Option<i64> = r.get(38)?;
@@ -2716,9 +2755,11 @@ impl MaintainerDb {
                     (1u64, row_first.unwrap_or(ray_entered_ms), ray_entered_ms)
                 };
 
-                // Only a real egress row is a second proxy hop. Any other row sharing the
-                // Ray ID (e.g. a folded repeat aggregate) must not inflate the hop count.
-                let hops = if egress_node_tag.is_some() {
+                let hop_nodes = parse_hop_nodes(egress_hop_path.as_deref().or(summary.hop_path.as_deref()));
+                // Only a real egress row is a second proxy hop; ordered hop_nodes reveals relay hops too.
+                let hops = if let Some(ref nodes) = hop_nodes {
+                    nodes.len() as u32
+                } else if egress_node_tag.is_some() {
                     hop_rows.max(2)
                 } else {
                     1
@@ -2726,6 +2767,9 @@ impl MaintainerDb {
                 let mut val = serde_json::to_value(&summary).unwrap_or_default();
                 if let Some(o) = val.as_object_mut() {
                     o.insert("hops".into(), serde_json::json!(hops));
+                    if let Some(ref nodes) = hop_nodes {
+                        o.insert("hop_nodes".into(), serde_json::json!(nodes));
+                    }
                     o.insert(
                         "ray_entered_ms".into(),
                         serde_json::json!(if is_collapsed { collapsed_last_ts_ms } else { ray_entered_ms }),
@@ -2734,13 +2778,14 @@ impl MaintainerDb {
                     o.insert("collapsed_first_ts_ms".into(), serde_json::json!(collapsed_first_ts_ms));
                     o.insert("collapsed_last_ts_ms".into(), serde_json::json!(collapsed_last_ts_ms));
                     o.insert("backend_collapsed".into(), serde_json::json!(is_collapsed));
-                    if hops > 1 {
+                    if hops > 1 && egress_node_tag.is_some() {
                         o.insert(
                             "egress".into(),
                             serde_json::json!({
                                 "node_tag": egress_node_tag,
                                 "status": egress_status.map(|v| v.clamp(0, u16::MAX as i64)),
                                 "latency_ms": egress_latency_ms,
+                                "proc_ms": egress_proc_ms,
                                 "protocol": egress_protocol,
                             }),
                         );
@@ -2774,7 +2819,8 @@ impl MaintainerDb {
                                     service_tag || CHAR(31) ||
                                     node_tag || CHAR(31) ||
                                     role || CHAR(31) ||
-                                    COALESCE(egress_node_tag, '')
+                                    COALESCE(egress_node_tag, '') || CHAR(31) ||
+                                    COALESCE(egress_hop_path, COALESCE(hop_path, ''))
                                 ) AS collapse_sig
                          FROM temp._qal_primary
                      ),
@@ -2800,7 +2846,13 @@ impl MaintainerDb {
                                 MAX(COALESCE(ingress_ts_ms, first_ts_ms, timestamp_ms)) OVER (PARTITION BY grp_id) AS collapsed_last_ts_ms,
                                 SUM(bytes_in) OVER (PARTITION BY grp_id) AS sum_bytes_in,
                                 SUM(bytes_out) OVER (PARTITION BY grp_id) AS sum_bytes_out,
-                                SUM(latency_ms * MAX(repeat_count, 1)) OVER (PARTITION BY grp_id) AS sum_lat_weighted
+                                SUM(latency_ms * MAX(repeat_count, 1)) OVER (PARTITION BY grp_id) AS sum_lat_weighted,
+                                CASE
+                                    WHEN COUNT(proc_ms) OVER (PARTITION BY grp_id) > 0
+                                    THEN SUM(COALESCE(proc_ms, 0.0) * MAX(repeat_count, 1)) OVER (PARTITION BY grp_id)
+                                        / NULLIF(SUM(CASE WHEN proc_ms IS NOT NULL THEN MAX(repeat_count, 1) ELSE 0 END) OVER (PARTITION BY grp_id), 0)
+                                    ELSE NULL
+                                END AS avg_proc_ms
                          FROM grouped
                      )
                      SELECT * FROM aggregated WHERE grp_rn = 1";
@@ -2819,7 +2871,8 @@ impl MaintainerDb {
                             waf_rule_id, waf_category, suspicion_score, abuse_score, block_reason, total_repeat_count,
                             hop_count, ingress_ts_ms, first_ts_ms,
                             egress_node_tag, egress_status, egress_latency_ms, egress_protocol,
-                            collapsed_rows, collapsed_first_ts_ms, collapsed_last_ts_ms
+                            collapsed_rows, collapsed_first_ts_ms, collapsed_last_ts_ms,
+                            avg_proc_ms, hop_path, egress_proc_ms, egress_hop_path
                      FROM temp._qal_collapsed
                      ORDER BY collapsed_last_ts_ms DESC, id DESC
                      LIMIT ?1 OFFSET ?2";
@@ -2843,7 +2896,7 @@ impl MaintainerDb {
                             waf_rule_id, waf_category, suspicion_score, abuse_score, block_reason, repeat_count,
                             hop_count, ingress_ts_ms, first_ts_ms,
                             egress_node_tag, egress_status, egress_latency_ms, egress_protocol,
-                            first_timestamp_ms
+                            first_timestamp_ms, proc_ms, hop_path, egress_proc_ms, egress_hop_path
                      FROM temp._qal_primary
                      ORDER BY COALESCE(ingress_ts_ms, first_ts_ms) DESC, id DESC
                      LIMIT ?1 OFFSET ?2";
@@ -4255,6 +4308,82 @@ mod tests {
         assert_eq!(p3_items[0]["collapsed_rows"], 5);
         assert_eq!(p3_items[0]["backend_collapsed"], true);
         assert_eq!(page3["has_more"], false);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn access_logs_preserve_proc_ms_and_ordered_multi_hop_nodes() {
+        let dir = std::env::temp_dir().join(format!("exp-mdb-hops-{}", uuid::Uuid::new_v4()));
+        let dir_s = dir.to_string_lossy().to_string();
+        let db = MaintainerDb::open(&dir_s, "maint-1").unwrap();
+        let now_ms = Utc::now().timestamp_millis();
+
+        let ingress_rec = SessionSummary {
+            timestamp_ms: now_ms - 1000,
+            node_tag: "ingress-1".into(),
+            role: "ingress".into(),
+            service_tag: "web".into(),
+            status: 200,
+            latency_ms: 48.0,
+            proc_ms: Some(1.6),
+            ip_hmac: "hmac".into(),
+            method: Some("GET".into()),
+            host: Some("app.test".into()),
+            path: Some("/orders".into()),
+            action: Some("allow".into()),
+            ray_id: Some("ray-3hop".into()),
+            ..Default::default()
+        };
+        let egress_rec = SessionSummary {
+            timestamp_ms: now_ms - 980,
+            node_tag: "egress-1".into(),
+            role: "egress".into(),
+            service_tag: "web".into(),
+            status: 200,
+            latency_ms: 9.5,
+            proc_ms: Some(0.5),
+            hop_path: Some("ingress-1,relay-1,egress-1".into()),
+            ip_hmac: "hmac".into(),
+            method: Some("GET".into()),
+            host: Some("app.test".into()),
+            path: Some("/orders".into()),
+            action: Some("allow".into()),
+            ray_id: Some("ray-3hop".into()),
+            ..Default::default()
+        };
+
+        db.ingest_batch(
+            "ingress-1",
+            true,
+            &MaintainerRetentionConfig::default(),
+            vec![ingress_rec, egress_rec],
+            Vec::<MinuteSummary>::new(),
+            Vec::<FingerprintObservation>::new(),
+            Vec::<EvilpotSessionInfo>::new(),
+            Vec::<EvilpotEventInfo>::new(),
+            Vec::<BanRecord>::new(),
+            Vec::<AlertRecord>::new(),
+        )
+        .await
+        .unwrap();
+
+        let res = db
+            .query_access_logs(
+                None, None, None, None, None, None, None, None, None, None, None, None, None, None,
+                None, 0, 50, true,
+            )
+            .await
+            .unwrap();
+        let items = res["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["hops"], 3);
+        assert_eq!(
+            items[0]["hop_nodes"],
+            serde_json::json!(["ingress-1", "relay-1", "egress-1"])
+        );
+        assert_eq!(items[0]["proc_ms"], 1.6);
+        assert_eq!(items[0]["egress"]["proc_ms"], 0.5);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

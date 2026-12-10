@@ -1372,6 +1372,8 @@ mod tests {
             block_reason: None,
             client_country: None,
             repeat_count: 1,
+            proc_ms: None,
+            hop_path: None,
         };
 
         assert!(is_mitigated_record(&make_rec("abuse_block", 403, false)));

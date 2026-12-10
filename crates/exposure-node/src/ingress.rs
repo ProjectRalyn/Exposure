@@ -4289,6 +4289,9 @@ impl IngressServer {
         let mut req_opt = Some(req);
         #[cfg(feature = "bench-timing")]
         { bench_timer.data.cache_us = bench_timer.step_us(); }
+        let mesh_start = Instant::now();
+        let ingress_proc_ms =
+            Some((mesh_start.duration_since(start).as_micros().min(u32::MAX as u128) as f64) / 1000.0);
         let mut pooled_mesh_res: Option<
             std::result::Result<Response<ProxyBody>, (StatusCode, String)>,
         > = None;
@@ -4476,12 +4479,13 @@ impl IngressServer {
                             build_response_from_cache(stale_entry, &orig_method, lookup_h, "STALE");
                         attach_ray_id_header(&mut stale_resp, &ray_id);
                         let status = stale_resp.status().as_u16();
-                        let meta = OwnedAccessLogMeta::from_meta(log_ctx.meta(
+                        let mut meta = OwnedAccessLogMeta::from_meta(log_ctx.meta(
                             "cache_stale",
                             Some("STALE"),
                             None,
                             None,
                         ));
+                        meta.proc_ms = ingress_proc_ms;
                         let (resp_parts, resp_body) = stale_resp.into_parts();
                         let logged_body = LoggedResponseBody::wrap(
                             resp_body,
@@ -4534,7 +4538,11 @@ impl IngressServer {
                         Some(client_fp.browser_family.to_string()),
                         Some(client_fp.os_family.to_string()),
                         fp_verified,
-                        log_ctx.meta("upstream_error", None, None, None),
+                        {
+                            let mut err_meta = log_ctx.meta("upstream_error", None, None, None);
+                            err_meta.proc_ms = ingress_proc_ms;
+                            err_meta
+                        },
                     )
                     .await;
                 return build_ingress_5xx_response(
@@ -4554,12 +4562,13 @@ impl IngressServer {
                             build_response_from_cache(stale_entry, &orig_method, lookup_h, "STALE");
                         attach_ray_id_header(&mut stale_resp, &ray_id);
                         let status = stale_resp.status().as_u16();
-                        let meta = OwnedAccessLogMeta::from_meta(log_ctx.meta(
+                        let mut meta = OwnedAccessLogMeta::from_meta(log_ctx.meta(
                             "cache_stale",
                             Some("STALE"),
                             None,
                             None,
                         ));
+                        meta.proc_ms = ingress_proc_ms;
                         let (resp_parts, resp_body) = stale_resp.into_parts();
                         let logged_body = LoggedResponseBody::wrap(
                             resp_body,
@@ -4602,7 +4611,11 @@ impl IngressServer {
                         Some(client_fp.browser_family.to_string()),
                         Some(client_fp.os_family.to_string()),
                         fp_verified,
-                        log_ctx.meta("upstream_error", None, None, None),
+                        {
+                            let mut err_meta = log_ctx.meta("upstream_error", None, None, None);
+                            err_meta.proc_ms = ingress_proc_ms;
+                            err_meta
+                        },
                     )
                     .await;
                 return build_ingress_5xx_response(
@@ -4947,12 +4960,13 @@ impl IngressServer {
                     None => ("allow", None, None),
                 };
                 let status = resp.status().as_u16();
-                let meta = OwnedAccessLogMeta::from_meta(log_ctx.meta(
+                let mut meta = OwnedAccessLogMeta::from_meta(log_ctx.meta(
                     log_action,
                     cache_log.as_deref(),
                     w_rule_id,
                     w_category,
                 ));
+                meta.proc_ms = ingress_proc_ms;
                 let (resp_parts, resp_body) = resp.into_parts();
                 let logged_body = LoggedResponseBody::wrap(
                     resp_body,
@@ -5021,12 +5035,13 @@ impl IngressServer {
                             build_response_from_cache(stale_entry, &orig_method, lookup_h, "STALE");
                         attach_ray_id_header(&mut stale_resp, &ray_id);
                         let status = stale_resp.status().as_u16();
-                        let meta = OwnedAccessLogMeta::from_meta(log_ctx.meta(
+                        let mut meta = OwnedAccessLogMeta::from_meta(log_ctx.meta(
                             "cache_stale",
                             Some("STALE"),
                             None,
                             None,
                         ));
+                        meta.proc_ms = ingress_proc_ms;
                         let (resp_parts, resp_body) = stale_resp.into_parts();
                         let logged_body = LoggedResponseBody::wrap(
                             resp_body,
@@ -5075,7 +5090,11 @@ impl IngressServer {
                         Some(client_fp.browser_family.to_string()),
                         Some(client_fp.os_family.to_string()),
                         fp_verified,
-                        log_ctx.meta("upstream_error", None, None, None),
+                        {
+                            let mut err_meta = log_ctx.meta("upstream_error", None, None, None);
+                            err_meta.proc_ms = ingress_proc_ms;
+                            err_meta
+                        },
                     )
                     .await;
                 build_ingress_5xx_response(

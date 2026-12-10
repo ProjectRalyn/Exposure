@@ -409,6 +409,12 @@ pub struct SessionSummary {
     pub block_reason: Option<String>,
     #[serde(default = "default_repeat_one", skip_serializing_if = "is_repeat_one")]
     pub repeat_count: u32,
+    /// Local node code execution time in ms (excluding mesh or origin network wait).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proc_ms: Option<f64>,
+    /// Comma-separated ordered node tags traversed (`ingress,relay...,egress`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hop_path: Option<String>,
 }
 
 impl Default for SessionSummary {
@@ -451,6 +457,8 @@ impl Default for SessionSummary {
             abuse_score: None,
             block_reason: None,
             repeat_count: 1,
+            proc_ms: None,
+            hop_path: None,
         }
     }
 }
@@ -504,6 +512,11 @@ impl SessionSummary {
         sanitize_opt(&mut self.tls_ja3, 32);
         sanitize_opt(&mut self.waf_category, 48);
         sanitize_opt(&mut self.block_reason, 160);
+        sanitize_opt(&mut self.hop_path, 256);
+        self.proc_ms = self
+            .proc_ms
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .map(|v| v.min(self.latency_ms.max(0.0)));
         if self.repeat_count == 0 {
             self.repeat_count = 1;
         }
