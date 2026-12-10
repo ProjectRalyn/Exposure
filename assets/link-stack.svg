@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 340" width="920" height="340" role="img" aria-label="exposure-link Protocol Stack">
+  <defs>
+    <linearGradient id="stack-bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#12171e" />
+      <stop offset="100%" stop-color="#1b232e" />
+    </linearGradient>
+  </defs>
+
+  <rect width="920" height="340" rx="18" fill="url(#stack-bg)" />
+
+  <text x="36" y="40" fill="#f8fafc" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="17" font-weight="700">exposure-link Protocol Stack</text>
+  <text x="36" y="60" fill="#94a3b8" font-family="Inter, sans-serif" font-size="12">Hybrid Post-Quantum Transport, Mutual Identity Binding, and QoS-Aware Multiplexing</text>
+
+  <!-- Layer 4: Stream Kinds -->
+  <g transform="translate(36, 84)">
+    <rect width="204" height="56" rx="8" fill="#1e293b" stroke="#0ea5e9" stroke-width="1.5" />
+    <text x="102" y="24" text-anchor="middle" fill="#38bdf8" font-family="Inter, sans-serif" font-size="12.5" font-weight="700">1: Service Stream</text>
+    <text x="102" y="42" text-anchor="middle" fill="#cbd5e1" font-family="Inter, sans-serif" font-size="11">Data Plane (normal / high / low)</text>
+
+    <rect x="216" y="0" width="204" height="56" rx="8" fill="#1e293b" stroke="#94a3b8" stroke-width="1.4" />
+    <text x="318" y="24" text-anchor="middle" fill="#f8fafc" font-family="Inter, sans-serif" font-size="12.5" font-weight="700">2: SpecialFrame</text>
+    <text x="318" y="42" text-anchor="middle" fill="#cbd5e1" font-family="Inter, sans-serif" font-size="11">Control / Certs / Logs (critical)</text>
+
+    <rect x="432" y="0" width="204" height="56" rx="8" fill="#1e293b" stroke="#526378" stroke-width="1.4" />
+    <text x="534" y="24" text-anchor="middle" fill="#f8fafc" font-family="Inter, sans-serif" font-size="12.5" font-weight="700">3: Probe Stream</text>
+    <text x="534" y="42" text-anchor="middle" fill="#cbd5e1" font-family="Inter, sans-serif" font-size="11">Active Health &amp; RTT (critical)</text>
+
+    <rect x="648" y="0" width="200" height="56" rx="8" fill="#1e293b" stroke="#f59e0b" stroke-width="1.4" />
+    <text x="748" y="24" text-anchor="middle" fill="#fbbf24" font-family="Inter, sans-serif" font-size="12.5" font-weight="700">4: Bootstrap</text>
+    <text x="748" y="42" text-anchor="middle" fill="#cbd5e1" font-family="Inter, sans-serif" font-size="11">5-Word Onboarding (critical)</text>
+  </g>
+
+  <!-- Layer 3: Yamux + QoS -->
+  <g transform="translate(36, 152)">
+    <rect width="848" height="48" rx="8" fill="#16202e" stroke="#38bdf8" stroke-width="1.4" />
+    <text x="424" y="21" text-anchor="middle" fill="#f8fafc" font-family="Inter, sans-serif" font-size="13" font-weight="700">Yamux Multiplexing  +  4-Tier QoS Scheduler  +  Congestion Offload</text>
+    <text x="424" y="38" text-anchor="middle" fill="#94a3b8" font-family="Inter, sans-serif" font-size="11">Token-bucket max_bandwidth_bps pacing  •  DEGRADED state detection &amp; multi-path failover</text>
+  </g>
+
+  <!-- Layer 2: Identity Handshake -->
+  <g transform="translate(36, 212)">
+    <rect width="848" height="48" rx="8" fill="#16202e" stroke="#526378" stroke-width="1.4" />
+    <text x="424" y="21" text-anchor="middle" fill="#f8fafc" font-family="Inter, sans-serif" font-size="13" font-weight="700">ML-DSA-65 Mutual Identity Handshake (HelloFrame / HelloAck)</text>
+    <text x="424" y="38" text-anchor="middle" fill="#94a3b8" font-family="Inter, sans-serif" font-size="11">Signed nonce, timestamp &amp; Noise channel binding (NIST FIPS 204 via aws-lc-rs)</text>
+  </g>
+
+  <!-- Layer 1: Encrypted Transport & Underlying Transports -->
+  <g transform="translate(36, 272)">
+    <rect width="460" height="46" rx="8" fill="#0f172a" stroke="#0284c7" stroke-width="1.4" />
+    <text x="230" y="20" text-anchor="middle" fill="#38bdf8" font-family="Inter, sans-serif" font-size="12.5" font-weight="700">ML-KEM-768 + Noise_XXpsk0_25519_ChaChaPoly_BLAKE2s</text>
+    <text x="230" y="36" text-anchor="middle" fill="#94a3b8" font-family="Inter, sans-serif" font-size="10.5">Hybrid Post-Quantum Encryption &amp; Forward Secrecy (65 KB frames)</text>
+
+    <rect x="472" y="0" width="376" height="46" rx="8" fill="#0f172a" stroke="#475569" stroke-width="1.4" />
+    <text x="660" y="20" text-anchor="middle" fill="#f8fafc" font-family="Inter, sans-serif" font-size="12.5" font-weight="700">Multi-Transport &amp; NAT Tunnels</text>
+    <text x="660" y="36" text-anchor="middle" fill="#94a3b8" font-family="Inter, sans-serif" font-size="10.5">TCP  •  TLS  •  HTTP/2  •  WebSocket  •  QUIC  •  Unix Socket</text>
+  </g>
+</svg>
