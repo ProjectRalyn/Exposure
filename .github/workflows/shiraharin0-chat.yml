@@ -1,8 +1,7 @@
 name: ShirahaRin0 chat
 
-# 在 PR 的 review 评论（行级评论）里 @ShirahaRin0 提问，bot 会以 App 身份在原线程回复。
-# 需要先配置 GitHub App：SHIRAHARIN0_APP_ID（变量）+ SHIRAHARIN0_PRIVATE_KEY（secret）。
-# 只响应 collaborator 的提问，且评论里要包含 ShirahaRin0。
+# 在 PR 的行级 review 评论里带上 ShirahaRin0 提问，bot 以 App 身份在原线程回复。
+# 先跑一个检查步骤打印实际值，再用它控制后续，避免 job-level if 的误判。
 on:
   pull_request_review_comment:
     types: [created]
@@ -15,18 +14,35 @@ permissions:
 jobs:
   reply:
     name: Reply as ShirahaRin0
-    if: ${{ vars.SHIRAHARIN0_APP_ID != '' && contains(github.event.comment.body, 'ShirahaRin0') && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
+      - name: Check trigger
+        id: check
+        env:
+          BODY: ${{ github.event.comment.body }}
+          ASSOC: ${{ github.event.comment.author_association }}
+          APP_ID: ${{ vars.SHIRAHARIN0_APP_ID }}
+        run: |
+          echo "author_association=$ASSOC"
+          echo "app_id_set=$([ -n "$APP_ID" ] && echo yes || echo no)"
+          echo "mentions_bot=$(printf '%s' "$BODY" | grep -c 'ShirahaRin0' || true)"
+          if [ -n "$APP_ID" ] && { [ "$ASSOC" = "OWNER" ] || [ "$ASSOC" = "MEMBER" ] || [ "$ASSOC" = "COLLABORATOR" ]; } && printf '%s' "$BODY" | grep -q 'ShirahaRin0'; then
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Mint ShirahaRin0 token
         id: app
+        if: steps.check.outputs.should_run == 'true'
         uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349  # v2
         with:
           app-id: ${{ vars.SHIRAHARIN0_APP_ID }}
           private-key: ${{ secrets.SHIRAHARIN0_PRIVATE_KEY }}
 
       - name: Checkout
+        if: steps.check.outputs.should_run == 'true'
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
         with:
           fetch-depth: 1
@@ -34,6 +50,7 @@ jobs:
           persist-credentials: true
 
       - name: Run OpenCode chat
+        if: steps.check.outputs.should_run == 'true'
         uses: dceoy/opencode-action@cda16d479232f0998a3046425dc43747f1c4c66e  # v1.1.0
         env:
           GITHUB_TOKEN: ${{ steps.app.outputs.token }}
