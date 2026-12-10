@@ -1,0 +1,35 @@
+name: OpenCode Review
+
+# 用 OpenCode 的免费模型 opencode/deepseek-v4.1-flash-free 做 PR 自动审查。
+# - 免费模型：无需账号、无需 API key（官方标注 "without a model-provider API key or account"）。
+# - 贴评论：use-github-token: true，走仓库自带的临时 GITHUB_TOKEN，无需登录任何服务。
+# - 只在同仓库 PR 上运行；fork PR 的 token 是只读的，贴不了评论。
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, ready_for_review]
+
+# 最小权限：只读代码 + 写 PR 评论，绝不给 contents: write。
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+  actions: read
+  id-token: write
+
+concurrency:
+  group: opencode-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    name: AI review
+    if: github.event.pull_request.draft == false
+    # 钉死到 v1.1.0 的 commit SHA，避免供应链漂移。
+    uses: dceoy/opencode-action/.github/workflows/opencode-review.yml@cda16d479232f0998a3046425dc43747f1c4c66e
+    with:
+      # 用仓库临时 token 发布评论，不需要安装 OpenCode GitHub App。
+      use-github-token: true
+      # 默认 runtime v2 只接受 /pr-review。想重点审「安全 + 性能」，
+      # 改成 v1 并取消下面两行注释（v1 支持自定义 prompt）：
+      # runtime: v1
+      # prompt: "Focus on security vulnerabilities (injection, authn/authz, crypto, secrets, path traversal) and performance/concurrency regressions."
