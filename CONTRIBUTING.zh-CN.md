@@ -26,6 +26,7 @@ GitHub 默认分支保持 **`main`**：它是稳定的对外分支，安装脚�
 
   如确需直接提交，可用 `ALLOW_MAIN_COMMIT=1 git commit ...` 临时绕过。
 - **通过 GitHub 上的 PR 晋级代码：** 发起 `dev` → `main` 的 PR，等待检查与评审通过后合并，不要在本地直接 push `main`。
+- **不要直接向 `main` 发起 PR。** 唯一允许指向 `main` 的 PR 是 collaborator 从 `dev` 发起的发布 PR；其他指向 `main` 的 PR 会被 bot（`.github/workflows/pr-policy.yml`）自动评论并关闭。
 - **版本从 `main` 发布。** 合并后在该提交上打标签（`vX.Y.Z`）并发布 GitHub Release，`.github/workflows/release.yml` 会自动构建二进制。
 
 ## 本地工作流
