@@ -6,6 +6,17 @@ name: OpenCode Review
 on:
   pull_request:
     types: [opened, reopened, synchronize, ready_for_review]
+  workflow_dispatch:
+    inputs:
+      pr_url:
+        description: "Pull request HTML URL"
+        required: true
+      head_sha:
+        description: "Pull request head SHA"
+        required: true
+      pr_number:
+        description: "Pull request number"
+        required: false
 
 permissions:
   contents: read
@@ -14,13 +25,13 @@ permissions:
   actions: read
 
 concurrency:
-  group: opencode-review-${{ github.event.pull_request.number }}
+  group: opencode-review-${{ inputs.pr_number || github.event.pull_request.number }}
   cancel-in-progress: true
 
 jobs:
   review:
     name: AI review
-    if: ${{ github.event.pull_request.base.ref == 'main' && github.event.pull_request.head.ref == 'dev' && github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft }}
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event.pull_request.base.ref == 'main' && github.event.pull_request.head.ref == 'dev' && github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft) }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -44,17 +55,18 @@ jobs:
         uses: dceoy/opencode-action@cda16d479232f0998a3046425dc43747f1c4c66e  # v1.1.0
         env:
           GITHUB_TOKEN: ${{ steps.app.outputs.token || github.token }}
-          PR_REVIEW_URL: ${{ github.event.pull_request.html_url }}
-          PR_REVIEW_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_REVIEW_URL: ${{ inputs.pr_url || github.event.pull_request.html_url }}
+          PR_REVIEW_HEAD_SHA: ${{ inputs.head_sha || github.event.pull_request.head.sha }}
         with:
           model: opencode/deepseek-v4.1-flash-free
           use-github-token: true
           review-only: true
+          prompt: /pr-review
 
       # 只做"阻断"：发现高/严重问题投 REQUEST_CHANGES；没发现则撤销旧的 REQUEST_CHANGES。
       # 永不自动 APPROVE —— 模型输出受 PR 内容影响，自动批准可被 prompt-injection 欺骗。
       - name: Cast ShirahaRin0 vote
-        if: steps.review.outcome == 'success'
+        if: steps.review.outcome == 'success' && github.event_name == 'pull_request'
         uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b  # v7
         env:
           BOT_LOGIN: ${{ steps.app.outputs.token != '' && 'shiraharin0[bot]' || 'github-actions[bot]' }}

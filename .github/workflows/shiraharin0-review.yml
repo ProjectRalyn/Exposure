@@ -9,10 +9,10 @@ on:
     types: [created]
 
 permissions:
+  actions: write
   contents: read
   pull-requests: write
   issues: write
-  id-token: write
 
 concurrency:
   group: shiraharin0-review-${{ github.event.issue.number }}
@@ -62,22 +62,19 @@ jobs:
           gh pr view "$PR" --repo "${{ github.repository }}" --json url,headRefOid \
             --jq '"url=\(.url)\nhead=\(.headRefOid)"' >> "$GITHUB_OUTPUT"
 
-      - name: Checkout
+      # review-only 模式不支持 issue_comment，因此把实际审查转交给
+      # opencode-review.yml 的 workflow_dispatch 入口，复用同一套可用认证。
+      - name: Dispatch review workflow
         if: steps.check.outputs.should_run == 'true'
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
-        with:
-          fetch-depth: 1
-          token: ${{ steps.app.outputs.token || github.token }}
-          persist-credentials: true
-
-      - name: Run OpenCode review
-        if: steps.check.outputs.should_run == 'true'
-        uses: dceoy/opencode-action@cda16d479232f0998a3046425dc43747f1c4c66e  # v1.1.0
         env:
-          GITHUB_TOKEN: ${{ steps.app.outputs.token || github.token }}
-          PR_REVIEW_URL: ${{ steps.pr.outputs.url }}
-          PR_REVIEW_HEAD_SHA: ${{ steps.pr.outputs.head }}
-        with:
-          model: opencode/deepseek-v4.1-flash-free
-          use-github-token: true
-          review-only: true
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.issue.number }}
+          PR_URL: ${{ steps.pr.outputs.url }}
+          HEAD_SHA: ${{ steps.pr.outputs.head }}
+        run: |
+          set -euo pipefail
+          gh workflow run opencode-review.yml \
+            --repo "${{ github.repository }}" \
+            -f pr_url="$PR_URL" \
+            -f head_sha="$HEAD_SHA" \
+            -f pr_number="$PR"
