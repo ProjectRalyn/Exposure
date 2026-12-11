@@ -24,13 +24,19 @@ jobs:
         id: check
         env:
           BODY: ${{ github.event.comment.body }}
+          USER_LOGIN: ${{ github.event.comment.user.login }}
           ASSOC: ${{ github.event.comment.author_association }}
+          TRUSTED: ${{ vars.SHIRAHARIN0_TRUSTED_USERS }}
           APP_ID: ${{ vars.SHIRAHARIN0_APP_ID }}
           IS_PR: ${{ github.event.pull_request != null || github.event.issue.pull_request != null }}
           IS_REVIEW: ${{ github.event_name == 'pull_request_review_comment' }}
         run: |
-          echo "author_association=$ASSOC is_pr=$IS_PR is_review=$IS_REVIEW"
-          if [ -n "$APP_ID" ] && [ "$IS_PR" = "true" ] && { [ "$ASSOC" = "OWNER" ] || [ "$ASSOC" = "MEMBER" ] || [ "$ASSOC" = "COLLABORATOR" ]; } && printf '%s' "$BODY" | grep -qiE 'shiraharin0|/ask'; then
+          echo "user=$USER_LOGIN assoc=$ASSOC trusted=$TRUSTED is_pr=$IS_PR is_review=$IS_REVIEW"
+          trusted="false"
+          case ",$TRUSTED," in *",$USER_LOGIN,"*) trusted="true" ;; esac
+          if [ "$ASSOC" = "OWNER" ] || [ "$ASSOC" = "MEMBER" ] || [ "$ASSOC" = "COLLABORATOR" ]; then trusted="true"; fi
+          echo "trusted=$trusted"
+          if [ -n "$APP_ID" ] && [ "$IS_PR" = "true" ] && [ "$trusted" = "true" ] && printf '%s' "$BODY" | grep -qiE 'shiraharin0|/ask'; then
             echo "should_run=true" >> "$GITHUB_OUTPUT"
           else
             echo "should_run=false" >> "$GITHUB_OUTPUT"
