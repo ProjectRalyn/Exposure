@@ -1,0 +1,73 @@
+name: Bug Report
+description: Report a bug or unexpected behavior in Exposure
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a bug! Please search existing issues first, and **redact all keys, tokens, and passwords** from configs or logs before submitting.
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      description: Which part of Exposure is affected?
+      options:
+        - exposure-node (Ingress / Relay / Egress / Maintainer)
+        - exposure-control / Web UI
+        - exposure-link (Mesh / Transport)
+        - exposure-cli / install.sh
+        - Documentation / i18n
+        - Other
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Exposure version / commit
+      description: Output of `exposure --version` or `git rev-parse --short HEAD`
+      placeholder: e.g. v0.1.6 or 908d24c
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: OS & Architecture
+      placeholder: e.g. Ubuntu 24.04 x86_64, macOS 15 arm64
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the bug and what you expected to happen instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. ...
+        2. ...
+        3. ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: config
+    attributes:
+      label: Config / Topology snippet (optional)
+      description: Redact all secrets, private keys, tokens, and passwords.
+      render: yaml
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs (optional)
+      render: text
