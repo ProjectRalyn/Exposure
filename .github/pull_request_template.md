@@ -2,12 +2,6 @@
 
 <!-- What changed and why? -->
 
-## Branch checklist
-
-- [ ] Feature PR: base is **`dev`**
-- [ ] Release PR: base is **`main`**, head is **`dev`**
-- [ ] I did not commit directly to `main`
-
 ## Validation
 
 - [ ] `cargo fmt --all -- --check`
