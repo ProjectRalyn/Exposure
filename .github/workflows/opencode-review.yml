@@ -59,6 +59,7 @@ jobs:
           PR_REVIEW_HEAD_SHA: ${{ inputs.head_sha || github.event.pull_request.head.sha }}
         with:
           model: opencode/deepseek-v4.1-flash-free
+          runtime: v1
           use-github-token: true
           review-only: true
           prompt: /pr-review
