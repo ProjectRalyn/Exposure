@@ -1,0 +1,100 @@
+name: CI
+
+# 每个 PR 都跑：cargo（fmt/clippy/test）、pnpm（build/i18n/js test）、e2e（Rust mesh 集成测试）。
+# 公开仓库的 Actions 分钟免费。
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  web:
+    name: Web (build + i18n + js test)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+      - name: Setup pnpm
+        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1  # v4
+        with:
+          version: 10
+      - name: Setup Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020  # v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+      - name: Install
+        run: pnpm --dir web install --frozen-lockfile
+      - name: Build
+        run: pnpm --dir web build
+      - name: i18n check
+        run: pnpm --dir web i18n:check
+      - name: JS unit test
+        run: node --test web/scripts/log-grouping.test.mjs
+      - name: Upload web dist
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
+        with:
+          name: web-dist
+          path: web/dist
+          if-no-files-found: error
+
+  rust:
+    name: Rust (fmt + clippy + unit tests)
+    runs-on: ubuntu-latest
+    needs: web
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2
+      - name: Download web dist
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4
+        with:
+          name: web-dist
+          path: web/dist
+      - name: fmt (advisory)
+        continue-on-error: true
+        run: cargo fmt --all -- --check
+      - name: clippy (advisory)
+        continue-on-error: true
+        env:
+          EXPOSURE_USE_PREBUILT_WEB: "1"
+        run: cargo clippy --workspace --all-targets
+      - name: unit tests (advisory)
+        continue-on-error: true
+        env:
+          EXPOSURE_USE_PREBUILT_WEB: "1"
+        run: cargo test --workspace --lib --bins
+
+  e2e:
+    name: E2E (mesh)
+    runs-on: ubuntu-latest
+    needs: web
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2
+      - name: Download web dist
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4
+        with:
+          name: web-dist
+          path: web/dist
+      - name: e2e mesh (advisory)
+        continue-on-error: true
+        env:
+          EXPOSURE_USE_PREBUILT_WEB: "1"
+        run: cargo test -p exposure-cli --test e2e_mesh -- --test-threads=1

@@ -6,7 +6,7 @@ name: Enforce PR policy
 # 用 ShirahaRin0 App token 执行（定时任务可访问 secrets）。
 on:
   schedule:
-    - cron: '*/15 * * * *'
+    - cron: '0 * * * *'
   workflow_dispatch:
 
 permissions:
@@ -46,20 +46,20 @@ jobs:
 
               const reasons = [];
               if (!fromRepoDev) {
-                reasons.push('PR 必须来自本仓库的 `dev` 分支，不允许直接向 `main` 提 PR。');
+                reasons.push('Pull requests to `main` must come from the repository `dev` branch; direct PRs to `main` are not allowed.');
               }
               if (!trusted) {
-                reasons.push('只有 collaborator 才能向 `main` 提 PR。');
+                reasons.push('Only repository collaborators may open pull requests to `main`.');
               }
 
               await github.rest.issues.createComment({
                 owner, repo, issue_number: pr.number,
                 body: [
-                  '👋 这个 PR 违反了 `main` 分支策略，已自动关闭。',
+                  '👋 This pull request violates the `main` branch policy and has been closed automatically.',
                   '',
                   ...reasons.map((r) => `- ${r}`),
                   '',
-                  '请参考 `CONTRIBUTING.md`：功能 PR 请对 `dev` 发起；只有发布时由 `dev` 向 `main` 发起 PR。',
+                  'See `CONTRIBUTING.md`: open feature PRs against `dev`; only release PRs go from `dev` to `main`.',
                 ].join('\n'),
               });
               await github.rest.pulls.update({ owner, repo, pull_number: pr.number, state: 'closed' });
