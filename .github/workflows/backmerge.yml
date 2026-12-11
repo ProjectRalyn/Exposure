@@ -2,7 +2,8 @@ name: Back-merge main into dev
 
 # 每次 dev -> main 发布 PR 合并后，自动把 main 合回 dev。
 # 合并提交只存在于 main 上，不回合的话 dev 会一直显示“落后 main N 个提交”。
-# 需要 Settings -> Actions -> General -> Workflow permissions 设为 Read and write。
+# 用 ShirahaRin0 App token 推送，并已把该 App 加入 protect-dev 的 bypass list；
+# 否则 GITHUB_TOKEN 会被 “Changes must be made through a pull request” 拒绝。
 on:
   push:
     branches: [main]
@@ -21,11 +22,19 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
+      - name: Mint ShirahaRin0 token
+        id: app
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349  # v2
+        with:
+          app-id: ${{ vars.SHIRAHARIN0_APP_ID }}
+          private-key: ${{ secrets.SHIRAHARIN0_PRIVATE_KEY }}
+
       - name: Checkout dev
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
         with:
           ref: dev
           fetch-depth: 0
+          token: ${{ steps.app.outputs.token }}
 
       - name: Configure git
         run: |
