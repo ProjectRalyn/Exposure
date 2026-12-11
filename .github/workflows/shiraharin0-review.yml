@@ -1,0 +1,95 @@
+name: ShirahaRin0 on-demand review
+
+# 用途：collaborator 在任意 PR（含 fork -> dev）评论 /review，按需让 Shiraha 审一遍改动。
+# 用 issue_comment 触发：fork PR 的 pull_request 事件拿不到 secrets，而 issue_comment 可以。
+# 仅在 collaborator 评论 /review 时运行，所以开销很小（按需）。
+on:
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: shiraharin0-review-${{ github.event.issue.number }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    name: On-demand review as ShirahaRin0
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check trigger
+        id: check
+        env:
+          BODY: ${{ github.event.comment.body }}
+          ASSOC: ${{ github.event.comment.author_association }}
+          APP_ID: ${{ vars.SHIRAHARIN0_APP_ID }}
+          IS_PR: ${{ github.event.issue.pull_request != null }}
+        run: |
+          echo "author_association=$ASSOC is_pr=$IS_PR"
+          if [ -n "$APP_ID" ] && [ "$IS_PR" = "true" ] && { [ "$ASSOC" = "OWNER" ] || [ "$ASSOC" = "MEMBER" ] || [ "$ASSOC" = "COLLABORATOR" ]; } && printf '%s' "$BODY" | grep -q '/review'; then
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Mint ShirahaRin0 token
+        id: app
+        if: steps.check.outputs.should_run == 'true'
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349  # v2
+        with:
+          app-id: ${{ vars.SHIRAHARIN0_APP_ID }}
+          private-key: ${{ secrets.SHIRAHARIN0_PRIVATE_KEY }}
+
+      - name: Setup Node
+        if: steps.check.outputs.should_run == 'true'
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020  # v4
+        with:
+          node-version: 22
+
+      - name: Install OpenCode
+        if: steps.check.outputs.should_run == 'true'
+        run: npm install --global @opencode/cli
+
+      - name: Review
+        id: review
+        if: steps.check.outputs.should_run == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          PR: ${{ github.event.issue.number }}
+        run: |
+          set -euo pipefail
+          gh pr view "$PR" --repo "${{ github.repository }}" --json title,body,baseRefName,headRefName > /tmp/pr.json || true
+          gh pr diff "$PR" --repo "${{ github.repository }}" > /tmp/diff.patch || true
+          {
+            echo "You are a senior security and performance reviewer. Review this pull request."
+            echo "PR info:"
+            cat /tmp/pr.json 2>/dev/null || true
+            echo
+            echo "Diff (truncated to 40000 chars):"
+            head -c 40000 /tmp/diff.patch 2>/dev/null || true
+            echo
+            echo "Report only real, actionable issues. For each: severity (critical/high/medium/low), file and line, and a concrete fix."
+            echo "If there are no actionable issues, say 'No actionable findings.' Answer in English."
+          } > /tmp/prompt.txt
+          opencode run --standalone --model opencode/deepseek-v4.1-flash-free "$(cat /tmp/prompt.txt)" > /tmp/review.raw 2>/tmp/review.err || true
+          sed -E 's/\x1b\[[0-9;]*m//g' /tmp/review.raw | sed -E '/^> build/d' | sed -E '/./,$!d' > /tmp/review.md || true
+          if [ ! -s /tmp/review.md ]; then
+            echo "ShirahaRin0 could not run the review right now (model call failed or quota exhausted)." > /tmp/review.md
+          fi
+          echo "----- review -----"
+          cat /tmp/review.md
+
+      - name: Post review
+        if: steps.check.outputs.should_run == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          PR: ${{ github.event.issue.number }}
+        run: |
+          set -euo pipefail
+          jq -Rs '{event: "COMMENT", body: .}' /tmp/review.md > /tmp/payload.json
+          gh api -X POST "repos/${{ github.repository }}/pulls/$PR/reviews" --input /tmp/payload.json >/dev/null
