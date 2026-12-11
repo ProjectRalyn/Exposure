@@ -257,19 +257,22 @@ function finiteVal(v) {
   return Number.isFinite(n) && n > 0 ? n : 0;
 }
 
-function smoothPath(pts) {
+function smoothPath(pts, minY = -Infinity, maxY = Infinity) {
   if (pts.length === 0) return "";
   if (pts.length === 1) return `M ${pts[0].x.toFixed(1)} ${pts[0].y.toFixed(1)}`;
+  const clampY = (y) => Math.max(minY, Math.min(maxY, y));
   let d = `M ${pts[0].x.toFixed(1)} ${pts[0].y.toFixed(1)}`;
   for (let i = 0; i < pts.length - 1; i++) {
     const p0 = pts[Math.max(0, i - 1)];
     const p1 = pts[i];
     const p2 = pts[i + 1];
     const p3 = pts[Math.min(pts.length - 1, i + 2)];
+    const segMinY = Math.min(p1.y, p2.y);
+    const segMaxY = Math.max(p1.y, p2.y);
     const cp1x = p1.x + (p2.x - p0.x) / 6;
-    const cp1y = p1.y + (p2.y - p0.y) / 6;
+    const cp1y = clampY(Math.max(segMinY, Math.min(segMaxY, p1.y + (p2.y - p0.y) / 6)));
     const cp2x = p2.x - (p3.x - p1.x) / 6;
-    const cp2y = p2.y - (p3.y - p1.y) / 6;
+    const cp2y = clampY(Math.max(segMinY, Math.min(segMaxY, p2.y - (p3.y - p1.y) / 6)));
     d += ` C ${cp1x.toFixed(1)} ${cp1y.toFixed(1)}, ${cp2x.toFixed(1)} ${cp2y.toFixed(1)}, ${p2.x.toFixed(1)} ${p2.y.toFixed(1)}`;
   }
   return d;
@@ -314,7 +317,7 @@ export function renderAreaLineChart(
   const plotW = W - padL - padR;
   const plotH = H - padT - padB;
 
-  const epochs = Array.isArray(timeAxis?.epochs) && timeAxis.epochs.length === pointCount
+  let epochs = Array.isArray(timeAxis?.epochs) && timeAxis.epochs.length === pointCount
     ? timeAxis.epochs.map(Number)
     : null;
 
@@ -322,17 +325,18 @@ export function renderAreaLineChart(
   let domainEnd = 0;
   let spanSec = 0;
   let bucketStepSec = 60;
+  let activeSeries = series;
+  let activeCount = pointCount;
   if (epochs) {
     let dataMin = Infinity;
     let dataMax = -Infinity;
+    let minPosDiff = Infinity;
     for (let i = 0; i < epochs.length; i++) {
       if (epochs[i] < dataMin) dataMin = epochs[i];
       if (epochs[i] > dataMax) dataMax = epochs[i];
       if (i > 0) {
         const diff = epochs[i] - epochs[i - 1];
-        if (diff > 0 && (bucketStepSec === 60 || diff < bucketStepSec)) {
-          bucketStepSec = Math.max(60, diff);
-        }
+        if (diff > 0 && diff < minPosDiff) minPosDiff = diff;
       }
     }
     const winSecs = Number(timeAxis?.windowSecs);
@@ -349,29 +353,43 @@ export function renderAreaLineChart(
       domainEnd = dataMax;
     }
     spanSec = Math.max(60, domainEnd - domainStart);
-    if (epochs.length < 2) {
-      bucketStepSec = spanSec <= 6 * 3600 ? 60 : spanSec <= 24 * 3600 ? 300 : spanSec <= 7 * 86400 ? 3600 : 21600;
-    } else {
-      let minPosDiff = Infinity;
-      for (let i = 1; i < epochs.length; i++) {
-        const diff = epochs[i] - epochs[i - 1];
-        if (diff > 0 && diff < minPosDiff) minPosDiff = diff;
-      }
-      if (Number.isFinite(minPosDiff)) bucketStepSec = Math.max(60, minPosDiff);
+    bucketStepSec = spanSec <= 6 * 3600 ? 60 : spanSec <= 24 * 3600 ? 300 : spanSec <= 7 * 86400 ? 3600 : 21600;
+    if (Number.isFinite(minPosDiff)) bucketStepSec = Math.max(60, Math.min(bucketStepSec, minPosDiff));
+    while (spanSec / bucketStepSec > 360) bucketStepSec *= 2;
+
+    const gridStart = Math.floor(domainStart / bucketStepSec) * bucketStepSec;
+    const gridEnd = Math.floor(domainEnd / bucketStepSec) * bucketStepSec;
+    const slotCount = Math.max(1, Math.floor((gridEnd - gridStart) / bucketStepSec) + 1);
+    if (slotCount >= 3 && slotCount <= 400) {
+      const filledEpochs = new Array(slotCount);
+      for (let k = 0; k < slotCount; k++) filledEpochs[k] = gridStart + k * bucketStepSec;
+      activeSeries = series.map((s) => {
+        const vals = new Array(slotCount).fill(0);
+        for (let i = 0; i < epochs.length; i++) {
+          const slot = Math.max(0, Math.min(slotCount - 1, Math.round((epochs[i] - gridStart) / bucketStepSec)));
+          vals[slot] = finiteVal(s.values[i]);
+        }
+        return { ...s, values: vals };
+      });
+      epochs = filledEpochs;
+      activeCount = slotCount;
+      domainStart = filledEpochs[0];
+      domainEnd = filledEpochs[slotCount - 1];
+      spanSec = Math.max(60, domainEnd - domainStart);
     }
   }
 
   let rawMax = 1;
   let rawMinPos = Infinity;
-  for (const s of series) {
+  for (const s of activeSeries) {
     for (const v of s.values) {
       const fv = finiteVal(v);
       if (fv > rawMax) rawMax = fv;
       if (fv > 0 && fv < rawMinPos) rawMinPos = fv;
     }
   }
-  const isSparse = pointCount <= 2 && (!epochs || spanSec <= bucketStepSec * 3);
-  const useLog = logScale === true && !isSparse && pointCount > 2 && Number.isFinite(rawMinPos) && rawMax > 0;
+  const isSparse = activeCount <= 2 && (!epochs || spanSec <= bucketStepSec * 3);
+  const useLog = logScale === true && !isSparse && activeCount > 2 && Number.isFinite(rawMinPos) && rawMax > 0;
   let yMax = 1;
   let step = 1;
   let tickValues = [];
@@ -390,9 +408,9 @@ export function renderAreaLineChart(
 
   const xAtEpoch = (ep) => padL + ((ep - domainStart) / spanSec) * plotW;
   const xAt = (i) => {
-    if (isSparse) return padL + ((i + 0.5) / pointCount) * plotW;
+    if (isSparse) return padL + ((i + 0.5) / activeCount) * plotW;
     if (epochs) return xAtEpoch(epochs[i]);
-    return padL + (i / (pointCount - 1)) * plotW;
+    return padL + (i / (activeCount - 1)) * plotW;
   };
   const yAt = (v) => {
     const fv = finiteVal(v);
@@ -448,13 +466,13 @@ export function renderAreaLineChart(
   let pathsSvg = "";
   if (isSparse) {
     // Render crisp grouped rounded bars for 1-2 minute buckets
-    const groupW = Math.min(180, (plotW / pointCount) * 0.52);
-    const barW = Math.max(16, Math.min(44, (groupW - (series.length - 1) * 6) / series.length));
-    const totalGroup = barW * series.length + (series.length - 1) * 6;
-    for (let li = 0; li < pointCount; li++) {
+    const groupW = Math.min(180, (plotW / activeCount) * 0.52);
+    const barW = Math.max(16, Math.min(44, (groupW - (activeSeries.length - 1) * 6) / activeSeries.length));
+    const totalGroup = barW * activeSeries.length + (activeSeries.length - 1) * 6;
+    for (let li = 0; li < activeCount; li++) {
       const centerX = xAt(li);
       const startX = centerX - totalGroup / 2;
-      series.forEach((s, si) => {
+      activeSeries.forEach((s, si) => {
         const color = safeColor(s.color);
         const v = finiteVal(s.values[li]);
         const bx = startX + si * (barW + 6);
@@ -481,9 +499,10 @@ export function renderAreaLineChart(
       });
     }
   } else {
-    const gapLimit = bucketStepSec * 2.5;
-    series.forEach((s, si) => {
+    activeSeries.forEach((s, si) => {
       const color = safeColor(s.color);
+      const pts = s.values.map((v, i) => ({ x: xAt(i), y: yAt(v) }));
+      const lineD = smoothPath(pts, padT, padT + plotH);
       const gid = `${uid}_${si}`;
       if (s.area) {
         defs += `
@@ -491,41 +510,22 @@ export function renderAreaLineChart(
             <stop offset="0%" stop-color="${color}" stop-opacity="0.22" />
             <stop offset="100%" stop-color="${color}" stop-opacity="0.0" />
           </linearGradient>`;
+        const areaD = `${lineD} L ${pts[pts.length - 1].x.toFixed(1)} ${(padT + plotH).toFixed(1)} L ${pts[0].x.toFixed(1)} ${(padT + plotH).toFixed(1)} Z`;
+        pathsSvg += `<path class="chart-area-path" d="${areaD}" fill="url(#${gid})" />`;
       }
-      // Split into contiguous segments whenever there is a time gap so missing periods stay empty
-      const segments = [];
-      let curSeg = [];
-      for (let i = 0; i < s.values.length; i++) {
-        if (i > 0 && epochs && epochs[i] - epochs[i - 1] > gapLimit) {
-          if (curSeg.length) segments.push(curSeg);
-          curSeg = [];
-        }
-        curSeg.push({ x: xAt(i), y: yAt(s.values[i]) });
-      }
-      if (curSeg.length) segments.push(curSeg);
-
-      for (const seg of segments) {
-        if (seg.length === 1) {
-          pathsSvg += `<circle class="chart-point" cx="${seg[0].x.toFixed(1)}" cy="${seg[0].y.toFixed(1)}" r="3.2" fill="${color}" />`;
-          continue;
-        }
-        const lineD = smoothPath(seg);
-        if (s.area) {
-          const areaD = `${lineD} L ${seg[seg.length - 1].x.toFixed(1)} ${(padT + plotH).toFixed(1)} L ${seg[0].x.toFixed(1)} ${(padT + plotH).toFixed(1)} Z`;
-          pathsSvg += `<path class="chart-area-path" d="${areaD}" fill="url(#${gid})" />`;
-        }
-        pathsSvg += `<path class="chart-line-path${s.dashed ? " is-dashed" : ""}" ${s.dashed ? "" : 'pathLength="1"'} d="${lineD}" fill="none" stroke="${color}" stroke-width="2.2" ${s.dashed ? 'stroke-dasharray="5 4"' : ""} stroke-linecap="round" stroke-linejoin="round" />`;
-        if (pointCount <= 28) {
-          seg.forEach((p) => {
-            pathsSvg += `<circle class="chart-point" cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="2.6" fill="${color}" />`;
-          });
-        }
+      pathsSvg += `<path class="chart-line-path${s.dashed ? " is-dashed" : ""}" ${s.dashed ? "" : 'pathLength="1"'} d="${lineD}" fill="none" stroke="${color}" stroke-width="2.2" ${s.dashed ? 'stroke-dasharray="5 4"' : ""} stroke-linecap="round" stroke-linejoin="round" />`;
+      if (pts.length <= 28) {
+        pts.forEach((p, i) => {
+          if (finiteVal(s.values[i]) > 0) {
+            pathsSvg += `<circle class="chart-point" cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="2.4" fill="${color}" />`;
+          }
+        });
       }
     });
   }
 
   const legendHtml =
-    series
+    activeSeries
       .map(
         (s) =>
           `<span class="chart-legend-item"><i style="background:${safeColor(s.color)}"></i>${esc(s.name)}</span>`
@@ -572,18 +572,11 @@ export function renderAreaLineChart(
     const ratio = Math.max(0, Math.min(1, (relX - padL) / plotW));
     let idx = 0;
     if (isSparse) {
-      idx = Math.min(pointCount - 1, Math.floor(ratio * pointCount));
+      idx = Math.min(activeCount - 1, Math.floor(ratio * activeCount));
     } else if (epochs) {
-      let bestDist = Infinity;
-      for (let i = 0; i < epochs.length; i++) {
-        const d = Math.abs(xAtEpoch(epochs[i]) - relX);
-        if (d < bestDist) {
-          bestDist = d;
-          idx = i;
-        }
-      }
+      idx = Math.max(0, Math.min(activeCount - 1, Math.round(ratio * (activeCount - 1))));
     } else {
-      idx = Math.round(ratio * (pointCount - 1));
+      idx = Math.round(ratio * (activeCount - 1));
     }
 
     if (idx !== lastIdx) {
@@ -593,7 +586,7 @@ export function renderAreaLineChart(
       crosshair.setAttribute("x2", cx.toFixed(1));
       crosshair.classList.remove("hidden");
 
-      const rows = series
+      const rows = activeSeries
         .map((s) => {
           const v = finiteVal(s.values[idx]);
           const fv =
