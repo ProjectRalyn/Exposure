@@ -1,0 +1,44 @@
+name: Back-merge main into dev
+
+# 每次 dev -> main 发布 PR 合并后，自动把 main 合回 dev。
+# 合并提交只存在于 main 上，不回合的话 dev 会一直显示“落后 main N 个提交”。
+# 需要 Settings -> Actions -> General -> Workflow permissions 设为 Read and write。
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: backmerge-main-into-dev
+  cancel-in-progress: false
+
+jobs:
+  backmerge:
+    name: Merge main into dev
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout dev
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+        with:
+          ref: dev
+          fetch-depth: 0
+
+      - name: Configure git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Merge main into dev
+        run: |
+          git fetch origin main
+          if git merge-base --is-ancestor origin/main HEAD; then
+            echo "dev already contains main; nothing to do."
+            exit 0
+          fi
+          # dev 无新提交时 fast-forward，否则生成一个回合合并提交。
+          git merge --no-edit origin/main
+          git push origin dev

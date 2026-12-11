@@ -78,7 +78,7 @@ Exposure uses two long-lived branches:
 > Direct PRs to `main` (other than `dev` → `main` release PRs) are automatically closed by CI.
 
 > [!TIP]
-> **Maintainers:** after merging a `dev` → `main` release PR, back-merge `main` into `dev`. The merge commit lives only on `main`, so without this step GitHub reports `dev` as “N commits behind” even though the file contents are identical:
+> **Maintainers:** after merging a `dev` → `main` release PR, `main` is back-merged into `dev` automatically by [`.github/workflows/backmerge.yml`](.github/workflows/backmerge.yml). The merge commit lives only on `main`, so without this step GitHub reports `dev` as “N commits behind” even though the file contents are identical. If the workflow is disabled or stops on a conflict, do it manually:
 >
 > ```bash
 > git checkout dev

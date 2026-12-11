@@ -78,7 +78,7 @@ Exposure 维护两个长期分支：
 > 直接向 `main` 发起的其他 PR 会被 CI 自动关闭。
 
 > [!TIP]
-> **维护者：** 每次合并 `dev` → `main` 发布 PR 后，请把 `main` 回合（back-merge）到 `dev`。合并提交只存在于 `main` 上，不做这一步 GitHub 会显示 `dev`“落后 `main` N 个提交”，即使两边文件内容完全一致：
+> **维护者：** 每次合并 `dev` → `main` 发布 PR 后，[`.github/workflows/backmerge.yml`](.github/workflows/backmerge.yml) 会自动把 `main` 回合（back-merge）到 `dev`。合并提交只存在于 `main` 上，不做这一步 GitHub 会显示 `dev`“落后 `main` N 个提交”，即使两边文件内容完全一致。如果 workflow 被禁用或因冲突停止，请手动执行：
 >
 > ```bash
 > git checkout dev
