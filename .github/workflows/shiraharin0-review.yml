@@ -15,12 +15,13 @@ permissions:
 
 concurrency:
   group: shiraharin0-review-${{ github.event.issue.number }}
-  cancel-in-progress: true
+  # 不能让 bot 自己发布的评论取消正在跑的 review。
+  cancel-in-progress: false
 
 jobs:
   review:
     name: On-demand review as ShirahaRin0
-    if: ${{ github.event.issue.pull_request != null && contains(github.event.comment.body, '/review') }}
+    if: ${{ github.event.comment.user.type != 'Bot' && github.event.issue.pull_request != null && contains(github.event.comment.body, '/review') }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
