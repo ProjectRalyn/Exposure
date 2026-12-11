@@ -79,19 +79,31 @@ jobs:
             const text = [last.body || '', ...scoped.map((c) => c.body || '')].join('\n');
             const blocking = /(严重|高|critical|high|blocker)/i.test(text);
 
+            const pick = (arr) => arr[Math.floor(Math.random() * arr.length)];
+
             if (!blocking) {
+              const dismissMsg = pick([
+                'Looks good — the concerns I raised are addressed, so I\'m lifting my change request. Thanks for the fixes!\n\n— ShirahaRin',
+                'All clear now — I\'ve withdrawn my earlier change request. Nice work.\n\n— ShirahaRin',
+                'Re-checked it and I\'m happy now, so I\'m taking back my request for changes. \n\n— ShirahaRin',
+              ]);
               for (const r of mine.filter((r) => r.state === 'CHANGES_REQUESTED')) {
                 await github.rest.pulls.dismissReview({
                   owner, repo, pull_number, review_id: r.id,
-                  message: 'A newer ShirahaRin0 review found no blocking issues.',
+                  message: dismissMsg,
                 });
               }
               core.info('No blocking findings; cleared prior change requests (no auto-approve).');
               return;
             }
 
+            const requestBody = pick([
+              'Hey — I spotted a few high-severity things I\'d rather not see go into `main`. Details are in the inline comments; push a fix and I\'ll take another look.\n\n— ShirahaRin',
+              'I\'m not comfortable sending this to `main` yet — there are high-severity findings in the inline comments. Fix them up and I\'ll re-review.\n\n— ShirahaRin',
+              'Not quite ready for `main` in my book — see the high-severity notes inline. Happy to re-review once they\'re addressed.\n\n— ShirahaRin',
+            ]);
             await github.rest.pulls.createReview({
               owner, repo, pull_number,
               event: 'REQUEST_CHANGES',
-              body: 'ShirahaRin0 found high/critical issues; please address them before merging.',
+              body: requestBody,
             });

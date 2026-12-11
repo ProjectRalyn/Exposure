@@ -91,7 +91,14 @@ jobs:
           opencode run --standalone --model opencode/deepseek-v4.1-flash-free "$(cat /tmp/prompt.txt)" > /tmp/answer.raw 2>/tmp/answer.err || true
           sed -E 's/\x1b\[[0-9;]*m//g' /tmp/answer.raw | sed -E '/^> build/d' | sed -E '/./,$!d' > /tmp/answer.md || true
           if [ ! -s /tmp/answer.md ]; then
-            echo "ShirahaRin0 could not answer right now (model call failed or quota exhausted)." > /tmp/answer.md
+            {
+              printf '%s\n' \
+                "Sorry — I couldn't get to that just now (my model is unavailable or out of quota). Try me again in a bit?" \
+                "Hmm, I hit a snag answering that — my model is unavailable or out of quota right now. Ping me again shortly?" \
+                | shuf -n1
+              echo
+              echo "— ShirahaRin"
+            } > /tmp/answer.md
           fi
           echo "----- answer -----"
           cat /tmp/answer.md

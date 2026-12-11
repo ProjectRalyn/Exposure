@@ -95,7 +95,14 @@ jobs:
           opencode run --standalone --model opencode/deepseek-v4.1-flash-free "$(cat /tmp/prompt.txt)" > /tmp/review.raw 2>/tmp/review.err || true
           sed -E 's/\x1b\[[0-9;]*m//g' /tmp/review.raw | sed -E '/^> build/d' | sed -E '/./,$!d' > /tmp/review.md || true
           if [ ! -s /tmp/review.md ]; then
-            echo "ShirahaRin0 could not run the review right now (model call failed or quota exhausted)." > /tmp/review.md
+            {
+              printf '%s\n' \
+                "Sorry — I couldn't run the review just now (my model is unavailable or out of quota). Try again in a bit?" \
+                "Hmm, my model is unavailable or out of quota right now, so I can't review this yet. Ping me again shortly?" \
+                | shuf -n1
+              echo
+              echo "— ShirahaRin"
+            } > /tmp/review.md
           fi
           echo "----- review -----"
           cat /tmp/review.md
