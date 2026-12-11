@@ -2,71 +2,152 @@
 
 [English](CONTRIBUTING.md) | **简体中文**
 
-## 分支模型
+感谢你对 Exposure 的关注！无论是反馈 Bug、完善文档、补充界面翻译，还是提交代码，我们都非常欢迎你的参与。
 
-Exposure 采用双分支模型：
+---
 
-| 分支 | 用途 | 推送方 |
-| :--- | :--- | :--- |
-| `dev` | 默认集成分支，日常开发提交全部进入此分支。 | 维护者与贡献者 |
-| `main` | 稳定、可发布分支，仅通过 `dev` → `main` 的 PR 评审合并更新。 | 合并 PR 时更新 |
+## 贡献方式
 
-```
-功能开发 ──► dev ──► Pull Request ──► main ──► 打标签 ──► GitHub Release
-```
+- **反馈 Bug** — 提交 Issue 并附上清晰的复现步骤，帮助维护者快速定位问题。
+- **提出功能建议** — 在编写大规模改动前，先通过 Issue 讨论新特性、协议调整或体验优化方案。
+- **完善文档与国际化** — 修正错别字、补充部署说明，或更新 Web 界面翻译（参见 [web/I18N.md](web/I18N.md)）。
+- **提交代码** — 认领尚未解决的 Issue 或修复问题，并向 `dev` 分支发起 Pull Request。
 
-GitHub 默认分支保持 **`main`**：它是稳定的对外分支，安装脚本与 Release 都以它为准；`dev` 是集成分支。功能 PR 的 base 选 `dev`，只有发布 PR 的 base 选 `main`。
+---
 
-- **默认提交到 `dev`。** 开始工作前先执行 `git checkout dev && git pull`。
-- **不要直接向 `main` 提交。** 仓库内置了 pre-commit 钩子，会拒绝在 `main` 上的提交；每个克隆只需启用一次：
+## 提交 Issue
 
-  ```bash
-  git config core.hooksPath .githooks
-  ```
+在创建新 Issue 之前，请先搜索已有 Issue，确认问题是否已被反馈。
 
-  如确需直接提交，可用 `ALLOW_MAIN_COMMIT=1 git commit ...` 临时绕过。
-- **通过 GitHub 上的 PR 晋级代码：** 发起 `dev` → `main` 的 PR，等待检查与评审通过后合并，不要在本地直接 push `main`。
-- **不要直接向 `main` 发起 PR。** 唯一允许指向 `main` 的 PR 是 collaborator 从 `dev` 发起的发布 PR；其他指向 `main` 的 PR 会被 bot（`.github/workflows/pr-policy.yml`）自动评论并关闭。
-- **版本从 `main` 发布。** 合并后在该提交上打标签（`vX.Y.Z`）并发布 GitHub Release，`.github/workflows/release.yml` 会自动构建二进制。
+提交 Bug 报告时，建议包含以下信息：
+- Exposure 版本或提交哈希（`exposure --version` 或 `git rev-parse --short HEAD`）
+- 操作系统与架构（例如 `Linux x86_64`、`macOS arm64`）
+- 相关的配置或拓扑片段（**请务必脱敏，移除所有密钥、Token 和密码**）
+- 复现步骤，以及实际表现与预期表现的差异
+- 相关日志输出
 
-## 本地工作流
+> **安全漏洞说明：** 如发现安全漏洞，请**不要**公开提交 Issue，请通过 GitHub Security Advisories 或邮件私下联系维护者。
+
+---
+
+## 本地开发环境
+
+### 环境要求
+
+- **Rust 工具链**（2024 edition，需包含 `rustfmt` 与 `clippy` 组件）
+- **Node.js**（v22+）与 **pnpm**（v10+），用于构建 Web 管理界面
+
+### 本地构建
 
 ```bash
-# 从集成分支开始
-git checkout dev
-git pull --ff-only main dev
+# 1. 构建 Web 管理面板与 PoW 验证页资源
+pnpm --dir web install --frozen-lockfile
+pnpm --dir web build
 
-# 改动较大时从 dev 拉出主题分支
-git checkout -b feat/my-change
-# ... 提交 ...
-git checkout dev
-git merge --ff-only feat/my-change
-git push main dev
-
-# 功能 PR：base: dev  <-  compare: feat/my-change
-# 发布 PR：base: main <-  compare: dev
+# 2. 构建 Rust 工作区
+cargo build --workspace
 ```
 
-小修复可以直接提交到 `dev`。请沿用现有提交风格，使用 Conventional Commits（`feat:`、`fix:`、`docs:`、`chore:`、`refactor:`、`test:`）保持历史清晰。
+如果你只修改 Rust 代码且无需重新构建前端，可以复用已有的 `web/dist` 目录：
 
-## 发起 PR 前
+```bash
+EXPOSURE_USE_PREBUILT_WEB=1 cargo build --workspace
+```
+
+### 目录结构
+
+- `crates/exposure-core` — 配置结构、密码学原语、线协议、分段存储与内嵌前端资源
+- `crates/exposure-link` — 后量子加密多传输层网格与 QoS 调度
+- `crates/exposure-node` — 节点运行时（Ingress、Relay、Egress、Maintainer、WAF、EdgeCache、EvilPot）
+- `crates/exposure-control` — 控制面、拓扑编译器、SQLite 持久化与 Web UI API
+- `crates/exposure-cli` — `exposure` 命令行入口与端到端网格集成测试
+- `web/` — 基于原生 HTML/CSS/JS 的控制面板与 PoW 验证页前端
+
+关于架构与协议细节，请参阅 [DESIGN.zh-CN.md](DESIGN.zh-CN.md)。
+
+---
+
+## 分支规范与提交流程
+
+Exposure 维护两个长期分支：
+
+- **`dev`** — 日常集成分支。**所有功能开发与问题修复的 PR 都必须以 `dev` 为目标分支。**
+- **`main`** — 稳定发布分支，仅通过维护者发起的 `dev` → `main` 发布 PR 进行更新。
+
+> [!NOTE]
+> 直接向 `main` 发起的其他 PR 会被 CI 自动关闭。
+
+### 发起 Pull Request
+
+1. 在 GitHub 上 **Fork** 本仓库，并将你的 Fork 克隆到本地：
+
+   ```bash
+   git clone https://github.com/<your-username>/Exposure.git
+   cd Exposure
+   git remote add upstream https://github.com/ProjectRalyn/Exposure.git
+   ```
+
+2. 基于 `upstream/dev` 创建功能分支：
+
+   ```bash
+   git fetch upstream
+   git checkout -b feat/short-description upstream/dev
+   ```
+
+3. 完成修改后，按照 [Conventional Commits](https://www.conventionalcommits.org/) 规范提交代码（如 `feat:`、`fix:`、`docs:`、`refactor:`、`test:`、`chore:`）：
+
+   ```bash
+   git commit -m "fix(node): handle idle stream timeout cleanly"
+   ```
+
+   *（可选）* 如果你有上游仓库的直接推送权限，可在本地启用仓库自带的 pre-commit 钩子，防止误向 `main` 提交：
+
+   ```bash
+   git config core.hooksPath .githooks
+   ```
+
+4. 将分支 **Push** 到你的 Fork，并在 `ProjectRalyn/Exposure` 上发起目标分支为 **`dev`** 的 Pull Request。请按照 PR 模板（`.github/pull_request_template.md`）简要说明变更内容、原因以及对配置或部署的影响。
+
+---
+
+## 检查与测试
+
+在发起或更新 PR 前，请在本地运行相关检查：
+
+### Rust
 
 ```bash
 cargo fmt --all -- --check
-cargo test --workspace
-pnpm --dir web install --frozen-lockfile
-pnpm --dir web build
-pnpm --dir web i18n:check
+cargo clippy --workspace --all-targets
+cargo test --workspace --lib --bins
 ```
 
-PR 描述中请写清变更摘要、动机，以及对部署或配置的影响。`.github/pull_request_template.md` 模板已包含必要条目。
+如需运行端到端网格集成测试：
 
-## 合并策略
+```bash
+cargo test -p exposure-cli --test e2e_mesh -- --test-threads=1
+```
 
-- 功能 PR 目标为 `dev`；发布 PR 目标为 `main`，来源为 `dev`。
-- 主题分支建议使用 **Squash merge**，`dev` → `main` 建议使用 **Merge commit**，以便追溯发布历史。
-- 合并后 `main` 即为发布基准，`dev` 继续接收新开发内容。
+### Web 前端
 
-## 仓库设置（维护者）
+```bash
+pnpm --dir web build
+pnpm --dir web i18n:check
+node --test web/scripts/log-grouping.test.mjs
+```
 
-GitHub 默认分支保持 `main`，让新克隆和安装说明落在稳定代码上。在 **Settings → Branches** 中保护 `main`（要求 PR、要求检查通过、禁止直接 push）；`dev` 可选只要求检查通过。无需修改默认分支。
+如果在 `web/` 中新增或修改了界面文案，请运行 `pnpm --dir web i18n:extract` 并按 [web/I18N.md](web/I18N.md) 更新语言文件。
+
+---
+
+## 评审建议
+
+- 尽量让每个 PR 聚焦于单一问题或功能，方便快速评审。
+- 为新功能或 Bug 修复补充相应的单元测试或集成测试。
+- 避免在同一个 PR 中混入无关的格式化或大范围重构。
+
+---
+
+## 开源协议
+
+向 Exposure 提交贡献即表示你同意你的代码将基于 [MIT License](LICENSE) 发布。
