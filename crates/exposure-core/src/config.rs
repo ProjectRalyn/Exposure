@@ -931,6 +931,7 @@ impl Default for GeoPolicyConfig {
 
 /// Reusable Antibot / PoW challenge policy set (decoupled from Buckets, GeoBlock, and WAF).
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AntibotProfile {
     #[serde(default)]
     pub antibot: AntibotMode,
@@ -1039,6 +1040,7 @@ pub struct RuleMatch {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct IngressRule {
     #[serde(default)]
     pub name: Option<String>,
@@ -1218,6 +1220,7 @@ pub struct ResolvedPages {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct IngressConfig {
     #[serde(default)]
     pub listeners: Vec<IngressListener>,
@@ -2228,6 +2231,7 @@ fn default_pull_interval() -> u64 {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct IngressDefaults {
     #[serde(default = "default_server_header")]
     pub server_header: String,
@@ -2393,6 +2397,7 @@ impl Default for LinkListenerDefaults {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct TopologyDefaults {
     #[serde(default)]
     pub ingress: IngressDefaults,
@@ -2801,5 +2806,34 @@ target_nodes: ["ingress-hk"]
     fn ingress_config_accepts_null_geoip() {
         let parsed: super::IngressConfig = serde_json::from_str(r#"{"geoip": null}"#).unwrap();
         assert_eq!(parsed.geoip, super::GeoIpConfig::default());
+    }
+
+    #[test]
+    fn legacy_security_fields_fail_closed() {
+        // Removed guard profiles must be rejected instead of silently dropping edge security.
+        assert!(
+            serde_yaml::from_str::<super::TopologyDefaults>(
+                "guard:\n  waf:\n    mode: block\n"
+            )
+            .is_err()
+        );
+        assert!(
+            serde_yaml::from_str::<super::IngressConfig>(
+                "guards:\n  web:\n    antibot: challenge\n"
+            )
+            .is_err()
+        );
+        assert!(
+            serde_yaml::from_str::<super::IngressRule>(
+                "match:\n  host: example.com\nservice_tag: svc\nnext_peer: local\nguard: web\n"
+            )
+            .is_err()
+        );
+        assert!(
+            serde_yaml::from_str::<super::AntibotProfile>(
+                "allow_cidrs:\n  - 10.0.0.0/8\n"
+            )
+            .is_err()
+        );
     }
 }
