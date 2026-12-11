@@ -53,15 +53,11 @@ jobs:
             echo "should_run=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Setup Node
+      - name: Install OpenCode (pinned)
         if: steps.check.outputs.should_run == 'true'
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020  # v4
-        with:
-          node-version: 22
-
-      - name: Install OpenCode
-        if: steps.check.outputs.should_run == 'true'
-        run: npm install --global @opencode/cli
+        run: |
+          curl -fsSL https://opencode.ai/v2/install | bash -s -- --version 2.5.1 --no-modify-path
+          echo "$HOME/.opencode/bin" >> "$GITHUB_PATH"
 
       - name: Fetch context
         if: steps.check.outputs.should_run == 'true'

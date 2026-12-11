@@ -1,8 +1,9 @@
 name: ShirahaRin0 on-demand review
 
 # collaborator 在任意 PR（含 fork -> dev）评论 /review，按需审一遍改动。
-# 信任规则：仓库协作者/组织成员自动信任（API 查），普通 contributor 拒绝。
-# 安全：取 diff 与跑模型分两步，模型步骤拿不到 App token、也不 checkout。
+# 信任规则：仓库协作者/组织成员自动信任（API 查 permission），普通 contributor 拒绝。
+# 安全：取 diff 与跑模型分两步，模型步骤拿不到 App token、也不 checkout；
+#       取不到非空 diff 就不发布 review（避免空 diff 被当成"No findings"）。
 on:
   issue_comment:
     types: [created]
@@ -35,51 +36,51 @@ jobs:
         env:
           BODY: ${{ github.event.comment.body }}
           USER_LOGIN: ${{ github.event.comment.user.login }}
-          ASSOC: ${{ github.event.comment.author_association }}
           GH_TOKEN: ${{ steps.app.outputs.token || github.token }}
           APP_ID: ${{ vars.SHIRAHARIN0_APP_ID }}
           IS_PR: ${{ github.event.issue.pull_request != null }}
         run: |
-          echo "user=$USER_LOGIN assoc=$ASSOC is_pr=$IS_PR"
+          echo "user=$USER_LOGIN is_pr=$IS_PR"
           PERM="none"
           if [ -n "$USER_LOGIN" ]; then
             PERM=$(gh api "repos/${{ github.repository }}/collaborators/$USER_LOGIN/permission" --jq .permission 2>/dev/null || echo none)
           fi
           echo "permission=$PERM"
-          trusted="false"
-          if [ "$PERM" = "admin" ] || [ "$PERM" = "maintain" ] || [ "$PERM" = "write" ]; then trusted="true"; fi
-          if [ -n "$APP_ID" ] && [ "$IS_PR" = "true" ] && [ "$trusted" = "true" ] && printf '%s' "$BODY" | grep -q '/review'; then
+          if [ -n "$APP_ID" ] && [ "$IS_PR" = "true" ] && { [ "$PERM" = "admin" ] || [ "$PERM" = "maintain" ] || [ "$PERM" = "write" ]; } && printf '%s' "$BODY" | grep -q '/review'; then
             echo "should_run=true" >> "$GITHUB_OUTPUT"
           else
             echo "should_run=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Setup Node
+      - name: Install OpenCode (pinned)
         if: steps.check.outputs.should_run == 'true'
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020  # v4
-        with:
-          node-version: 22
-
-      - name: Install OpenCode
-        if: steps.check.outputs.should_run == 'true'
-        run: npm install --global @opencode/cli
+        run: |
+          curl -fsSL https://opencode.ai/v2/install | bash -s -- --version 2.5.1 --no-modify-path
+          echo "$HOME/.opencode/bin" >> "$GITHUB_PATH"
 
       - name: Fetch context
+        id: fetch
         if: steps.check.outputs.should_run == 'true'
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
           PR: ${{ github.event.issue.number }}
         run: |
           set -euo pipefail
-          gh pr view "$PR" --repo "${{ github.repository }}" --json title,body,baseRefName,headRefName > /tmp/pr.json || true
-          gh pr diff "$PR" --repo "${{ github.repository }}" > /tmp/diff.patch || true
+          gh pr view "$PR" --repo "${{ github.repository }}" --json title,body,baseRefName,headRefName > /tmp/pr.json
+          if ! gh pr diff "$PR" --repo "${{ github.repository }}" > /tmp/diff.patch; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"; echo "diff fetch failed" >&2; exit 0
+          fi
+          if [ ! -s /tmp/diff.patch ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"; echo "empty diff" >&2; exit 0
+          fi
+          echo "skip=false" >> "$GITHUB_OUTPUT"
           {
             echo "You are a senior security and performance reviewer. Review this pull request."
             echo "PR info:"
             cat /tmp/pr.json 2>/dev/null || true
             echo
             echo "Diff (truncated to 40000 chars):"
-            head -c 40000 /tmp/diff.patch 2>/dev/null || true
+            head -c 40000 /tmp/diff.patch
             echo
             echo "Report only real, actionable issues. For each: severity (critical/high/medium/low), file and line, and a concrete fix."
             echo "If there are no actionable issues, say 'No actionable findings.' Answer in English."
@@ -88,7 +89,7 @@ jobs:
 
       - name: Review
         id: review
-        if: steps.check.outputs.should_run == 'true'
+        if: steps.check.outputs.should_run == 'true' && steps.fetch.outputs.skip != 'true'
         run: |
           set -euo pipefail
           opencode run --standalone --model opencode/deepseek-v4.1-flash-free "$(cat /tmp/prompt.txt)" > /tmp/review.raw 2>/tmp/review.err || true
@@ -100,7 +101,7 @@ jobs:
           cat /tmp/review.md
 
       - name: Post review
-        if: steps.check.outputs.should_run == 'true'
+        if: steps.check.outputs.should_run == 'true' && steps.fetch.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
           PR: ${{ github.event.issue.number }}
