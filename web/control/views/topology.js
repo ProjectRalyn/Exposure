@@ -1,7 +1,7 @@
 // Physical Mesh Topology Canvas & Service Route Tracer (Non-Destructive, rAF-Throttled)
 import { themeColors } from "../charts.js";
 import { t } from "../i18n.js";
-import { resolveServiceTargetIngresses } from "../store.js";
+import { defaultNodeSpec, resolveServiceTargetIngresses, rolesFromAny, shortestPathBFS } from "../store.js";
 import {
   createViewShell,
   el,
@@ -17,11 +17,11 @@ import {
 } from "../ui.js";
 
 const POS_STORAGE_KEY = "exposure_topo_positions_v2";
-const NODE_W = 196;
+const NODE_W = 188;
 const NODE_DEFAULT_H = 98;
 const GRID_STEP = 20;
-const MM_W = 148;
-const MM_H = 96;
+const MM_W = 140;
+const MM_H = 90;
 const SVG_NS = "http://www.w3.org/2000/svg";
 
 function loadPositions() {
@@ -82,11 +82,11 @@ function joinTransportAddr(scheme, rest) {
   return `${scheme}://${cleanRest}`;
 }
 
-export function createTopologyView({ api, store, navigate }) {
+export function createTopologyView({ api, store, navigate, openHostDrawer = null }) {
   const state = {
     positions: loadPositions(),
     nodeHeights: {},
-    selected: null, // { type: 'node', tag } | { type: 'link', index }
+    selected: null, // { type: 'node', tag } | { type: 'ghost', tag } | { type: 'link', index }
     connectMode: false,
     connectSource: null,
     view: { tx: 30, ty: 30, scale: 1 },
@@ -116,14 +116,46 @@ export function createTopologyView({ api, store, navigate }) {
     };
   }
 
+  function getUnmanagedLiveNodes() {
+    const specNodes = store.spec.nodes || {};
+    return (store.liveNodes || []).filter((ln) => ln.node_tag && !specNodes[ln.node_tag]);
+  }
+
+  function getAllVisibleTags() {
+    return [
+      ...Object.keys(store.spec.nodes || {}),
+      ...getUnmanagedLiveNodes().map((ln) => ln.node_tag),
+    ];
+  }
+
+  function importUnmanagedHost(tag) {
+    const live = (store.liveNodes || []).find((ln) => ln.node_tag === tag);
+    if (!live || store.spec.nodes?.[tag]) return;
+    store.mutate((s) => {
+      const n = defaultNodeSpec();
+      n.roles = rolesFromAny(live.roles);
+      s.nodes[tag] = n;
+    });
+    state.selected = { type: "node", tag };
+    showToast(t("Added host '{tag}' to draft", { tag }));
+    update("mutate");
+  }
+
   function nodeRect(tag) {
     const p = state.positions[tag] || { x: 40, y: 40 };
     return { x: p.x, y: p.y, w: NODE_W, h: state.nodeHeights[tag] || NODE_DEFAULT_H };
   }
 
   function ensurePositions() {
-    const tags = Object.keys(store.spec.nodes || {});
+    const tags = getAllVisibleTags();
+    const tagSet = new Set(tags);
     let changed = false;
+    for (const k of Object.keys(state.positions)) {
+      if (!tagSet.has(k)) {
+        delete state.positions[k];
+        changed = true;
+      }
+    }
     tags.forEach((tag, idx) => {
       if (!state.positions[tag]) {
         state.positions[tag] = { x: 40 + (idx % 3) * 260, y: 40 + Math.floor(idx / 3) * 170 };
@@ -163,6 +195,8 @@ export function createTopologyView({ api, store, navigate }) {
       else if (r.maintainer) cols.maintainer.push(tag);
       else cols.other.push(tag);
     }
+    const ghostTags = getUnmanagedLiveNodes().map((ln) => ln.node_tag);
+    if (ghostTags.length) cols.other.push(...ghostTags);
     const ordered = [cols.ingress, cols.relay, cols.egress, cols.maintainer, cols.other].filter((c) => c.length > 0);
     ordered.forEach((colTags, ci) => {
       colTags.forEach((tag, ri) => {
@@ -175,7 +209,7 @@ export function createTopologyView({ api, store, navigate }) {
   }
 
   function fitToView() {
-    const tags = Object.keys(store.spec.nodes || {});
+    const tags = getAllVisibleTags();
     const canvas = el("topo-canvas");
     if (!canvas) return;
     if (!tags.length) {
@@ -194,25 +228,26 @@ export function createTopologyView({ api, store, navigate }) {
     }
     const rect = canvas.getBoundingClientRect();
     if (rect.width < 50 || rect.height < 50) return;
-    const pad = 64;
+    const availW = Math.max(140, rect.width - 210);
+    const availH = Math.max(140, rect.height - 130);
     const scale = Math.max(
       0.4,
       Math.min(
         1.25,
         Math.min(
-          rect.width / Math.max(100, maxX - minX + pad * 2),
-          rect.height / Math.max(100, maxY - minY + pad * 2)
+          availW / Math.max(100, maxX - minX),
+          availH / Math.max(100, maxY - minY)
         )
       )
     );
     state.view.scale = scale;
-    state.view.tx = (rect.width - (maxX - minX) * scale) / 2 - minX * scale;
-    state.view.ty = (rect.height - (maxY - minY) * scale) / 2 - minY * scale;
+    state.view.tx = rect.width * 0.46 - ((minX + maxX) / 2) * scale;
+    state.view.ty = rect.height * 0.46 - ((minY + maxY) / 2) * scale;
     applyViewportTransform();
   }
 
   function focusNode(tag) {
-    if (!store.spec.nodes?.[tag]) return;
+    if (!store.spec.nodes?.[tag] && !getUnmanagedLiveNodes().some((ln) => ln.node_tag === tag)) return;
     const p = state.positions[tag] || { x: 40, y: 40 };
     const h = state.nodeHeights[tag] || NODE_DEFAULT_H;
     const canvas = el("topo-canvas");
@@ -222,7 +257,7 @@ export function createTopologyView({ api, store, navigate }) {
       state.view.ty = rect.height / 2 - (p.y + h / 2) * state.view.scale;
       applyViewportTransform();
     }
-    state.selected = { type: "node", tag };
+    state.selected = store.spec.nodes?.[tag] ? { type: "node", tag } : { type: "ghost", tag };
     update("select");
   }
 
@@ -240,19 +275,47 @@ export function createTopologyView({ api, store, navigate }) {
 
   function getTracedSets() {
     if (!state.tracedService) return null;
-    const matching = (store.compiledPaths || []).filter((p) => p.service_tag === state.tracedService);
     const nodes = new Set();
     const edgePairs = new Set();
     let hasErr = false;
-    for (const p of matching) {
-      if (!p.valid) hasErr = true;
-      (p.hops || []).forEach((h, i) => {
-        nodes.add(h);
-        if (i + 1 < p.hops.length) {
-          edgePairs.add(`${h}->${p.hops[i + 1]}`);
-          edgePairs.add(`${p.hops[i + 1]}->${h}`);
+
+    if (!store.dirty) {
+      const matching = (store.compiledPaths || []).filter((p) => p.service_tag === state.tracedService);
+      if (matching.length > 0) {
+        for (const p of matching) {
+          if (!p.valid) hasErr = true;
+          (p.hops || []).forEach((h, i) => {
+            nodes.add(h);
+            if (i + 1 < p.hops.length) {
+              edgePairs.add(`${h}->${p.hops[i + 1]}`);
+              edgePairs.add(`${p.hops[i + 1]}->${h}`);
+            }
+          });
         }
-      });
+        return { nodes, edgePairs, hasErr };
+      }
+    }
+
+    const svc = store.spec.services?.[state.tracedService];
+    if (svc) {
+      const ingresses = resolveServiceTargetIngresses(store.spec, svc);
+      const egressTag = svc.egress?.node || "";
+      for (const ing of ingresses) {
+        const hops = egressTag ? shortestPathBFS(store.spec.links || [], ing, egressTag) : null;
+        if (hops && hops.length) {
+          hops.forEach((h, i) => {
+            nodes.add(h);
+            if (i + 1 < hops.length) {
+              edgePairs.add(`${h}->${hops[i + 1]}`);
+              edgePairs.add(`${hops[i + 1]}->${h}`);
+            }
+          });
+        } else {
+          nodes.add(ing);
+          if (egressTag) nodes.add(egressTag);
+          hasErr = true;
+        }
+      }
     }
     return { nodes, edgePairs, hasErr };
   }
@@ -285,16 +348,20 @@ export function createTopologyView({ api, store, navigate }) {
     if (!fromTag || !toTag || fromTag === toTag) return;
     const toNode = store.spec.nodes[toTag];
     const fromNode = store.spec.nodes[fromTag];
+    if (!fromNode || !toNode) return;
     const targetListen = toNode?.link_listener?.listen_addr || "0.0.0.0:10802";
     const targetIp = toNode?.external_ips?.[0] || `${toTag}.internal`;
     const dialAddr = rewriteListenAddrForDial(targetListen, targetIp);
     const isTunnel = fromNode?.roles?.egress && !fromNode?.link_listener;
     let newIdx = 0;
+    let peerTag = null;
     store.mutate((s) => {
+      const existingCount = (s.links || []).filter((l) => l.from === fromTag && (l.peer_tag || l.to) === toTag).length;
+      if (existingCount > 0) peerTag = `${toTag}-${existingCount + 1}`;
       s.links.push({
         from: fromTag,
         to: toTag,
-        peer_tag: null,
+        peer_tag: peerTag,
         mode: isTunnel ? "tunnel" : "on-demand",
         tunnel_direction: isTunnel ? "outbound" : null,
         bidirectional: !isTunnel,
@@ -306,13 +373,17 @@ export function createTopologyView({ api, store, navigate }) {
       newIdx = s.links.length - 1;
     });
     state.selected = { type: "link", index: newIdx };
-    showToast(
-      t("Created {mode} link: {from} → {to}", {
-        mode: isTunnel ? t("tunnel") : t("on-demand"),
-        from: fromTag,
-        to: toTag,
-      })
-    );
+    if (!toNode.link_listener) {
+      showToast(t("Target '{tag}' has no link listener enabled — configure its Mesh Listener to dial it.", { tag: toTag }), true);
+    } else {
+      showToast(
+        t("Created {mode} link: {from} → {to}", {
+          mode: isTunnel ? t("tunnel") : t("on-demand"),
+          from: fromTag,
+          to: toTag,
+        })
+      );
+    }
     update("mutate");
   }
 
@@ -321,8 +392,6 @@ export function createTopologyView({ api, store, navigate }) {
   function updateToolbarLabels() {
     patchText(el("btn-topo-connect"), t("Connect"));
     patchText(el("btn-topo-auto-layout"), t("Auto Layout"));
-    patchText(el("btn-topo-go-hosts"), t("Configure Host →"));
-    patchText(el("btn-topo-go-services"), t("Manage Services →"));
     patchText(el("btn-zoom-fit"), t("Fit"));
     patchText(el("btn-toggle-grid"), t("Grid"));
     patchText(el("btn-toggle-live"), t("Live"));
@@ -347,7 +416,7 @@ export function createTopologyView({ api, store, navigate }) {
       sel.dataset.sig = sig;
       sel.innerHTML =
         `<option value="">${esc(offLabel)}</option>` +
-        sorted.map((s) => `<option value="${esc(s)}">Trace: ${esc(s)}</option>`).join("");
+        sorted.map((s) => `<option value="${esc(s)}">${esc(t("Trace: {name}", { name: s }))}</option>`).join("");
     }
     syncInputValue(sel, state.tracedService);
   }
@@ -382,15 +451,12 @@ export function createTopologyView({ api, store, navigate }) {
     const midCtrl = { x: (cA.x + cB.x) / 2 + nx * curveOffset, y: (cA.y + cB.y) / 2 + ny * curveOffset };
     const start = rectAnchor(rA, curveOffset ? midCtrl : cB);
     const end = rectAnchor(rB, curveOffset ? midCtrl : cA);
-    const isInboundTunnel = link.mode === "tunnel" && link.tunnel_direction === "inbound";
-    const arrowFrom = isInboundTunnel ? end : start;
-    const arrowTo = isInboundTunnel ? start : end;
-    const d = `M ${arrowFrom.x.toFixed(1)} ${arrowFrom.y.toFixed(1)} Q ${midCtrl.x.toFixed(1)} ${midCtrl.y.toFixed(1)} ${arrowTo.x.toFixed(1)} ${arrowTo.y.toFixed(1)}`;
+    const d = `M ${start.x.toFixed(1)} ${start.y.toFixed(1)} Q ${midCtrl.x.toFixed(1)} ${midCtrl.y.toFixed(1)} ${end.x.toFixed(1)} ${end.y.toFixed(1)}`;
     const labelPos = {
-      x: 0.25 * arrowFrom.x + 0.5 * midCtrl.x + 0.25 * arrowTo.x,
-      y: 0.25 * arrowFrom.y + 0.5 * midCtrl.y + 0.25 * arrowTo.y,
+      x: 0.25 * start.x + 0.5 * midCtrl.x + 0.25 * end.x,
+      y: 0.25 * start.y + 0.5 * midCtrl.y + 0.25 * end.y,
     };
-    return { d, labelPos, isInboundTunnel };
+    return { d, labelPos };
   }
 
   function getOrCreateEdgeDom(group, idx) {
@@ -459,7 +525,7 @@ export function createTopologyView({ api, store, navigate }) {
       const entry = getOrCreateEdgeDom(group, idx);
       entry.g.dataset.linkIdx = String(idx);
 
-      const { d, labelPos, isInboundTunnel } = computeEdgeGeometry(link, idx, pairGroups);
+      const { d, labelPos } = computeEdgeGeometry(link, idx, pairGroups);
       const isSelected = state.selected?.type === "link" && state.selected.index === idx;
       const isTraced = traced ? traced.edgePairs.has(`${link.from}->${link.to}`) : false;
       const isDimmed = Boolean(traced && !isTraced && !isSelected);
@@ -482,7 +548,7 @@ export function createTopologyView({ api, store, navigate }) {
         stroke = traced.hasErr ? tc.danger : tc.accent;
       }
 
-      const isBidi = link.mode === "on-demand";
+      const isBidi = link.mode === "on-demand" && link.bidirectional !== false;
 
       patchAttr(entry.g, "opacity", isDimmed ? "0.22" : null);
       patchAttr(entry.hit, "d", d);
@@ -493,18 +559,17 @@ export function createTopologyView({ api, store, navigate }) {
       patchAttr(entry.vis, "marker-end", marker);
       patchAttr(entry.vis, "marker-start", isBidi ? marker : null);
 
-      let lblText =
+      const baseLbl =
         link.mode === "tunnel"
-          ? isInboundTunnel
-            ? "tunnel · in"
-            : "tunnel · out"
+          ? "tunnel"
           : isBidi
           ? "on-demand ⇄"
-          : "on-demand";
+          : "on-demand →";
+      let lblText = baseLbl;
       if (liveH) {
         const rtt = liveH.rtt_ms != null ? `${liveH.rtt_ms}ms` : "";
         const q = liveH.queued_requests > 0 ? ` · Q:${liveH.queued_requests}` : "";
-        lblText = `${liveH.state}${rtt ? ` · ${rtt}` : ""}${q}`;
+        lblText = `${baseLbl} · ${liveH.state}${rtt ? ` ${rtt}` : ""}${q}`;
       }
       const badgeW = Math.max(66, lblText.length * 6.4 + 14);
       entry.badgeW = badgeW;
@@ -588,10 +653,11 @@ export function createTopologyView({ api, store, navigate }) {
         <span data-n-ip style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"></span>
         <span data-n-state></span>
       </div>
-      <div class="node-port port-e" title="Drag to link"></div>
+      <div class="node-port port-e" title="${esc(t("Drag to link"))}"></div>
     `;
 
     card.querySelector(".node-port.port-e").addEventListener("mousedown", (ev) => {
+      if (card.dataset.ghost === "1") return;
       ev.stopPropagation();
       ev.preventDefault();
       const canvasRect = el("topo-canvas")?.getBoundingClientRect() || null;
@@ -605,6 +671,10 @@ export function createTopologyView({ api, store, navigate }) {
       ev.stopPropagation();
       const nodeTag = card.dataset.nodeTag;
       if (state.connectMode) {
+        if (card.dataset.ghost === "1") {
+          showToast(t("Import host '{tag}' into draft before linking", { tag: nodeTag }), true);
+          return;
+        }
         if (!state.connectSource) {
           state.connectSource = nodeTag;
           syncNodes();
@@ -639,7 +709,8 @@ export function createTopologyView({ api, store, navigate }) {
     card.addEventListener("click", (ev) => {
       ev.stopPropagation();
       if (state.connectMode || state.suppressCanvasClick) return;
-      state.selected = { type: "node", tag: card.dataset.nodeTag };
+      const tag = card.dataset.nodeTag;
+      state.selected = card.dataset.ghost === "1" ? { type: "ghost", tag } : { type: "node", tag };
       update("select");
     });
 
@@ -652,25 +723,38 @@ export function createTopologyView({ api, store, navigate }) {
     ensurePositions();
     const liveMap = store.liveNodeMap();
     const traced = getTracedSets();
-    const entries = Object.entries(store.spec.nodes || {});
+    const entries = [
+      ...Object.entries(store.spec.nodes || {}).map(([tag, node]) => [tag, { node, isGhost: false }]),
+      ...getUnmanagedLiveNodes().map((ln) => [ln.node_tag, { node: { roles: rolesFromAny(ln.roles), external_ips: [], link_listener: null }, isGhost: true, live: ln }]),
+    ];
 
     reconcileList(layer, entries, {
       getKey: ([tag]) => tag,
       create: createNodeCard,
-      update: (card, [tag, node]) => {
+      update: (card, [tag, item]) => {
+        const { node, isGhost } = item;
         const pos = state.positions[tag] || { x: 40, y: 40 };
-        const live = liveMap.get(tag);
-        const isSelected = state.selected?.type === "node" && state.selected.tag === tag;
+        const live = item.live || liveMap.get(tag);
+        const isSelected =
+          (isGhost ? state.selected?.type === "ghost" : state.selected?.type === "node") && state.selected.tag === tag;
         const isConnSrc = state.connectMode && state.connectSource === tag;
         const isTraced = traced ? traced.nodes.has(tag) : false;
         const isDimmed = Boolean(traced && !isTraced && !isSelected);
 
         card.dataset.nodeTag = tag;
+        card.dataset.ghost = isGhost ? "1" : "0";
         patchClass(card, "selected", isSelected);
+        patchClass(card, "ghost", isGhost);
         card.style.left = `${pos.x}px`;
         card.style.top = `${pos.y}px`;
         card.style.opacity = isDimmed ? "0.32" : "";
         card.style.borderColor = isConnSrc ? "var(--warn)" : isTraced && !isSelected ? "var(--accent-hi)" : "";
+
+        const portEl = card.querySelector(".node-port.port-e");
+        if (portEl) {
+          patchClass(portEl, "hidden", isGhost);
+          patchAttr(portEl, "title", t("Drag to link"));
+        }
 
         const dot = card.querySelector("[data-n-dot]");
         const dotCls = !live ? "draft" : live.online ? "online" : "offline";
@@ -680,8 +764,8 @@ export function createTopologyView({ api, store, navigate }) {
 
         const revEl = card.querySelector("[data-n-rev]");
         if (revEl) {
-          const drift = Boolean(live && store.latestRevision && live.config_revision !== store.latestRevision);
-          patchText(revEl, live ? live.config_revision || "—" : "draft");
+          const drift = Boolean(!isGhost && live && store.latestRevision && live.config_revision !== store.latestRevision);
+          patchText(revEl, isGhost ? t("UNMANAGED") : live ? live.config_revision || "—" : t("DRAFT"));
           revEl.style.color = drift ? "var(--warn)" : "";
           revEl.style.borderColor = drift ? "var(--warn)" : "";
         }
@@ -691,12 +775,19 @@ export function createTopologyView({ api, store, navigate }) {
           ["ingress", "relay", "egress", "maintainer"]
             .filter((r) => node.roles?.[r])
             .map((r) => `<span class="role-chip ${r}">${r}</span>`)
-            .join("") || `<span class="muted-sm">no roles</span>`;
+            .join("") || `<span class="muted-sm">${esc(t("no roles"))}</span>`;
         patchHtml(rolesEl, rolesHtml, { guardFocus: false });
 
-        const ipMeta = node.external_ips?.length ? node.external_ips[0] : node.link_listener?.listen_addr || "outbound";
+        const ipMeta = isGhost
+          ? t("Click to import")
+          : node.external_ips?.length
+            ? node.external_ips[0]
+            : node.link_listener?.listen_addr || t("outbound");
         patchText(card.querySelector("[data-n-ip]"), ipMeta);
-        patchText(card.querySelector("[data-n-state]"), live ? (live.online ? "ONLINE" : "OFFLINE") : "DRAFT");
+        patchText(
+          card.querySelector("[data-n-state]"),
+          isGhost ? (live?.online ? t("ONLINE") : t("OFFLINE")) : live ? (live.online ? t("ONLINE") : t("OFFLINE")) : t("DRAFT")
+        );
 
         if (card.offsetHeight > 0) state.nodeHeights[tag] = card.offsetHeight;
       },
@@ -709,7 +800,7 @@ export function createTopologyView({ api, store, navigate }) {
     const edgesG = el("topo-mm-edges");
     const nodesG = el("topo-mm-nodes");
     if (!edgesG || !nodesG) return;
-    const tags = Object.keys(store.spec.nodes || {});
+    const tags = getAllVisibleTags();
     if (!tags.length) {
       edgesG.textContent = "";
       nodesG.textContent = "";
@@ -750,8 +841,9 @@ export function createTopologyView({ api, store, navigate }) {
     const nodesHtml = tags
       .map((tag) => {
         const r = nodeRect(tag);
-        const sel = state.selected?.type === "node" && state.selected.tag === tag;
-        return `<rect x="${mx(r.x)}" y="${my(r.y)}" width="${Math.max(4, r.w * sc).toFixed(1)}" height="${Math.max(3, r.h * sc).toFixed(1)}" rx="1.5" fill="${sel ? tc.warn : tc.accent}" />`;
+        const sel = (state.selected?.type === "node" || state.selected?.type === "ghost") && state.selected.tag === tag;
+        const isGhost = !nodes[tag];
+        return `<rect x="${mx(r.x)}" y="${my(r.y)}" width="${Math.max(4, r.w * sc).toFixed(1)}" height="${Math.max(3, r.h * sc).toFixed(1)}" rx="1.5" fill="${sel ? tc.warn : isGhost ? tc.muted : tc.accent}" opacity="${isGhost ? "0.65" : "1"}" />`;
       })
       .join("");
 
@@ -783,6 +875,11 @@ export function createTopologyView({ api, store, navigate }) {
 
   function computeInspectorKey() {
     if (!state.selected) return "empty";
+    if (state.selected.type === "ghost") {
+      if (store.spec.nodes?.[state.selected.tag]) return `node:${state.selected.tag}`;
+      const exists = getUnmanagedLiveNodes().some((ln) => ln.node_tag === state.selected.tag);
+      return exists ? `ghost:${state.selected.tag}` : "empty";
+    }
     if (state.selected.type === "node") {
       if (!store.spec.nodes?.[state.selected.tag]) return "empty";
       return `node:${state.selected.tag}`;
@@ -790,7 +887,33 @@ export function createTopologyView({ api, store, navigate }) {
     const idx = state.selected.index;
     const link = store.spec.links?.[idx];
     if (!link) return "empty";
-    return `link:${idx}:${link.mode}:${Boolean(link.bidirectional)}:${(link.endpoints || []).length}:${(link.reverse_endpoints || []).length}`;
+    return `link:${idx}:${link.mode}:${link.bidirectional !== false}:${(link.endpoints || []).length}:${(link.reverse_endpoints || []).length}`;
+  }
+
+  function mountGhostInspector(box, tag) {
+    const live = getUnmanagedLiveNodes().find((ln) => ln.node_tag === tag);
+    const roles = rolesFromAny(live?.roles);
+    const rolesHtml =
+      ["ingress", "relay", "egress", "maintainer"]
+        .filter((r) => roles[r])
+        .map((r) => `<span class="role-chip ${r}">${r}</span>`)
+        .join("") || `<span class="muted-sm">${esc(t("no roles"))}</span>`;
+    box.innerHTML = `
+      <div class="topo-insp-head">
+        <div class="topo-insp-head-meta">
+          <div class="topo-insp-title-row">
+            <div class="inspector-title mono">${esc(tag)}</div>
+            <span class="pill warn">${esc(t("UNMANAGED"))}</span>
+          </div>
+          <div class="tag-list">${rolesHtml}</div>
+        </div>
+        <button type="button" id="ins-import-host" class="btn sm primary">${esc(t("Add to Draft"))}</button>
+      </div>
+      <div class="insp-body">
+        <p class="muted-sm">${esc(t("This live host is connected to Control but not yet declared in your topology draft. Import it to edit listeners, roles, and mesh links."))}</p>
+      </div>
+    `;
+    el("ins-import-host")?.addEventListener("click", () => importUnmanagedHost(tag));
   }
 
   function mountEmptyInspector(box) {
@@ -866,7 +989,10 @@ export function createTopologyView({ api, store, navigate }) {
       </div>
     `;
 
-    el("ins-edit-host")?.addEventListener("click", () => navigate("hosts", { editHost: tag }));
+    el("ins-edit-host")?.addEventListener("click", () => {
+      if (openHostDrawer) openHostDrawer(tag);
+      else navigate("hosts", { editHost: tag });
+    });
     el("ins-edit-svcs")?.addEventListener("click", () => navigate("services"));
     el("ins-node-links")?.addEventListener("click", (ev) => {
       const row = ev.target.closest("[data-ins-sel-link]");
@@ -1020,6 +1146,7 @@ export function createTopologyView({ api, store, navigate }) {
     if (!link) return;
     const maxMbps = link.max_bandwidth_bps ? (link.max_bandwidth_bps / 125000).toFixed(2).replace(/\.?0+$/, "") : "";
     const isOnDemand = link.mode === "on-demand";
+    const isBidi = isOnDemand && link.bidirectional !== false;
 
     box.innerHTML = `
       <div class="topo-insp-head">
@@ -1027,7 +1154,7 @@ export function createTopologyView({ api, store, navigate }) {
           <div class="inspector-title">${esc(t("Mesh Link"))}</div>
           <div class="topo-insp-route" id="lk-pair-sub">
             <span class="topo-insp-node-pill">${esc(link.from)}</span>
-            <span>${isOnDemand ? "↔" : "→"}</span>
+            <span>${isBidi ? "↔" : "→"}</span>
             <span class="topo-insp-node-pill">${esc(link.to)}</span>
           </div>
         </div>
@@ -1039,7 +1166,7 @@ export function createTopologyView({ api, store, navigate }) {
         <div class="inspector-sec">
           <div class="inspector-sec-head"><span>${esc(t("Link Mode"))}</span></div>
           <div class="topo-mode-seg" role="group" aria-label="${esc(t("Link Mode"))}">
-            <button type="button" class="topo-mode-btn ${isOnDemand ? "active" : ""}" data-lk-mode-btn="on-demand">${esc(t("On-Demand (Bidirectional)"))}</button>
+            <button type="button" class="topo-mode-btn ${isOnDemand ? "active" : ""}" data-lk-mode-btn="on-demand">${esc(t("On-Demand"))}</button>
             <button type="button" class="topo-mode-btn ${!isOnDemand ? "active" : ""}" data-lk-mode-btn="tunnel">${esc(t("Reverse Tunnel (NAT)"))}</button>
           </div>
         </div>
@@ -1055,13 +1182,21 @@ export function createTopologyView({ api, store, navigate }) {
           </div>
           ${
             isOnDemand
-              ? `<div class="muted-sm">${esc(t("On-demand links operate in bidirectional mode. Supports tcp, tls, quic, ws, wss, h2c, h2, and unix transports."))}</div>`
-              : `<label><span>${esc(t("Expected Client IP/CIDR (optional)"))}</span>
+              ? `<label class="check-inline" style="margin-top:4px;">
+                  <input type="checkbox" id="lk-bidi" ${isBidi ? "checked" : ""} />
+                  <span>${esc(t("Bidirectional (peer can also initiate dialing back)"))}</span>
+                </label>`
+              : ""
+          }
+          ${
+            !isBidi
+              ? `<label><span>${esc(t("Expected Client IP/CIDR (optional)"))}</span>
                   <input id="lk-exp-ip" type="text" class="mono" value="${esc(link.expected_client_addr || "")}" placeholder="203.0.113.5" />
                 </label>
                 <div class="btn-row">
                   <button type="button" id="lk-swap" class="btn sm" style="width:100%;">⇄ ${esc(t("Swap Dialer / Target"))}</button>
                 </div>`
+              : `<div class="muted-sm">${esc(t("Supports tcp, tls, quic, ws, wss, h2c, h2, and unix transports."))}</div>`
           }
         </div>
 
@@ -1074,7 +1209,7 @@ export function createTopologyView({ api, store, navigate }) {
         </div>
 
         ${
-          isOnDemand
+          isBidi
             ? `<div class="inspector-sec">
                 <div class="inspector-sec-head">
                   <span id="lk-rev-head" class="mono" style="font-size:11.5px;">${esc(link.to)} → ${esc(link.from)} · ${esc(t("Reverse Endpoints"))} (${(link.reverse_endpoints || []).length})</span>
@@ -1101,7 +1236,15 @@ export function createTopologyView({ api, store, navigate }) {
         const l = s.links[idx];
         if (!l) return;
         [l.from, l.to] = [l.to, l.from];
-        [l.endpoints, l.reverse_endpoints] = [l.reverse_endpoints || [], l.endpoints || []];
+        if (l.mode === "on-demand") {
+          [l.endpoints, l.reverse_endpoints] = [l.reverse_endpoints || [], l.endpoints || []];
+        }
+      });
+      update("mutate");
+    });
+    el("lk-bidi")?.addEventListener("change", (ev) => {
+      store.mutate((s) => {
+        if (s.links[idx]) s.links[idx].bidirectional = ev.target.checked;
       });
       update("mutate");
     });
@@ -1228,10 +1371,10 @@ export function createTopologyView({ api, store, navigate }) {
   function patchLinkInspector(idx) {
     const link = store.spec.links?.[idx];
     if (!link) return;
-    const isOnDemand = link.mode === "on-demand";
+    const isBidi = link.mode === "on-demand" && link.bidirectional !== false;
     patchHtml(
       el("lk-pair-sub"),
-      `<span class="topo-insp-node-pill">${esc(link.from)}</span><span>${isOnDemand ? "↔" : "→"}</span><span class="topo-insp-node-pill">${esc(link.to)}</span>`,
+      `<span class="topo-insp-node-pill">${esc(link.from)}</span><span>${isBidi ? "↔" : "→"}</span><span class="topo-insp-node-pill">${esc(link.to)}</span>`,
       { guardFocus: false }
     );
     const box = el("topo-inspector");
@@ -1241,7 +1384,7 @@ export function createTopologyView({ api, store, navigate }) {
       });
     }
     syncInputValue(el("lk-ptag"), link.peer_tag || "");
-    if (!isOnDemand) {
+    if (!isBidi) {
       syncInputValue(el("lk-exp-ip"), link.expected_client_addr || "");
     }
     const maxMbps = link.max_bandwidth_bps ? (link.max_bandwidth_bps / 125000).toFixed(2).replace(/\.?0+$/, "") : "";
@@ -1251,12 +1394,14 @@ export function createTopologyView({ api, store, navigate }) {
     const liveEl = el("lk-live-health");
     if (liveEl) {
       if (liveLink) {
-        const dotCls = liveLink.state === "online" || liveLink.state === "connected" ? "ok" : liveLink.degraded_reason ? "warn" : "err";
+        const dotCls = liveLink.state === "UP" ? "online" : liveLink.state === "DEGRADED" ? "draft" : "offline";
+        const rttText = liveLink.rtt_ms != null ? `${liveLink.rtt_ms}ms` : "—";
+        const lossText = liveLink.loss_rate != null ? `${(liveLink.loss_rate * 100).toFixed(1)}%` : "0%";
         patchClass(liveEl, "hidden", false);
         patchHtml(
           liveEl,
           `<span class="topo-live-state"><span class="live-dot ${dotCls}"></span><span>${esc(liveLink.state)}${liveLink.degraded_reason ? ` (${esc(liveLink.degraded_reason)})` : ""}</span></span>
-           <span>TX ${(liveLink.tx_bps / 125000).toFixed(2)} Mbps · ${esc(t("Queued"))} ${liveLink.queued_requests || 0}</span>`,
+           <span>RTT ${esc(rttText)} · Loss ${esc(lossText)} · TX ${(liveLink.tx_bps / 125000).toFixed(2)} Mbps · ${esc(t("Queued"))} ${liveLink.queued_requests || 0}</span>`,
           { guardFocus: false }
         );
       } else {
@@ -1283,10 +1428,14 @@ export function createTopologyView({ api, store, navigate }) {
     if (!box) return;
     const key = computeInspectorKey();
     if (key === "empty" && state.selected) state.selected = null;
+    if (key.startsWith("node:") && state.selected?.type === "ghost") {
+      state.selected = { type: "node", tag: state.selected.tag };
+    }
 
     if (box.dataset.inspectorKey !== key || reason === "lang") {
       box.dataset.inspectorKey = key;
       if (key === "empty") mountEmptyInspector(box);
+      else if (key.startsWith("ghost:")) mountGhostInspector(box, state.selected.tag);
       else if (key.startsWith("node:")) mountNodeInspector(box, state.selected.tag);
       else if (key.startsWith("link:")) mountLinkInspector(box, state.selected.index);
     }
@@ -1367,7 +1516,12 @@ export function createTopologyView({ api, store, navigate }) {
       state.dragNode = null;
     }
     if (state.panDrag) {
-      if (state.panDrag.moved) state.suppressCanvasClick = true;
+      if (state.panDrag.moved) {
+        state.suppressCanvasClick = true;
+        setTimeout(() => {
+          state.suppressCanvasClick = false;
+        }, 0);
+      }
       state.panDrag = null;
     }
     if (state.wireDrag) {
@@ -1375,7 +1529,7 @@ export function createTopologyView({ api, store, navigate }) {
       const from = state.wireDrag.fromTag;
       state.wireDrag = null;
       syncWirePreview();
-      if (hit?.dataset?.nodeTag && hit.dataset.nodeTag !== from) {
+      if (hit?.dataset?.nodeTag && hit.dataset.ghost !== "1" && hit.dataset.nodeTag !== from) {
         createLinkBetween(from, hit.dataset.nodeTag);
       }
     }
@@ -1413,13 +1567,12 @@ export function createTopologyView({ api, store, navigate }) {
                 <button type="button" id="btn-topo-connect" class="btn sm">${esc(t("Connect"))}</button>
                 <button type="button" id="btn-topo-auto-layout" class="btn sm">${esc(t("Auto Layout"))}</button>
                 <div class="toolbar-sep"></div>
-                <select id="topo-trace-select" class="select-sm" title="Highlight compiled service path">
+                <select id="topo-trace-select" class="select-sm" title="${esc(t("Highlight service mesh path"))}">
                   <option value="">${esc(t("Trace Service: Off"))}</option>
                 </select>
               </div>
               <div class="btn-row">
-                <button type="button" id="btn-topo-go-hosts" class="btn sm">${esc(t("Configure Host →"))}</button>
-                <button type="button" id="btn-topo-go-services" class="btn sm">${esc(t("Manage Services →"))}</button>
+                <span class="muted-sm">${esc(t("Drag right port to link · Click node or edge to inspect"))}</span>
               </div>
             </div>
 
@@ -1482,21 +1635,27 @@ export function createTopologyView({ api, store, navigate }) {
           syncNodes();
         });
         el("btn-topo-auto-layout")?.addEventListener("click", autoLayout);
-        el("btn-topo-go-hosts")?.addEventListener("click", () => navigate("hosts"));
-        el("btn-topo-go-services")?.addEventListener("click", () => navigate("services"));
         el("topo-trace-select")?.addEventListener("change", (ev) => {
           state.tracedService = ev.target.value;
           update("trace");
         });
 
-        el("btn-zoom-in")?.addEventListener("click", () => {
-          state.view.scale = Math.min(2, state.view.scale * 1.15);
+        const zoomBy = (factor) => {
+          const canvas = el("topo-canvas");
+          const rect = canvas?.getBoundingClientRect();
+          const cx = rect ? rect.width / 2 : 0;
+          const cy = rect ? rect.height / 2 : 0;
+          const nextScale = Math.max(0.35, Math.min(2.0, state.view.scale * factor));
+          const ratio = nextScale / state.view.scale;
+          if (rect) {
+            state.view.tx = cx - (cx - state.view.tx) * ratio;
+            state.view.ty = cy - (cy - state.view.ty) * ratio;
+          }
+          state.view.scale = nextScale;
           applyViewportTransform({ skipMinimapFull: true });
-        });
-        el("btn-zoom-out")?.addEventListener("click", () => {
-          state.view.scale = Math.max(0.35, state.view.scale / 1.15);
-          applyViewportTransform({ skipMinimapFull: true });
-        });
+        };
+        el("btn-zoom-in")?.addEventListener("click", () => zoomBy(1.15));
+        el("btn-zoom-out")?.addEventListener("click", () => zoomBy(1 / 1.15));
         el("btn-zoom-fit")?.addEventListener("click", fitToView);
         el("btn-toggle-grid")?.addEventListener("click", () => {
           state.snapGrid = !state.snapGrid;
@@ -1508,9 +1667,34 @@ export function createTopologyView({ api, store, navigate }) {
           syncEdges();
         });
 
+        el("topo-minimap")?.addEventListener("mousedown", (ev) => {
+          ev.stopPropagation();
+          if (ev.button !== 0 || !state.mmTransform) return;
+          const mm = el("topo-minimap");
+          const canvas = el("topo-canvas");
+          if (!mm || !canvas) return;
+          const mmRect = mm.getBoundingClientRect();
+          const cRect = canvas.getBoundingClientRect();
+          const { ox, oy, sc } = state.mmTransform;
+          const worldX = ox + (ev.clientX - mmRect.left) / sc;
+          const worldY = oy + (ev.clientY - mmRect.top) / sc;
+          state.view.tx = cRect.width / 2 - worldX * state.view.scale;
+          state.view.ty = cRect.height / 2 - worldY * state.view.scale;
+          applyViewportTransform({ skipMinimapFull: true });
+        });
+
         const canvas = el("topo-canvas");
         canvas?.addEventListener("mousedown", (ev) => {
-          if (ev.button !== 0 || ev.target.closest(".topo-node") || ev.target.closest(".topo-float-bar")) return;
+          if (
+            ev.button !== 0 ||
+            ev.target.closest(".topo-node") ||
+            ev.target.closest(".topo-float-bar") ||
+            ev.target.closest(".topo-minimap") ||
+            ev.target.closest(".topo-hint") ||
+            ev.target.closest(".topo-edge-pill")
+          ) {
+            return;
+          }
           state.panDrag = {
             startX: ev.clientX,
             startY: ev.clientY,

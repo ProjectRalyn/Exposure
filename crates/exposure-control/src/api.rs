@@ -542,52 +542,6 @@ fn restore_dns_provider_account(
     Ok(())
 }
 
-fn redact_api_bypass_headers(headers: &mut [String]) {
-    for h in headers {
-        if let Some((name, _)) = h.split_once(':') {
-            *h = format!("{}: {REDACTED_SECRET}", name.trim());
-        }
-    }
-}
-
-fn restore_api_bypass_headers(
-    new_headers: &mut [String],
-    old_headers: &[String],
-) -> Result<(), String> {
-    let mut seen_counts: std::collections::HashMap<String, usize> =
-        std::collections::HashMap::new();
-    for h in new_headers {
-        if let Some((name, val)) = h.split_once(':') {
-            let key = name.trim().to_ascii_lowercase();
-            let idx = {
-                let c = seen_counts.entry(key.clone()).or_insert(0);
-                let cur = *c;
-                *c += 1;
-                cur
-            };
-            if val.trim() == REDACTED_SECRET {
-                let matched = old_headers
-                    .iter()
-                    .filter(|oh| {
-                        oh.split_once(':')
-                            .map(|(on, _)| on.trim().to_ascii_lowercase() == key)
-                            .unwrap_or(false)
-                    })
-                    .nth(idx);
-                if let Some(old_h) = matched {
-                    *h = old_h.clone();
-                } else {
-                    return Err(format!(
-                        "API bypass header '{}' uses redacted placeholder without a matching prior header",
-                        name.trim()
-                    ));
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
 /// Redact all sensitive fields in `TopologySpec` before returning to API callers.
 fn redact_topology_spec(mut spec: TopologySpec) -> TopologySpec {
     if !spec.defaults.ingress.clearance_secret.is_empty() {
@@ -595,9 +549,6 @@ fn redact_topology_spec(mut spec: TopologySpec) -> TopologySpec {
     }
     if !spec.defaults.ingress.abuseipdb.api_key.is_empty() {
         spec.defaults.ingress.abuseipdb.api_key = REDACTED_SECRET.into();
-    }
-    for ab in spec.antibot_templates.values_mut() {
-        redact_api_bypass_headers(&mut ab.api_bypass_headers);
     }
     if let Some(ref mut gl) = spec.global_logger {
         if !gl.hmac_key.is_empty() {
@@ -610,12 +561,6 @@ fn redact_topology_spec(mut spec: TopologySpec) -> TopologySpec {
         }
         if !node.ingress.abuseipdb.api_key.is_empty() {
             node.ingress.abuseipdb.api_key = REDACTED_SECRET.into();
-        }
-        for g in node.ingress.guards.values_mut() {
-            redact_api_bypass_headers(&mut g.api_bypass_headers);
-        }
-        for ab in node.ingress.antibot_sets.values_mut() {
-            redact_api_bypass_headers(&mut ab.api_bypass_headers);
         }
     }
     for prov in spec.dns_providers.values_mut() {
@@ -663,15 +608,6 @@ fn restore_redacted_secrets(
         incoming.defaults.ingress.abuseipdb.api_key =
             existing.defaults.ingress.abuseipdb.api_key.clone();
     }
-    for (ab_name, new_ab) in &mut incoming.antibot_templates {
-        let old = existing
-            .antibot_templates
-            .get(ab_name)
-            .map(|ab| ab.api_bypass_headers.as_slice())
-            .unwrap_or(&[]);
-        restore_api_bypass_headers(&mut new_ab.api_bypass_headers, old)
-            .map_err(bad_redacted_secret)?;
-    }
     if let Some(new_gl) = &mut incoming.global_logger {
         if new_gl.hmac_key == REDACTED_SECRET {
             let Some(old_gl) = &existing.global_logger else {
@@ -710,22 +646,6 @@ fn restore_redacted_secrets(
                 )));
             }
             new_node.ingress.abuseipdb.api_key = old_k.to_string();
-        }
-        for (g_name, new_g) in &mut new_node.ingress.guards {
-            let old = old_node
-                .and_then(|n| n.ingress.guards.get(g_name))
-                .map(|g| g.api_bypass_headers.as_slice())
-                .unwrap_or(&[]);
-            restore_api_bypass_headers(&mut new_g.api_bypass_headers, old)
-                .map_err(bad_redacted_secret)?;
-        }
-        for (ab_name, new_ab) in &mut new_node.ingress.antibot_sets {
-            let old = old_node
-                .and_then(|n| n.ingress.antibot_sets.get(ab_name))
-                .map(|ab| ab.api_bypass_headers.as_slice())
-                .unwrap_or(&[]);
-            restore_api_bypass_headers(&mut new_ab.api_bypass_headers, old)
-                .map_err(bad_redacted_secret)?;
         }
     }
     for (p_name, new_p) in &mut incoming.dns_providers {

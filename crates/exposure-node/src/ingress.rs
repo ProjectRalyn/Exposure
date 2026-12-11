@@ -13,7 +13,7 @@ use dashmap::DashMap;
 use evilpot::ExploitVerificationStatus;
 use exposure_core::Result;
 use exposure_core::config::{
-    AbuseIpDbAction, AntibotMode, GeoRuleAction, GuardProfile, IngressConfig, IngressListener,
+    AbuseIpDbAction, AntibotMode, AntibotProfile, GeoRuleAction, IngressConfig, IngressListener,
     WafConfig, WafMode,
 };
 use exposure_core::crypto::{
@@ -41,6 +41,10 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::abuseipdb::{AbuseIpDbClient, AbuseReportFacts, ReportOutcome};
+use crate::antibot::{
+    AntibotDecision, AntibotEngine, ClientFingerprint, compute_server_suspicion_score_for_mode,
+    compute_suspicion_score, sanitize_redirect,
+};
 use crate::ban::{AutoBanManager, OffenseContext, OffenseKind};
 use crate::cache::{
     CACHE_STATUS_HEADER, CacheLookup, CachedEntry, EdgeCache, EffectiveCachePolicy,
@@ -54,10 +58,6 @@ use crate::egress::{
 };
 use crate::forwarder::Forwarder;
 use crate::geoip::GeoIpManager;
-use crate::guard::{
-    ClientFingerprint, GuardDecision, GuardEngine, compute_server_suspicion_score_for_mode,
-    compute_suspicion_score, matches_api_bypass, sanitize_redirect,
-};
 use crate::honeypot::{
     EVILPOT_HANDLE_TIMEOUT, EvilpotManager, MAX_EVILPOT_PATH_CHARS, MAX_EVILPOT_QUERY_CHARS,
     PayloadRepeatVerdict, TarpitBanHook, build_attack_signal, clamp_input_slice,
@@ -66,6 +66,7 @@ use crate::honeypot::{
 };
 use crate::logger::{AccessLogMeta, FpServerExtras, NodeLogger};
 use crate::quic_fp::{QuicInitialFpCache, QuicSniffUdpSocket};
+use crate::ratelimit::{RateLimitDecision, RateLimiter};
 use crate::tls::{ClientHelloSignal, DynamicCertResolver, peek_client_hello};
 use crate::waf::{CompiledCrsEngine, WafFinding, WafVerdict, is_path_exempt, should_inspect_body};
 
@@ -358,14 +359,12 @@ fn listener_key(l: &IngressListener) -> String {
 }
 
 fn needs_client_hello_fp(cfg: &IngressConfig) -> bool {
-    let guards_need = cfg.guards.values().any(|g| {
-        g.antibot != AntibotMode::Off
-            || g.waf.as_ref().map(|w| w.mode != WafMode::Off).unwrap_or(false)
-            || g.geo.as_ref().map(|gp| gp.enabled).unwrap_or(false)
-            || g.rate_limit_bucket.is_some()
-    });
+    let policy_needs = cfg.antibot_sets.values().any(|a| a.antibot != AntibotMode::Off)
+        || cfg.waf_sets.values().any(|w| w.mode != WafMode::Off)
+        || cfg.geo_sets.values().any(|g| g.enabled)
+        || !cfg.rate_limit_buckets.is_empty();
     let autoban_fp = cfg.auto_ban.enabled && cfg.auto_ban.ban_fingerprints;
-    guards_need || autoban_fp
+    policy_needs || autoban_fp
 }
 
 pub struct IngressServer {
@@ -374,7 +373,8 @@ pub struct IngressServer {
     cfg: Arc<RwLock<Arc<IngressConfig>>>,
     default_ttl: AtomicU8,
     forwarder: Arc<Forwarder>,
-    guard: Arc<GuardEngine>,
+    rate_limiter: Arc<RateLimiter>,
+    antibot: Arc<AntibotEngine>,
     cache: Arc<EdgeCache>,
     evilpot: Arc<EvilpotManager>,
     auto_ban: Arc<AutoBanManager>,
@@ -471,7 +471,8 @@ impl IngressServer {
             cfg: Arc::new(RwLock::new(Arc::new(cfg))),
             default_ttl: AtomicU8::new(default_ttl),
             forwarder,
-            guard: Arc::new(GuardEngine::new()),
+            rate_limiter: Arc::new(RateLimiter::new()),
+            antibot: Arc::new(AntibotEngine::new()),
             cache,
             evilpot,
             auto_ban,
@@ -550,23 +551,16 @@ impl IngressServer {
             !any_cache_enabled,
         );
         let any_evilpot_enabled = ingress_enabled
-            && (cfg.guards.values().any(|g| {
-                g.waf
-                    .as_ref()
-                    .map(|w| w.mode == WafMode::Evilpot)
-                    .unwrap_or(false)
-                    || g.geo
-                        .as_ref()
-                        .map(|gp| {
-                            gp.enabled
-                                && (gp.deny_action == GeoRuleAction::Evilpot
-                                    || gp.default_action == GeoRuleAction::Evilpot
-                                    || gp.unknown_action == GeoRuleAction::Evilpot
-                                    || gp.rules.iter().any(|r| r.action == GeoRuleAction::Evilpot))
-                        })
-                        .unwrap_or(false)
-            }) || (cfg.abuseipdb.enabled
-                && cfg.abuseipdb.high_risk_action == AbuseIpDbAction::Evilpot));
+            && (cfg.waf_sets.values().any(|w| w.mode == WafMode::Evilpot)
+                || cfg.geo_sets.values().any(|gp| {
+                    gp.enabled
+                        && (gp.deny_action == GeoRuleAction::Evilpot
+                            || gp.default_action == GeoRuleAction::Evilpot
+                            || gp.unknown_action == GeoRuleAction::Evilpot
+                            || gp.rules.iter().any(|r| r.action == GeoRuleAction::Evilpot))
+                })
+                || (cfg.abuseipdb.enabled
+                    && cfg.abuseipdb.high_risk_action == AbuseIpDbAction::Evilpot));
         self.evilpot
             .reconfigure(&cfg.evilpot, &cfg.server_header, any_evilpot_enabled)
             .await;
@@ -2210,41 +2204,32 @@ impl IngressServer {
         let is_cdn_cgi = path == "/cdn-cgi" || path.starts_with("/cdn-cgi/");
 
         // Resolve matched route early (pure in-memory O(rules)) so we can check AutoBan
-        // BEFORE spending AbuseIPDB API quota, WAF CPU, or Evilpot slots, while still honoring
-        // explicit `api_bypass_headers` and `allow_cidrs` on the target route.
+        // BEFORE spending AbuseIPDB API quota, WAF CPU, or Evilpot slots.
         let pre_matched_rule = if is_cdn_cgi {
             None
         } else {
             match_ingress_rule(&cfg.rules, &host, &path, client_ip, auth_sni).cloned()
         };
-        let pre_profile = pre_matched_rule
+        let pre_antibot = pre_matched_rule
             .as_ref()
-            .and_then(|r| r.guard.as_ref())
-            .filter(|g| !g.trim().is_empty())
-            .and_then(|g| cfg.guards.get(g));
-        let pre_verified_fp = self.guard.verified_fp_info(
-            pre_profile,
+            .and_then(|r| r.antibot.as_deref())
+            .map(str::trim)
+            .filter(|a| !a.is_empty())
+            .and_then(|a| cfg.antibot_sets.get(a));
+        let pre_verified_fp = self.antibot.verified_fp_info(
+            pre_antibot,
             &cfg.clearance_secret,
             &host,
             client_ip,
             req.headers(),
         );
         let req_js_fp_hash = pre_verified_fp.as_ref().map(|(h, _, _)| h.clone());
-        let is_api_bypassed = pre_profile
-            .map(|p| matches_api_bypass(p, req.headers()))
-            .unwrap_or(false);
-        let is_allowlisted_cidr = pre_profile
-            .map(|p| {
-                !p.allow_cidrs.is_empty()
-                    && exposure_core::routing::ip_matches_cidrs(client_ip, &p.allow_cidrs)
-            })
-            .unwrap_or(false);
 
         #[cfg(feature = "bench-timing")]
         { bench_timer.data.route_us = bench_timer.step_us(); }
         // Zero-cost early rejection for confirmed-banned IPs, JS fingerprints, and attacker-exclusive
         // composite TLS+UA fingerprints (catches keep-alive connections and rotating-IP attackers).
-        if !is_api_bypassed && !is_allowlisted_cidr && !is_exempt {
+        if !is_exempt {
             if let Some(ban_hit) =
                 self.auto_ban
                     .check_request(client_ip, tls_ja3, &ua_str, req_js_fp_hash.as_deref())
@@ -2413,7 +2398,7 @@ impl IngressServer {
                 }
             };
 
-            // Resolve the target route's GuardProfile (respects `url_prefix`-scoped guards!)
+            // Resolve the target route's decoupled policies (respects `url_prefix`-scoped rules!)
             let body_redirect = if method == http::Method::POST && path == "/cdn-cgi/verify" {
                 serde_json::from_slice::<serde_json::Value>(&body_bytes)
                     .ok()
@@ -2453,72 +2438,56 @@ impl IngressServer {
                     .body(full_body("421 Misdirected Request"))
                     .unwrap();
             }
-            let guard_profile = matched_rule
-                .and_then(|r| r.guard.as_ref())
-                .and_then(|g| cfg.guards.get(g));
-            let is_cdn_cgi_bypassed = guard_profile
-                .map(|p| matches_api_bypass(p, &headers))
-                .unwrap_or(false);
+            let cdn_antibot = matched_rule
+                .and_then(|r| r.antibot.as_deref())
+                .map(str::trim)
+                .filter(|k| !k.is_empty())
+                .and_then(|k| cfg.antibot_sets.get(k));
+            let cdn_geo = matched_rule
+                .and_then(|r| r.geo.as_deref())
+                .map(str::trim)
+                .filter(|k| !k.is_empty())
+                .and_then(|k| cfg.geo_sets.get(k));
+            let cdn_bucket = matched_rule
+                .and_then(|r| r.bucket.as_deref())
+                .map(str::trim)
+                .filter(|k| !k.is_empty())
+                .and_then(|k| cfg.rate_limit_buckets.get(k).map(|b| (k, b)));
 
-            // Enforce CIDR & Geo block policy on `/cdn-cgi/*`, and block PoW endpoints once the route bucket enters degraded mode.
+            // Enforce Geo block policy on `/cdn-cgi/*`, and block PoW endpoints once the route bucket enters degraded mode.
             // Exempt clients are only ever served the built-in assets/PoW payloads here — never blocked, geo-fenced or throttled.
-            if let Some(profile) = guard_profile.filter(|_| !is_exempt) {
-                match self.guard.evaluate_access_cidrs(profile, client_ip) {
-                    GuardDecision::Allow => {}
-                    GuardDecision::RateLimited {
-                        retry_after_secs,
-                        show_error_page,
-                    } => {
+            if !is_exempt {
+                if let Some(gp) = cdn_geo.filter(|gp| gp.enabled) {
+                    if let GeoDecision::Block { .. } = evaluate_geo_policy(
+                        gp,
+                        local_geo.as_ref(),
+                        !is_public_routable_ip(client_ip),
+                    ) {
+                        return Response::builder()
+                            .status(StatusCode::FORBIDDEN)
+                            .header(header::CACHE_CONTROL, "no-store")
+                            .header(RAY_ID_HEADER, &ray_id)
+                            .body(full_body("Access Denied by Region Policy"))
+                            .unwrap();
+                    }
+                }
+                if let Some((bname, bdef)) = cdn_bucket {
+                    if let Some(retry_after_secs) =
+                        self.rate_limiter.is_bucket_degraded(bname, bdef, client_ip)
+                    {
                         return build_rate_limit_response(
                             retry_after_secs,
-                            show_error_page,
+                            false,
                             false,
                             &ray_id,
                             cfg.resolved_pages.error.as_deref(),
                             accept_encoding(&headers),
                         );
                     }
-                    GuardDecision::Reject { status, .. } => {
-                        return Response::builder()
-                            .status(status)
-                            .header(RAY_ID_HEADER, &ray_id)
-                            .body(full_body("Access Denied"))
-                            .unwrap();
-                    }
-                    GuardDecision::ChallengeRedirect { .. } => {}
-                }
-                if !is_cdn_cgi_bypassed {
-                    if let Some(gp) = profile.geo.as_ref().filter(|gp| gp.enabled) {
-                        if let GeoDecision::Block { .. } = evaluate_geo_policy(
-                            gp,
-                            local_geo.as_ref(),
-                            !is_public_routable_ip(client_ip),
-                        ) {
-                            return Response::builder()
-                                .status(StatusCode::FORBIDDEN)
-                                .header(header::CACHE_CONTROL, "no-store")
-                                .header(RAY_ID_HEADER, &ray_id)
-                                .body(full_body("Access Denied by Region Policy"))
-                                .unwrap();
-                        }
-                    }
-                }
-                if let Some(retry_after_secs) =
-                    self.guard
-                        .is_bucket_degraded(profile, &cfg.rate_limit_buckets, client_ip)
-                {
-                    return build_rate_limit_response(
-                        retry_after_secs,
-                        false,
-                        false,
-                        &ray_id,
-                        cfg.resolved_pages.error.as_deref(),
-                        accept_encoding(&headers),
-                    );
                 }
             }
 
-            let (g_resp, verified_fp_sub) = self.guard.handle_cdn_cgi_with_pages(
+            let (g_resp, verified_fp_sub) = self.antibot.handle_cdn_cgi_with_pages(
                 &method,
                 &path,
                 &body_bytes,
@@ -2528,7 +2497,7 @@ impl IngressServer {
                 is_tls,
                 h3_enabled,
                 tls_signal,
-                guard_profile,
+                cdn_antibot,
                 &cfg.clearance_secret,
                 cfg.effective_js_fp_ttl_secs(),
                 Some(&cfg.resolved_pages),
@@ -2537,7 +2506,7 @@ impl IngressServer {
 
             let passed = path == "/cdn-cgi/verify" && g_resp.status == StatusCode::OK;
             let verify_rejected = path == "/cdn-cgi/verify" && g_resp.record_verify_offense;
-            let cfp_cls = crate::guard::classify_client(&headers);
+            let cfp_cls = crate::antibot::classify_client(&headers);
             let score = compute_suspicion_score(&headers, tls_signal);
 
             if verify_rejected && !is_exempt {
@@ -2671,7 +2640,7 @@ impl IngressServer {
         let rule = match pre_matched_rule {
             Some(r) => r,
             None => {
-                let cfp = crate::guard::classify_client(req.headers());
+                let cfp = crate::antibot::classify_client(req.headers());
                 let susp = compute_server_suspicion_score_for_mode(
                     req.headers(),
                     tls_signal,
@@ -2765,92 +2734,133 @@ impl IngressServer {
             }
         };
 
-        let client_fp = crate::guard::classify_client(req.headers());
+        let client_fp = crate::antibot::classify_client(req.headers());
         let fallback_fp_hash = short_sha256_hex(&format!("ua|{ua_str}|{al_str}"));
 
-        // Resolve attached Guard profile (fail closed on undefined guard name!)
-        let active_profile = if let Some(ref guard_name) = rule.guard {
-            if !guard_name.trim().is_empty() {
-                match cfg.guards.get(guard_name) {
-                    Some(p) => Some(p),
-                    None => {
-                        warn!(
-                            node = %self.node_tag,
-                            service = %rule.service_tag,
-                            guard = %guard_name,
-                            ray_id = %ray_id,
-                            "ingress rule references undefined guard profile; failing closed"
-                        );
-                        self.logger
-                            .record_access_log(
-                                "ingress",
-                                &rule.service_tag,
-                                &client_ip.to_string(),
-                                503,
-                                start.elapsed().as_secs_f64() * 1000.0,
-                                0,
-                                0,
-                                false,
-                                false,
-                                false,
-                                Some(format!("undefined guard profile: {guard_name}")),
-                                Some(client_fp.device_type.to_string()),
-                                Some(client_fp.browser_family.to_string()),
-                                Some(client_fp.os_family.to_string()),
-                                false,
-                                AccessLogMeta {
-                                    ray_id: Some(&ray_id),
-                                    method: Some(&method_str),
-                                    host: Some(&host),
-                                    path: Some(&path),
-                                    query: query_opt.as_deref(),
-                                    protocol: Some(protocol_str),
-                                    scheme: Some(scheme_str),
-                                    user_agent: Some(&ua_str),
-                                    referer: referer_opt.as_deref(),
-                                    action: Some("config_error"),
-                                    cache_status: None,
-                                    tls_ja3,
-                                    waf_rule_id: None,
-                                    waf_category: None,
-                                    suspicion_score: None,
-                                    client_country: local_country.as_deref(),
-                                    ..Default::default()
-                                },
-                            )
-                            .await;
-                        return build_ingress_5xx_response(
-                            StatusCode::SERVICE_UNAVAILABLE,
-                            &ray_id,
-                            rule.effective_intercept_errors(),
-                            cfg.resolved_pages.error.as_deref(),
-                            &accept_enc,
-                        );
-                    }
+        // Helper closure to fail closed (503) if any rule references an undefined policy set.
+        let mut config_error: Option<String> = None;
+        let active_bucket = rule
+            .bucket
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|name| match cfg.rate_limit_buckets.get(name) {
+                Some(b) => Some((name, b)),
+                None => {
+                    config_error.get_or_insert_with(|| format!("undefined bucket: {name}"));
+                    None
                 }
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+            });
+        let active_antibot = rule
+            .antibot
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|name| match cfg.antibot_sets.get(name) {
+                Some(a) => Some(a),
+                None => {
+                    config_error.get_or_insert_with(|| format!("undefined antibot set: {name}"));
+                    None
+                }
+            });
+        let active_waf = rule
+            .waf
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|name| match cfg.waf_sets.get(name) {
+                Some(w) => Some(w),
+                None => {
+                    config_error.get_or_insert_with(|| format!("undefined waf set: {name}"));
+                    None
+                }
+            });
+        let active_geo = rule
+            .geo
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|name| match cfg.geo_sets.get(name) {
+                Some(g) => Some(g),
+                None => {
+                    config_error.get_or_insert_with(|| format!("undefined geo set: {name}"));
+                    None
+                }
+            });
+
+        if let Some(err_msg) = config_error {
+            warn!(
+                node = %self.node_tag,
+                service = %rule.service_tag,
+                error = %err_msg,
+                ray_id = %ray_id,
+                "ingress rule references undefined security policy; failing closed"
+            );
+            self.logger
+                .record_access_log(
+                    "ingress",
+                    &rule.service_tag,
+                    &client_ip.to_string(),
+                    503,
+                    start.elapsed().as_secs_f64() * 1000.0,
+                    0,
+                    0,
+                    false,
+                    false,
+                    false,
+                    Some(err_msg),
+                    Some(client_fp.device_type.to_string()),
+                    Some(client_fp.browser_family.to_string()),
+                    Some(client_fp.os_family.to_string()),
+                    false,
+                    AccessLogMeta {
+                        ray_id: Some(&ray_id),
+                        method: Some(&method_str),
+                        host: Some(&host),
+                        path: Some(&path),
+                        query: query_opt.as_deref(),
+                        protocol: Some(protocol_str),
+                        scheme: Some(scheme_str),
+                        user_agent: Some(&ua_str),
+                        referer: referer_opt.as_deref(),
+                        action: Some("config_error"),
+                        cache_status: None,
+                        tls_ja3,
+                        waf_rule_id: None,
+                        waf_category: None,
+                        suspicion_score: None,
+                        client_country: local_country.as_deref(),
+                        ..Default::default()
+                    },
+                )
+                .await;
+            return build_ingress_5xx_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &ray_id,
+                rule.effective_intercept_errors(),
+                cfg.resolved_pages.error.as_deref(),
+                &accept_enc,
+            );
+        }
 
         let mut suspicion_score = compute_server_suspicion_score_for_mode(
             req.headers(),
             tls_signal,
             abuse_score,
-            active_profile
-                .map(|p| p.effective_browser_only())
+            active_antibot
+                .map(|a| a.effective_browser_only())
                 .unwrap_or(false),
         );
         let mut geo_score_boost: i16 = 0;
-        let geo_eval = active_profile.and_then(|profile| {
-            if is_api_bypassed || is_exempt {
+        let geo_eval = active_geo.filter(|gp| gp.enabled).and_then(|gp| {
+            if is_exempt {
                 return None;
             }
-            profile.geo.as_ref().filter(|gp| gp.enabled).map(|gp| {
-                evaluate_geo_policy(gp, local_geo.as_ref(), !is_public_routable_ip(client_ip))
-            })
+            Some(evaluate_geo_policy(
+                gp,
+                local_geo.as_ref(),
+                !is_public_routable_ip(client_ip),
+            ))
         });
         if let Some(ref gd) = geo_eval {
             let b = match gd {
@@ -2882,16 +2892,11 @@ impl IngressServer {
             client_country: local_country.as_deref(),
         };
 
-        // Phase A: Fast O(1) CIDR allow/deny + Token-Bucket Rate Limiting (stops volumetric floods
-        // and denied CIDRs BEFORE WAF body buffering or honeypot slot allocation).
-        if let Some(profile) = active_profile.filter(|_| !is_exempt) {
-            match self.guard.evaluate_access_and_rate_limit(
-                profile,
-                &cfg.rate_limit_buckets,
-                client_ip,
-            ) {
-                GuardDecision::Allow => {}
-                GuardDecision::RateLimited {
+        // Phase A: Token-Bucket Rate Limiting (stops volumetric floods BEFORE Geo, WAF body buffering, or Antibot).
+        if let Some((bucket_name, bucket_def)) = active_bucket.filter(|_| !is_exempt) {
+            match self.rate_limiter.check(bucket_name, bucket_def, client_ip) {
+                RateLimitDecision::Allow => {}
+                RateLimitDecision::RateLimited {
                     retry_after_secs,
                     show_error_page,
                 } => {
@@ -2949,64 +2954,11 @@ impl IngressServer {
                         &accept_enc,
                     );
                 }
-                GuardDecision::Reject { status, reason } => {
-                    self.logger
-                        .record_access_log(
-                            "ingress",
-                            &rule.service_tag,
-                            &client_ip.to_string(),
-                            status.as_u16(),
-                            start.elapsed().as_secs_f64() * 1000.0,
-                            0,
-                            0,
-                            false,
-                            false,
-                            false,
-                            Some(reason),
-                            Some(client_fp.device_type.to_string()),
-                            Some(client_fp.browser_family.to_string()),
-                            Some(client_fp.os_family.to_string()),
-                            false,
-                            log_ctx.meta("guard_reject", None, None, None),
-                        )
-                        .await;
-                    self.logger
-                        .record_fingerprint_with_extras(
-                            &rule.service_tag,
-                            &host,
-                            &client_ip.to_string(),
-                            &fallback_fp_hash,
-                            false,
-                            "none",
-                            &ua_str,
-                            &al_str,
-                            client_fp.device_type,
-                            client_fp.browser_family,
-                            client_fp.os_family,
-                            client_fp.is_bot,
-                            false,
-                            suspicion_score,
-                            tls_signal.map(|s| s.cipher_count as u16).unwrap_or(0),
-                            tls_signal.map(|s| s.has_alpn).unwrap_or(false),
-                            fp_extras.clone(),
-                            None,
-                            1,
-                            1,
-                            0,
-                        )
-                        .await;
-                    return Response::builder()
-                        .status(status)
-                        .header(RAY_ID_HEADER, &ray_id)
-                        .body(full_body("Access Denied"))
-                        .unwrap();
-                }
-                GuardDecision::ChallengeRedirect { .. } => {}
             }
         }
 
         // Phase A.5: Local Zero-Network GeoIP Region-Targeting Enforcement
-        if let (Some(profile), Some(gd)) = (active_profile, geo_eval) {
+        if let Some(gd) = geo_eval {
             match gd {
                 GeoDecision::Allow { .. } => {}
                 GeoDecision::Monitor { reason, .. } => {
@@ -3080,8 +3032,10 @@ impl IngressServer {
                         .unwrap();
                 }
                 GeoDecision::Challenge { reason, .. } => {
-                    if !self.guard.has_valid_clearance(
-                        profile,
+                    let default_antibot = AntibotProfile::default();
+                    let eff_antibot = active_antibot.unwrap_or(&default_antibot);
+                    if !self.antibot.has_valid_clearance(
+                        eff_antibot,
                         &cfg.clearance_secret,
                         &host,
                         client_ip,
@@ -3137,7 +3091,7 @@ impl IngressServer {
                         if is_nav {
                             let location = format!(
                                 "/cdn-cgi/?redirect={}",
-                                crate::guard::url_encode(&path_and_query)
+                                crate::antibot::url_encode(&path_and_query)
                             );
                             return Response::builder()
                                 .status(StatusCode::FOUND)
@@ -3206,13 +3160,11 @@ impl IngressServer {
         let mut waf_monitor_hit: Option<(Option<u32>, &'static str)> = None;
 
         // Phase B: Attack Identification -> Evilpot Time-Wasting -> Behavior Confirmation -> Auto-Ban!
-        // Runs BEFORE Guard Antibot Challenge/Reject so attack payloads & offensive scanners (including
+        // Runs BEFORE Antibot Challenge/Reject so attack payloads & offensive scanners (including
         // non-browser tools like sqlmap/curl/python) are diverted into Evilpot to waste attacker time,
         // verify exploit intent, and auto-ban IP + fingerprints instead of getting an instant 403.
-        if let Some(profile) = active_profile {
-            if let Some(waf_cfg) = profile.effective_waf() {
-                if !is_api_bypassed && !is_exempt {
-                    // 1. O(1) Canary Replay check (0-ns skip before any trap has fired)
+        if let Some(waf_cfg) = active_waf.filter(|w| !is_exempt && w.mode != WafMode::Off) {
+            // 1. O(1) Canary Replay check (0-ns skip before any trap has fired)
                     if let Some(canary_resp) = self
                         .try_handle_evilpot_canary(
                             waf_cfg,
@@ -3565,14 +3517,12 @@ impl IngressServer {
                                 .await;
                         }
                     }
-                }
-            }
         }
 
-        // Phase C: Entry Guard Antibot / Suspicion Scoring (non-browser-safe unless `browser_only: true`).
-        if let Some(profile) = active_profile.filter(|_| !is_exempt) {
-            match self.guard.evaluate_antibot_only_with_boost(
-                profile,
+        // Phase C: Antibot / Suspicion Scoring (non-browser-safe unless `browser_only: true`).
+        if let Some(ab_profile) = active_antibot.filter(|_| !is_exempt) {
+            match self.antibot.evaluate_with_boost(
+                ab_profile,
                 &cfg.clearance_secret,
                 client_ip,
                 &host,
@@ -3582,8 +3532,8 @@ impl IngressServer {
                 abuse_score,
                 geo_score_boost,
             ) {
-                GuardDecision::Allow | GuardDecision::RateLimited { .. } => {}
-                GuardDecision::Reject { status, reason } => {
+                AntibotDecision::Allow => {}
+                AntibotDecision::Reject { status, reason } => {
                     if reason.contains("headless") {
                         self.record_offense_and_maybe_alert(
                             &rule.service_tag,
@@ -3652,7 +3602,7 @@ impl IngressServer {
                         .body(full_body("Access Denied"))
                         .unwrap();
                 }
-                GuardDecision::ChallengeRedirect { location } => {
+                AntibotDecision::ChallengeRedirect { location } => {
                     if !is_browser_navigation(req.method(), req.headers()) {
                         self.logger
                             .record_access_log(
@@ -3765,7 +3715,7 @@ impl IngressServer {
 
         // Phase D: Enforce AbuseIPDB automatic high-risk IP mitigation (before Edge Cache & upstream)
         if let Some(ab_score) = abuse_score {
-            if !is_api_bypassed
+            if !is_exempt
                 && cfg.abuseipdb.enabled
                 && cfg.abuseipdb.high_risk_action != AbuseIpDbAction::Off
             {
@@ -3798,9 +3748,9 @@ impl IngressServer {
                             }
                         }
                         AbuseIpDbAction::Challenge => {
-                            let default_guard = GuardProfile::default();
-                            let eff_profile = active_profile.unwrap_or(&default_guard);
-                            if !self.guard.has_valid_clearance(
+                            let default_antibot = AntibotProfile::default();
+                            let eff_profile = active_antibot.unwrap_or(&default_antibot);
+                            if !self.antibot.has_valid_clearance(
                                 eff_profile,
                                 &cfg.clearance_secret,
                                 &host,
@@ -3880,7 +3830,7 @@ impl IngressServer {
                                 }
                                 let location = format!(
                                     "/cdn-cgi/?redirect={}",
-                                    crate::guard::url_encode(&path_and_query)
+                                    crate::antibot::url_encode(&path_and_query)
                                 );
                                 return Response::builder()
                                     .status(StatusCode::FOUND)
@@ -4015,18 +3965,18 @@ impl IngressServer {
         };
 
         // Decide BEFORE upstream forwarding whether this single HTML navigation needs passive JS FP beacon injection
-        let fp_inject_token = if self.guard.should_inject_fp_beacon(
+        let fp_inject_token = if self.antibot.should_inject_fp_beacon(
             req.method(),
             is_upgrade,
             client_ip,
             &host,
             req.headers(),
             &cfg.clearance_secret,
-            active_profile,
+            active_antibot,
             cfg.effective_js_fp_beacon(),
             rule.js_fp_beacon,
         ) {
-            Some(self.guard.mint_fp_token(
+            Some(self.antibot.mint_fp_token(
                 &cfg.clearance_secret,
                 &host,
                 client_ip,
@@ -5833,7 +5783,7 @@ mod tests {
     #[tokio::test]
     async fn exempt_client_gets_local_cdn_cgi_assets_and_is_never_challenged() {
         use exposure_core::config::{
-            AntibotMode, EgressConfig, GuardProfile, IngressRule, LoggerConfig, NodeRoles,
+            AntibotMode, AntibotProfile, EgressConfig, IngressRule, LoggerConfig, NodeRoles,
             RelayConfig, RuleMatch, SegmentConfig,
         };
         use exposure_link::LinkManager;
@@ -5875,10 +5825,10 @@ mod tests {
             Arc::clone(&logger),
         );
 
-        let mut guards = BTreeMap::new();
-        guards.insert(
-            "always-guard".to_string(),
-            GuardProfile {
+        let mut antibot_sets = BTreeMap::new();
+        antibot_sets.insert(
+            "always-antibot".to_string(),
+            AntibotProfile {
                 antibot: AntibotMode::Always,
                 ..Default::default()
             },
@@ -5892,13 +5842,13 @@ mod tests {
                 },
                 service_tag: "svc-web".into(),
                 next_peer: "missing-peer".into(),
-                guard: Some("always-guard".into()),
+                antibot: Some("always-antibot".into()),
                 js_fp_beacon: Some(false),
                 intercept_errors: Some(false),
                 cache: None,
                 ..Default::default()
             }],
-            guards,
+            antibot_sets,
             // Test client is 127.0.0.1: exempting it must not strip edge-owned `/cdn-cgi/*` serving.
             exempt_ips: vec!["127.0.0.1".into()],
             ..Default::default()
@@ -5977,8 +5927,8 @@ mod tests {
     #[tokio::test]
     async fn live_ingress_waf_evilpot_diverts_verifies_canary_and_caps_cc_flood() {
         use exposure_core::config::{
-            EgressConfig, GuardProfile, IngressRule, LoggerConfig, NodeRoles, RelayConfig,
-            RuleMatch, SegmentConfig, WafConfig,
+            EgressConfig, IngressRule, LoggerConfig, NodeRoles, RelayConfig, RuleMatch,
+            SegmentConfig, WafConfig,
         };
         use exposure_link::LinkManager;
         use std::collections::BTreeMap;
@@ -6022,14 +5972,11 @@ mod tests {
             Arc::clone(&logger),
         );
 
-        let mut guards = BTreeMap::new();
-        guards.insert(
-            "ep-guard".to_string(),
-            GuardProfile {
-                waf: Some(WafConfig {
-                    mode: WafMode::Evilpot,
-                    ..Default::default()
-                }),
+        let mut waf_sets = BTreeMap::new();
+        waf_sets.insert(
+            "ep-waf".to_string(),
+            WafConfig {
+                mode: WafMode::Evilpot,
                 ..Default::default()
             },
         );
@@ -6047,13 +5994,13 @@ SecRule REQUEST_URI|ARGS "@rx (?i)(?:union\s+select|or\s+1=1|<script)" "id:94210
                 },
                 service_tag: "svc-web".into(),
                 next_peer: "missing-peer".into(),
-                guard: Some("ep-guard".into()),
+                waf: Some("ep-waf".into()),
                 intercept_errors: Some(false),
                 js_fp_beacon: Some(false),
                 cache: None,
                 ..Default::default()
             }],
-            guards,
+            waf_sets,
             server_header: "exposure-custom-sentinel".into(),
             ..Default::default()
         };
@@ -6163,7 +6110,7 @@ SecRule REQUEST_URI|ARGS "@rx (?i)(?:union\s+select|or\s+1=1|<script)" "id:94210
     #[tokio::test]
     async fn live_ingress_evilpot_closes_rule_gaps_and_preserves_xss_session_chain() {
         use exposure_core::config::{
-            AntibotMode, EgressConfig, GuardProfile, IngressRule, LoggerConfig, NodeRoles,
+            AntibotMode, AntibotProfile, EgressConfig, IngressRule, LoggerConfig, NodeRoles,
             RelayConfig, RuleMatch, SegmentConfig, WafConfig,
         };
         use exposure_link::LinkManager;
@@ -6208,20 +6155,31 @@ SecRule REQUEST_URI|ARGS "@rx (?i)(?:union\s+select|or\s+1=1|<script)" "id:94210
             Arc::clone(&logger),
         );
 
-        let mut guards = BTreeMap::new();
-        guards.insert(
-            "ep-challenge-guard".to_string(),
-            GuardProfile {
+        let mut antibot_sets = BTreeMap::new();
+        antibot_sets.insert(
+            "ep-challenge".to_string(),
+            AntibotProfile {
                 antibot: AntibotMode::Challenge,
                 challenge_threshold: 50,
-                waf: Some(WafConfig {
-                    mode: WafMode::Evilpot,
-                    ..Default::default()
-                }),
+                ..Default::default()
+            },
+        );
+        let mut waf_sets = BTreeMap::new();
+        waf_sets.insert(
+            "ep-waf".to_string(),
+            WafConfig {
+                mode: WafMode::Evilpot,
                 ..Default::default()
             },
         );
         let cfg = IngressConfig {
+            crs_rules: exposure_core::crs::parse_crs_conf(
+                "REQUEST-930-942-TEST.conf",
+                r#"SecRule REQUEST_URI|ARGS "@rx (?i)(?:\.\./|/etc/passwd)" "id:930100,phase:2,block,msg:'Path Traversal',tag:'attack-lfi',severity:'CRITICAL'"
+SecRule REQUEST_URI|ARGS "@rx (?i)(?:;|\|)\s*(?:id|ls|echo)\b" "id:932100,phase:2,block,msg:'OS Command Injection',tag:'attack-rce',severity:'CRITICAL'"
+SecRule REQUEST_URI|ARGS "@rx (?i)<script" "id:941100,phase:2,block,msg:'XSS',tag:'attack-xss',severity:'CRITICAL'"
+SecRule REQUEST_URI|ARGS "@rx (?i)(?:union\s+select|or\s+1=1)" "id:942100,phase:2,block,msg:'SQLi',tag:'attack-sqli',severity:'CRITICAL'""#,
+            ).0,
             rules: vec![IngressRule {
                 name: Some("main".into()),
                 r#match: RuleMatch {
@@ -6230,13 +6188,15 @@ SecRule REQUEST_URI|ARGS "@rx (?i)(?:union\s+select|or\s+1=1|<script)" "id:94210
                 },
                 service_tag: "svc-web".into(),
                 next_peer: "missing-peer".into(),
-                guard: Some("ep-challenge-guard".into()),
+                antibot: Some("ep-challenge".into()),
+                waf: Some("ep-waf".into()),
                 intercept_errors: Some(false),
                 js_fp_beacon: Some(false),
                 cache: None,
                 ..Default::default()
             }],
-            guards,
+            antibot_sets,
+            waf_sets,
             server_header: "nginx".into(),
             // Disable auto-ban in this multi-payload rule-coverage test so one loopback client
             // can exercise all 6 sequential SQLi/CMDi/XSS/canary traps in a row. The whole point
@@ -6363,7 +6323,7 @@ SecRule REQUEST_URI|ARGS "@rx (?i)(?:union\s+select|or\s+1=1|<script)" "id:94210
     #[tokio::test]
     async fn abuseipdb_proactively_queries_on_any_request_and_records_in_fingerprints() {
         use exposure_core::config::{
-            AbuseIpDbConfig, AntibotMode, EgressConfig, GuardProfile, IngressRule, LoggerConfig,
+            AbuseIpDbConfig, AntibotMode, AntibotProfile, EgressConfig, IngressRule, LoggerConfig,
             NodeRoles, RelayConfig, RuleMatch, SegmentConfig, WafConfig,
         };
         use exposure_link::LinkManager;
@@ -6447,16 +6407,20 @@ SecRule REQUEST_URI|ARGS "@rx (?i)(?:union\s+select|or\s+1=1|<script)" "id:94210
             format!("http://{abuse_addr}/api/v2/check"),
         );
 
-        let mut guards = BTreeMap::new();
-        guards.insert(
-            "bot-guard".to_string(),
-            GuardProfile {
+        let mut antibot_sets = BTreeMap::new();
+        antibot_sets.insert(
+            "bot-ab".to_string(),
+            AntibotProfile {
                 antibot: AntibotMode::Challenge,
                 block_bots: Some(true),
-                waf: Some(WafConfig {
-                    mode: WafMode::Evilpot,
-                    ..Default::default()
-                }),
+                ..Default::default()
+            },
+        );
+        let mut waf_sets = BTreeMap::new();
+        waf_sets.insert(
+            "ep-waf".to_string(),
+            WafConfig {
+                mode: WafMode::Evilpot,
                 ..Default::default()
             },
         );
@@ -6470,13 +6434,15 @@ SecRule REQUEST_URI|ARGS "@rx (?i)(?:union\s+select|or\s+1=1|<script)" "id:94210
                 },
                 service_tag: "svc-api".into(),
                 next_peer: "missing-peer".into(),
-                guard: Some("bot-guard".into()),
+                antibot: Some("bot-ab".into()),
+                waf: Some("ep-waf".into()),
                 intercept_errors: Some(false),
                 js_fp_beacon: Some(false),
                 cache: None,
                 ..Default::default()
             }],
-            guards,
+            antibot_sets,
+            waf_sets,
             abuseipdb: abuse_cfg,
             ..Default::default()
         };
@@ -6562,7 +6528,7 @@ SecRule REQUEST_URI|ARGS "@rx (?i)(?:union\s+select|or\s+1=1|<script)" "id:94210
     async fn non_browser_clients_pass_while_attacks_tarpit_confirm_and_autoban_ip_and_fingerprint()
     {
         use exposure_core::config::{
-            AntibotMode, AutoBanConfig, EgressConfig, GuardProfile, IngressRule, LoggerConfig,
+            AntibotMode, AntibotProfile, AutoBanConfig, EgressConfig, IngressRule, LoggerConfig,
             NodeRoles, RelayConfig, RuleMatch, SegmentConfig, WafConfig,
         };
         use exposure_link::LinkManager;
@@ -6608,20 +6574,28 @@ SecRule REQUEST_URI|ARGS "@rx (?i)(?:union\s+select|or\s+1=1|<script)" "id:94210
             Arc::clone(&logger),
         );
 
-        let mut guards = BTreeMap::new();
-        guards.insert(
-            "api-and-web".to_string(),
-            GuardProfile {
+        let mut antibot_sets = BTreeMap::new();
+        antibot_sets.insert(
+            "api-antibot".to_string(),
+            AntibotProfile {
                 antibot: AntibotMode::Challenge,
                 // browser_only defaults to false: non-browser API/CLI clients MUST NOT be blindly blocked!
-                waf: Some(WafConfig {
-                    mode: WafMode::Evilpot,
-                    ..Default::default()
-                }),
+                ..Default::default()
+            },
+        );
+        let mut waf_sets = BTreeMap::new();
+        waf_sets.insert(
+            "api-waf".to_string(),
+            WafConfig {
+                mode: WafMode::Evilpot,
                 ..Default::default()
             },
         );
         let cfg = IngressConfig {
+            crs_rules: exposure_core::crs::parse_crs_conf(
+                "REQUEST-930-APPLICATION-ATTACK-LFI.conf",
+                r#"SecRule REQUEST_URI|ARGS "@rx (?i)(?:\.\./|/etc/passwd)" "id:930100,phase:2,block,msg:'Path Traversal',tag:'attack-lfi',severity:'CRITICAL'""#,
+            ).0,
             rules: vec![IngressRule {
                 name: Some("api".into()),
                 r#match: RuleMatch {
@@ -6630,13 +6604,15 @@ SecRule REQUEST_URI|ARGS "@rx (?i)(?:union\s+select|or\s+1=1|<script)" "id:94210
                 },
                 service_tag: "svc-api".into(),
                 next_peer: "missing-peer".into(),
-                guard: Some("api-and-web".into()),
+                antibot: Some("api-antibot".into()),
+                waf: Some("api-waf".into()),
                 intercept_errors: Some(false),
                 js_fp_beacon: Some(false),
                 cache: None,
                 ..Default::default()
             }],
-            guards,
+            antibot_sets,
+            waf_sets,
             auto_ban: AutoBanConfig {
                 inherit: true,
                 enabled: true,
@@ -6830,7 +6806,7 @@ SecRule REQUEST_URI|ARGS "@rx (?i)(?:union\s+select|or\s+1=1|<script)" "id:94210
     #[tokio::test]
     async fn ingress_access_logs_record_urls_redacted_query_and_security_actions() {
         use exposure_core::config::{
-            AntibotMode, EgressConfig, GuardProfile, IngressRule, LoggerConfig, NodeRoles,
+            AntibotMode, AntibotProfile, EgressConfig, IngressRule, LoggerConfig, NodeRoles,
             RelayConfig, RuleMatch, SegmentConfig, WafConfig,
         };
         use exposure_link::LinkManager;
@@ -6876,15 +6852,19 @@ SecRule REQUEST_URI|ARGS "@rx (?i)(?:union\s+select|or\s+1=1|<script)" "id:94210
             Arc::clone(&logger),
         );
 
-        let mut guards = BTreeMap::new();
-        guards.insert(
-            "api-guard".to_string(),
-            GuardProfile {
+        let mut antibot_sets = BTreeMap::new();
+        antibot_sets.insert(
+            "api-antibot".to_string(),
+            AntibotProfile {
                 antibot: AntibotMode::Challenge,
-                waf: Some(WafConfig {
-                    mode: WafMode::Evilpot,
-                    ..Default::default()
-                }),
+                ..Default::default()
+            },
+        );
+        let mut waf_sets = BTreeMap::new();
+        waf_sets.insert(
+            "api-waf".to_string(),
+            WafConfig {
+                mode: WafMode::Evilpot,
                 ..Default::default()
             },
         );
@@ -6897,13 +6877,15 @@ SecRule REQUEST_URI|ARGS "@rx (?i)(?:union\s+select|or\s+1=1|<script)" "id:94210
                 },
                 service_tag: "svc-api".into(),
                 next_peer: "missing-peer".into(),
-                guard: Some("api-guard".into()),
+                antibot: Some("api-antibot".into()),
+                waf: Some("api-waf".into()),
                 intercept_errors: Some(false),
                 js_fp_beacon: Some(false),
                 cache: None,
                 ..Default::default()
             }],
-            guards,
+            antibot_sets,
+            waf_sets,
             ..Default::default()
         };
 
@@ -7008,8 +6990,8 @@ SecRule REQUEST_URI|ARGS "@rx (?i)(?:union\s+select|or\s+1=1|<script)" "id:94210
     #[tokio::test]
     async fn ingress_local_geoip_enforces_region_block_challenge_evilpot_and_logs_country() {
         use exposure_core::config::{
-            AutoBanConfig, EgressConfig, GeoPolicyConfig, GeoRule, GeoRuleAction, GuardProfile,
-            IngressRule, LoggerConfig, NodeRoles, RelayConfig, RuleMatch, SegmentConfig,
+            AutoBanConfig, EgressConfig, GeoPolicyConfig, GeoRule, GeoRuleAction, IngressRule,
+            LoggerConfig, NodeRoles, RelayConfig, RuleMatch, SegmentConfig,
         };
         use exposure_core::geoip::GeoIpDatabase;
         use exposure_link::LinkManager;
@@ -7053,36 +7035,33 @@ SecRule REQUEST_URI|ARGS "@rx (?i)(?:union\s+select|or\s+1=1|<script)" "id:94210
             Arc::clone(&logger),
         );
 
-        let mut guards = BTreeMap::new();
-        guards.insert(
-            "geo-guard".to_string(),
-            GuardProfile {
-                geo: Some(GeoPolicyConfig {
-                    enabled: true,
-                    deny_regions: vec!["AU".into()],
-                    deny_action: GeoRuleAction::Block,
-                    rules: vec![
-                        GeoRule {
-                            regions: vec!["US".into()],
-                            action: GeoRuleAction::Challenge,
-                            suspicion_boost: 0,
-                            note: Some("verify-us".into()),
-                        },
-                        GeoRule {
-                            regions: vec!["CH".into()],
-                            action: GeoRuleAction::Evilpot,
-                            suspicion_boost: 0,
-                            note: Some("trap-ch".into()),
-                        },
-                        GeoRule {
-                            regions: vec!["CN".into()],
-                            action: GeoRuleAction::Allow,
-                            suspicion_boost: 0,
-                            note: None,
-                        },
-                    ],
-                    ..Default::default()
-                }),
+        let mut geo_sets = BTreeMap::new();
+        geo_sets.insert(
+            "geo-policy".to_string(),
+            GeoPolicyConfig {
+                enabled: true,
+                deny_regions: vec!["AU".into()],
+                deny_action: GeoRuleAction::Block,
+                rules: vec![
+                    GeoRule {
+                        regions: vec!["US".into()],
+                        action: GeoRuleAction::Challenge,
+                        suspicion_boost: 0,
+                        note: Some("verify-us".into()),
+                    },
+                    GeoRule {
+                        regions: vec!["CH".into()],
+                        action: GeoRuleAction::Evilpot,
+                        suspicion_boost: 0,
+                        note: Some("trap-ch".into()),
+                    },
+                    GeoRule {
+                        regions: vec!["CN".into()],
+                        action: GeoRuleAction::Allow,
+                        suspicion_boost: 0,
+                        note: None,
+                    },
+                ],
                 ..Default::default()
             },
         );
@@ -7096,12 +7075,12 @@ SecRule REQUEST_URI|ARGS "@rx (?i)(?:union\s+select|or\s+1=1|<script)" "id:94210
                 },
                 service_tag: "svc-geo".into(),
                 next_peer: "missing-peer".into(),
-                guard: Some("geo-guard".into()),
+                geo: Some("geo-policy".into()),
                 intercept_errors: Some(false),
                 js_fp_beacon: Some(false),
                 ..Default::default()
             }],
-            guards,
+            geo_sets,
             auto_ban: AutoBanConfig {
                 inherit: true,
                 enabled: false,
@@ -7215,9 +7194,8 @@ SecRule REQUEST_URI|ARGS "@rx (?i)(?:union\s+select|or\s+1=1|<script)" "id:94210
     #[tokio::test]
     async fn waf_block_is_not_5xx_or_pow_and_backend_5xx_logs_error_and_unified_ray_id() {
         use exposure_core::config::{
-            AntibotMode, EgressConfig, EgressServiceConfig, GuardProfile, IngressRule,
-            LoggerConfig, NodeRoles, RelayConfig, RuleMatch, SegmentConfig, TrustedOrigin,
-            WafConfig,
+            EgressConfig, EgressServiceConfig, IngressRule, LoggerConfig, NodeRoles, RelayConfig,
+            RuleMatch, SegmentConfig, TrustedOrigin, WafConfig,
         };
         use exposure_link::LinkManager;
         use http_body_util::Full;
@@ -7339,15 +7317,11 @@ SecRule REQUEST_URI|ARGS "@rx (?i)(?:union\s+select|or\s+1=1|<script)" "id:94210
             Arc::clone(&logger),
         );
 
-        let mut guards = BTreeMap::new();
-        guards.insert(
+        let mut waf_sets = BTreeMap::new();
+        waf_sets.insert(
             "waf-blk".to_string(),
-            GuardProfile {
-                antibot: AntibotMode::Off,
-                waf: Some(WafConfig {
-                    mode: WafMode::Block,
-                    ..Default::default()
-                }),
+            WafConfig {
+                mode: WafMode::Block,
                 ..Default::default()
             },
         );
@@ -7366,7 +7340,7 @@ SecRule REQUEST_URI|ARGS "@rx (?i)(?:union\s+select|or\s+1=1|<script)" "id:94210
                     },
                     service_tag: "svc-pass".into(),
                     next_peer: "node-ray".into(),
-                    guard: Some("waf-blk".into()),
+                    waf: Some("waf-blk".into()),
                     intercept_errors: Some(false),
                     js_fp_beacon: Some(false),
                     ..Default::default()
@@ -7379,13 +7353,13 @@ SecRule REQUEST_URI|ARGS "@rx (?i)(?:union\s+select|or\s+1=1|<script)" "id:94210
                     },
                     service_tag: "svc-intercept".into(),
                     next_peer: "node-ray".into(),
-                    guard: Some("waf-blk".into()),
+                    waf: Some("waf-blk".into()),
                     intercept_errors: Some(true),
                     js_fp_beacon: Some(false),
                     ..Default::default()
                 },
             ],
-            guards,
+            waf_sets,
             ..Default::default()
         };
 
@@ -7572,9 +7546,8 @@ SecRule REQUEST_URI|ARGS "@rx (?i)(?:union\s+select|or\s+1=1|<script)" "id:94210
     #[tokio::test]
     async fn live_ingress_http3_quic_alt_svc_post_and_autoban() {
         use exposure_core::config::{
-            AutoBanConfig, BackendProtocol, EgressConfig, EgressServiceConfig, GuardProfile,
-            IngressRule, LoggerConfig, NodeRoles, RelayConfig, RuleMatch, SegmentConfig,
-            WafConfig,
+            AutoBanConfig, BackendProtocol, EgressConfig, EgressServiceConfig, IngressRule,
+            LoggerConfig, NodeRoles, RelayConfig, RuleMatch, SegmentConfig, WafConfig,
         };
         use exposure_link::LinkManager;
         use http_body_util::Full;
@@ -7723,18 +7696,20 @@ SecRule REQUEST_URI|ARGS "@rx (?i)(?:union\s+select|or\s+1=1|<script)" "id:94210
             .load_from_pem("h3.example.test", &cert_pem, &key_pem)
             .unwrap();
 
-        let mut guards = BTreeMap::new();
-        guards.insert(
+        let mut waf_sets = BTreeMap::new();
+        waf_sets.insert(
             "waf-blk".into(),
-            GuardProfile {
-                waf: Some(WafConfig {
-                    mode: WafMode::Block,
-                    ..Default::default()
-                }),
+            WafConfig {
+                mode: WafMode::Block,
                 ..Default::default()
             },
         );
         let cfg = IngressConfig {
+            crs_rules: exposure_core::crs::parse_crs_conf(
+                "REQUEST-930-942-H3.conf",
+                r#"SecRule REQUEST_URI|ARGS "@rx (?i)(?:\.\./|/etc/passwd)" "id:930100,phase:2,block,msg:'Path Traversal',tag:'attack-lfi',severity:'CRITICAL'"
+SecRule REQUEST_URI|ARGS "@rx (?i)(?:union\s+select|or\s+1=1)" "id:942100,phase:2,block,msg:'SQLi',tag:'attack-sqli',severity:'CRITICAL'""#,
+            ).0,
             rules: vec![IngressRule {
                 name: Some("h3-rule".into()),
                 r#match: RuleMatch {
@@ -7743,12 +7718,12 @@ SecRule REQUEST_URI|ARGS "@rx (?i)(?:union\s+select|or\s+1=1|<script)" "id:94210
                 },
                 service_tag: "svc-h3".into(),
                 next_peer: "local".into(),
-                guard: Some("waf-blk".into()),
+                waf: Some("waf-blk".into()),
                 intercept_errors: Some(false),
                 js_fp_beacon: Some(false),
                 ..Default::default()
             }],
-            guards,
+            waf_sets,
             auto_ban: AutoBanConfig {
                 inherit: true,
                 enabled: true,
@@ -8067,7 +8042,6 @@ SecRule REQUEST_URI|ARGS "@rx (?i)(?:union\s+select|or\s+1=1|<script)" "id:94210
                 },
                 service_tag: "svc-h3-fp".into(),
                 next_peer: "local".into(),
-                guard: None,
                 intercept_errors: Some(false),
                 js_fp_beacon: Some(false),
                 ..Default::default()
@@ -8311,7 +8285,6 @@ SecRule REQUEST_URI|ARGS "@rx (?i)(?:union\s+select|or\s+1=1|<script)" "id:94210
                     service_tag: "ssh-svc".into(),
                     next_peer: "l4-node".into(),
                     fallback_peers: vec![],
-                    guard: None,
                     bucket: None,
                     antibot: None,
                     waf: None,
@@ -8330,7 +8303,6 @@ SecRule REQUEST_URI|ARGS "@rx (?i)(?:union\s+select|or\s+1=1|<script)" "id:94210
                     service_tag: "sni-svc".into(),
                     next_peer: "l4-node".into(),
                     fallback_peers: vec![],
-                    guard: None,
                     bucket: None,
                     antibot: None,
                     waf: None,

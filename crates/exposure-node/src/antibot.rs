@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -10,26 +9,25 @@ use dashmap::DashMap;
 use exposure_core::assets::{
     WebApp, embedded_page_script_hash, load_web_asset_negotiated, maybe_gzip_body,
 };
-use exposure_core::config::{AntibotMode, GuardProfile, RateLimitBucket, ResolvedPages};
+use exposure_core::config::{AntibotMode, AntibotProfile, ResolvedPages};
 use exposure_core::crypto::{
-    ClearanceClaims, FpCookieClaims, ct_eq_hashed, keyed_short_hmac_hex, short_sha256_hex,
+    ClearanceClaims, FpCookieClaims, keyed_short_hmac_hex, short_sha256_hex,
     sign_challenge_token, sign_clearance_cookie, sign_fp_cookie, sign_fp_token,
     verify_challenge_token, verify_clearance_cookie, verify_fp_cookie, verify_fp_token,
     verify_pow_solution,
 };
-use exposure_core::routing::{canonical_ip, ip_matches_cidrs, normalize_host};
+use exposure_core::routing::{canonical_ip, normalize_host};
 use exposure_core::telemetry::ClientJsFingerprint;
 use http::{HeaderMap, Method, StatusCode, header};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::ban::evict_half;
+use crate::ratelimit::{MAX_RATE_LIMIT_BUCKETS, TokenBucketState, consume_per_ip_limiter};
 use crate::tls::ClientHelloSignal;
 
 pub const CLEARANCE_COOKIE_NAME: &str = "exposure_clearance";
 pub const FP_COOKIE_NAME: &str = "exposure_fp";
-const MAX_RATE_LIMIT_BUCKETS: usize = 100_000;
-const BUCKET_IDLE_TTL: Duration = Duration::from_secs(600);
 const MAX_SPENT_CHALLENGES: usize = 50_000;
 const MAX_SPENT_FP_TOKENS: usize = 50_000;
 const MAX_FP_COOLDOWNS: usize = 50_000;
@@ -38,7 +36,6 @@ const FP_TOKEN_TTL_SECS: i64 = 60;
 const FP_INJECT_COOLDOWN: Duration = Duration::from_secs(15);
 const ADAPTIVE_WINDOW: Duration = Duration::from_secs(60);
 const VERIFY_FAILURE_WINDOW: Duration = Duration::from_secs(300);
-const MAX_RATE_LIMIT_HTML_RESPONSES: u32 = 3;
 
 /// CSP for `/cdn-cgi/*` responses.
 ///
@@ -59,8 +56,8 @@ fn challenge_csp(inline_scripts_allowed: bool) -> String {
     format!("default-src 'self'; style-src 'self' 'unsafe-inline'; {script_src}; frame-ancestors 'self'")
 }
 
-fn profile_binding_hash(profile: Option<&GuardProfile>) -> String {
-    let def = GuardProfile::default();
+fn profile_binding_hash(profile: Option<&AntibotProfile>) -> String {
+    let def = AntibotProfile::default();
     let p = profile.unwrap_or(&def);
     let raw = format!(
         "{:?}|{}|{}|{}|{}|{}",
@@ -83,12 +80,6 @@ pub struct VerifiedFpSubmission {
     pub js_fp: ClientJsFingerprint,
 }
 
-struct TokenBucketState {
-    tokens: f64,
-    last_refill: Instant,
-    blocked_hits: u32,
-}
-
 #[derive(Debug, Clone)]
 struct ChallengeActivity {
     window_start: Instant,
@@ -97,12 +88,8 @@ struct ChallengeActivity {
     verify_failures: u32,
 }
 
-pub enum GuardDecision {
+pub enum AntibotDecision {
     Allow,
-    RateLimited {
-        retry_after_secs: u64,
-        show_error_page: bool,
-    },
     Reject {
         status: StatusCode,
         reason: String,
@@ -112,7 +99,7 @@ pub enum GuardDecision {
     },
 }
 
-pub struct GuardHttpResponse {
+pub struct AntibotHttpResponse {
     pub status: StatusCode,
     pub content_type: &'static str,
     pub body: Vec<u8>,
@@ -135,10 +122,10 @@ fn check_same_origin_json_post(
     host_clean: &str,
     allow_same_site: bool,
     non_json_status: StatusCode,
-) -> Option<GuardHttpResponse> {
+) -> Option<AntibotHttpResponse> {
     if let Some(site_hv) = headers.get("sec-fetch-site") {
         let Ok(site) = site_hv.to_str() else {
-            return Some(GuardHttpResponse {
+            return Some(AntibotHttpResponse {
                 status: StatusCode::FORBIDDEN,
                 content_type: "text/plain; charset=utf-8",
                 body: b"forbidden".to_vec(),
@@ -150,7 +137,7 @@ fn check_same_origin_json_post(
             || (allow_same_site
                 && (site.eq_ignore_ascii_case("same-site") || site.eq_ignore_ascii_case("none")));
         if !ok {
-            return Some(GuardHttpResponse {
+            return Some(AntibotHttpResponse {
                 status: StatusCode::FORBIDDEN,
                 content_type: "text/plain; charset=utf-8",
                 body: b"forbidden".to_vec(),
@@ -166,7 +153,7 @@ fn check_same_origin_json_post(
             .and_then(|o| o.parse::<http::Uri>().ok())
             .and_then(|u| u.authority().map(|a| normalize_host(a.as_str())));
         if origin_host.as_deref() != Some(host_clean) || host_clean.is_empty() {
-            return Some(GuardHttpResponse {
+            return Some(AntibotHttpResponse {
                 status: StatusCode::FORBIDDEN,
                 content_type: "text/plain; charset=utf-8",
                 body: b"forbidden".to_vec(),
@@ -184,7 +171,7 @@ fn check_same_origin_json_post(
         .to_ascii_lowercase()
         .starts_with("application/json")
     {
-        return Some(GuardHttpResponse {
+        return Some(AntibotHttpResponse {
             status: non_json_status,
             content_type: "text/plain; charset=utf-8",
             body: b"application/json required".to_vec(),
@@ -195,34 +182,11 @@ fn check_same_origin_json_post(
     None
 }
 
-/// Constant-time check for authenticated API bypass headers (`"Header-Name: expected-secret"`).
-pub fn matches_api_bypass(profile: &GuardProfile, headers: &HeaderMap) -> bool {
-    for bypass_rule in &profile.api_bypass_headers {
-        if let Some((h_name, expected_val)) = bypass_rule.split_once(':') {
-            let h_name = h_name.trim();
-            let expected_val = expected_val.trim();
-            if !h_name.is_empty() && !expected_val.is_empty() {
-                for hv in headers.get_all(h_name) {
-                    if let Ok(actual) = hv.to_str() {
-                        if ct_eq_hashed(actual.trim().as_bytes(), expected_val.as_bytes()) {
-                            return true;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    false
-}
-
-/// Ingress Entry Guard Engine (DESIGN.md §11):
-/// - CIDR allow/deny (canonicalized IPv4/IPv6)
-/// - Bounded named token-bucket rate limiting (429 + Retry-After)
+/// Ingress Antibot Engine:
 /// - TLS + HTTP browser fingerprint scoring
 /// - Built-in `/cdn-cgi/` single-use host+exact-IP-bound adaptive PoW challenge & signed clearance cookies
 /// - Adaptive passive JS fingerprint beacon (`/cdn-cgi/fp.js` + `/cdn-cgi/fp-report`)
-pub struct GuardEngine {
-    buckets: DashMap<(String, String), TokenBucketState>,
+pub struct AntibotEngine {
     /// Dedicated per-IP rate limiter for `/cdn-cgi/challenge` and `/cdn-cgi/verify` (isolated from app buckets).
     cdn_cgi_challenge_limiter: DashMap<String, TokenBucketState>,
     /// Dedicated per-IP rate limiter for static `/cdn-cgi/*` challenge UI assets.
@@ -241,16 +205,15 @@ pub struct GuardEngine {
     global_challenge_window: Mutex<(Instant, u32)>,
 }
 
-impl Default for GuardEngine {
+impl Default for AntibotEngine {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl GuardEngine {
+impl AntibotEngine {
     pub fn new() -> Self {
         Self {
-            buckets: DashMap::new(),
             cdn_cgi_challenge_limiter: DashMap::new(),
             cdn_cgi_asset_limiter: DashMap::new(),
             spent_challenges: DashMap::new(),
@@ -259,132 +222,6 @@ impl GuardEngine {
             fp_inject_cooldown: DashMap::new(),
             challenge_activity: DashMap::new(),
             global_challenge_window: Mutex::new((Instant::now(), 0)),
-        }
-    }
-
-    /// Evaluate ONLY CIDR allow/deny rules (used on `/cdn-cgi/*` before isolated `/cdn-cgi/` rate limits).
-    pub fn evaluate_access_cidrs(
-        &self,
-        profile: &GuardProfile,
-        client_ip: IpAddr,
-    ) -> GuardDecision {
-        let client_ip = canonical_ip(client_ip);
-        if !profile.deny_cidrs.is_empty() && ip_matches_cidrs(client_ip, &profile.deny_cidrs) {
-            return GuardDecision::Reject {
-                status: StatusCode::FORBIDDEN,
-                reason: "source CIDR denied".into(),
-            };
-        }
-        if !profile.allow_cidrs.is_empty() && !ip_matches_cidrs(client_ip, &profile.allow_cidrs) {
-            return GuardDecision::Reject {
-                status: StatusCode::FORBIDDEN,
-                reason: "source CIDR not in allowlist".into(),
-            };
-        }
-        GuardDecision::Allow
-    }
-
-    /// Evaluate CIDR + Named token-bucket rate limiting.
-    pub fn evaluate_access_and_rate_limit(
-        &self,
-        profile: &GuardProfile,
-        bucket_defs: &BTreeMap<String, RateLimitBucket>,
-        client_ip: IpAddr,
-    ) -> GuardDecision {
-        let client_ip = canonical_ip(client_ip);
-        match self.evaluate_access_cidrs(profile, client_ip) {
-            GuardDecision::Allow => {}
-            other => return other,
-        }
-        if let Some(ref bucket_name) = profile.rate_limit_bucket {
-            if let Some(def) = bucket_defs.get(bucket_name) {
-                if let Err((retry_after, show_error_page)) =
-                    self.consume_token(bucket_name, def, client_ip)
-                {
-                    return GuardDecision::RateLimited {
-                        retry_after_secs: retry_after,
-                        show_error_page,
-                    };
-                }
-            }
-        }
-        GuardDecision::Allow
-    }
-
-    /// Check without consuming tokens whether this client's rate-limit bucket has already
-    /// entered degraded mode (`blocked_hits >= MAX_RATE_LIMIT_HTML_RESPONSES` while still
-    /// depleted). Used on `/cdn-cgi/*` so legitimate PoW users and initial un-degraded
-    /// requests are never disrupted, while active flooders are blocked everywhere.
-    pub fn is_bucket_degraded(
-        &self,
-        profile: &GuardProfile,
-        bucket_defs: &BTreeMap<String, RateLimitBucket>,
-        client_ip: IpAddr,
-    ) -> Option<u64> {
-        let bucket_name = profile.rate_limit_bucket.as_deref()?;
-        let def = bucket_defs.get(bucket_name)?;
-        let key = (
-            bucket_name.to_string(),
-            if def.effective_per_ip() {
-                canonical_ip(client_ip).to_string()
-            } else {
-                "*".to_string()
-            },
-        );
-        let entry = self.buckets.get(&key)?;
-        if entry.blocked_hits < MAX_RATE_LIMIT_HTML_RESPONSES {
-            return None;
-        }
-        let elapsed = Instant::now()
-            .duration_since(entry.last_refill)
-            .as_secs_f64();
-        let effective_tokens = (entry.tokens + elapsed * def.refill_per_sec).min(def.capacity);
-        if effective_tokens >= 1.0 {
-            return None;
-        }
-        let needed = 1.0 - effective_tokens;
-        let wait = if def.refill_per_sec > 0.0 {
-            (needed / def.refill_per_sec).ceil().max(1.0) as u64
-        } else {
-            60
-        };
-        Some(wait)
-    }
-
-    fn consume_per_ip_limiter(
-        map: &DashMap<String, TokenBucketState>,
-        client_ip: IpAddr,
-        capacity: f64,
-        refill_per_sec: f64,
-        max_entries: usize,
-    ) -> Result<(), u64> {
-        let now = Instant::now();
-        if map.len() >= max_entries {
-            map.retain(|_, v| now.duration_since(v.last_refill) < BUCKET_IDLE_TTL);
-            if map.len() >= max_entries {
-                evict_half(map);
-            }
-        }
-        let key = canonical_ip(client_ip).to_string();
-        let mut entry = map.entry(key).or_insert_with(|| TokenBucketState {
-            tokens: capacity,
-            last_refill: now,
-            blocked_hits: 0,
-        });
-        let elapsed = now.duration_since(entry.last_refill).as_secs_f64();
-        entry.tokens = (entry.tokens + elapsed * refill_per_sec).min(capacity);
-        entry.last_refill = now;
-        if entry.tokens >= 1.0 {
-            entry.tokens -= 1.0;
-            Ok(())
-        } else {
-            let needed = 1.0 - entry.tokens;
-            let wait = if refill_per_sec > 0.0 {
-                (needed / refill_per_sec).ceil().max(1.0) as u64
-            } else {
-                60
-            };
-            Err(wait)
         }
     }
 
@@ -508,36 +345,11 @@ impl GuardEngine {
             });
     }
 
+    /// Evaluate antibot / suspicion / PoW clearance policy.
     #[allow(clippy::too_many_arguments)]
     pub fn evaluate(
         &self,
-        profile: &GuardProfile,
-        bucket_defs: &BTreeMap<String, RateLimitBucket>,
-        clearance_secret: &str,
-        client_ip: IpAddr,
-        host: &str,
-        path_and_query: &str,
-        headers: &HeaderMap,
-        tls_signal: Option<&ClientHelloSignal>,
-    ) -> GuardDecision {
-        self.evaluate_with_reputation(
-            profile,
-            bucket_defs,
-            clearance_secret,
-            client_ip,
-            host,
-            path_and_query,
-            headers,
-            tls_signal,
-            None,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn evaluate_with_reputation(
-        &self,
-        profile: &GuardProfile,
-        bucket_defs: &BTreeMap<String, RateLimitBucket>,
+        profile: &AntibotProfile,
         clearance_secret: &str,
         client_ip: IpAddr,
         host: &str,
@@ -545,41 +357,8 @@ impl GuardEngine {
         headers: &HeaderMap,
         tls_signal: Option<&ClientHelloSignal>,
         abuse_score: Option<u8>,
-    ) -> GuardDecision {
-        let client_ip = canonical_ip(client_ip);
-
-        // 1 & 2. Source CIDR restrictions + Named token bucket rate limiting
-        match self.evaluate_access_and_rate_limit(profile, bucket_defs, client_ip) {
-            GuardDecision::Allow => {}
-            other => return other,
-        }
-
-        self.evaluate_antibot_only(
-            profile,
-            clearance_secret,
-            client_ip,
-            host,
-            path_and_query,
-            headers,
-            tls_signal,
-            abuse_score,
-        )
-    }
-
-    /// Evaluate ONLY antibot / suspicion / PoW clearance policy (after CIDR, rate-limit, GeoIP, and WAF/Evilpot).
-    #[allow(clippy::too_many_arguments)]
-    pub fn evaluate_antibot_only(
-        &self,
-        profile: &GuardProfile,
-        clearance_secret: &str,
-        client_ip: IpAddr,
-        host: &str,
-        path_and_query: &str,
-        headers: &HeaderMap,
-        tls_signal: Option<&ClientHelloSignal>,
-        abuse_score: Option<u8>,
-    ) -> GuardDecision {
-        self.evaluate_antibot_only_with_boost(
+    ) -> AntibotDecision {
+        self.evaluate_with_boost(
             profile,
             clearance_secret,
             client_ip,
@@ -593,9 +372,9 @@ impl GuardEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn evaluate_antibot_only_with_boost(
+    pub fn evaluate_with_boost(
         &self,
-        profile: &GuardProfile,
+        profile: &AntibotProfile,
         clearance_secret: &str,
         client_ip: IpAddr,
         host: &str,
@@ -604,38 +383,33 @@ impl GuardEngine {
         tls_signal: Option<&ClientHelloSignal>,
         abuse_score: Option<u8>,
         score_boost: i16,
-    ) -> GuardDecision {
+    ) -> AntibotDecision {
         let client_ip = canonical_ip(client_ip);
 
-        // 3. `antibot: off` completely skips challenge/fingerprint logic
+        // `antibot: off` completely skips challenge/fingerprint logic unless bot/FP flags are on
         if profile.antibot == AntibotMode::Off
             && !profile.effective_block_bots()
             && !profile.effective_require_client_fp()
         {
-            return GuardDecision::Allow;
+            return AntibotDecision::Allow;
         }
 
-        // 4. Authenticated API bypass headers (`Header-Name: secret-value`, constant-time compare)
-        if matches_api_bypass(profile, headers) {
-            return GuardDecision::Allow;
-        }
-
-        // 4b. Block known bot/scraper UAs if explicitly enabled
+        // Block known bot/scraper UAs if explicitly enabled
         let client_fp = classify_client(headers);
         if profile.effective_block_bots() && client_fp.is_bot {
-            return GuardDecision::Reject {
+            return AntibotDecision::Reject {
                 status: StatusCode::FORBIDDEN,
                 reason: "bot User-Agent blocked".into(),
             };
         }
 
-        // 4c. Block headless browsers previously caught by passive FP cookie if block_headless is enabled
+        // Block headless browsers previously caught by passive FP cookie if block_headless is enabled
         if profile.effective_block_headless() {
             if let Some(fp_claims) =
                 self.valid_fp_cookie(clearance_secret, host, client_ip, headers)
             {
                 if fp_claims.is_headless {
-                    return GuardDecision::Reject {
+                    return AntibotDecision::Reject {
                         status: StatusCode::FORBIDDEN,
                         reason: "headless browser fingerprint blocked".into(),
                     };
@@ -643,31 +417,31 @@ impl GuardEngine {
             }
         }
 
-        // 5. Require a cryptographically signed clearance cookie (never bypass via cookie-less IP+UA cache!)
+        // Require a cryptographically signed clearance cookie (never bypass via cookie-less IP+UA cache)
         if let Some(claims) =
             self.valid_clearance_claims(profile, clearance_secret, host, client_ip, headers)
         {
             if !profile.effective_require_client_fp() || claims.fp_hash.is_some() {
-                return GuardDecision::Allow;
+                return AntibotDecision::Allow;
             }
         }
 
-        // 5b. `antibot: always`, or `antibot: challenge` with `require_client_fp`:
+        // `antibot: always`, or `antibot: challenge` with `require_client_fp`:
         // challenge every client without valid FP clearance. Never redirect to PoW in `silent`/`off` mode.
         if profile.antibot == AntibotMode::Always
             || (profile.antibot == AntibotMode::Challenge && profile.effective_require_client_fp())
         {
             let encoded = url_encode(path_and_query);
-            return GuardDecision::ChallengeRedirect {
+            return AntibotDecision::ChallengeRedirect {
                 location: format!("/cdn-cgi/?redirect={encoded}"),
             };
         }
 
         if profile.antibot == AntibotMode::Off {
-            return GuardDecision::Allow;
+            return AntibotDecision::Allow;
         }
 
-        // 6. Authoritative server-side suspicion scoring.
+        // Authoritative server-side suspicion scoring.
         // Defaults to non-browser-safe mode (`browser_only = false`) so APIs/CLIs/SDKs behind Egress
         // are not blindly blocked; browser impersonators, offensive scanners, headless browsers, and
         // high AbuseIPDB IPs still score high.
@@ -680,7 +454,7 @@ impl GuardEngine {
         let score = (i32::from(base_score) + i32::from(score_boost)).clamp(0, 100) as u8;
 
         if profile.reject_threshold > 0 && score >= profile.reject_threshold {
-            return GuardDecision::Reject {
+            return AntibotDecision::Reject {
                 status: StatusCode::FORBIDDEN,
                 reason: format!("bot fingerprint score {score}"),
             };
@@ -689,14 +463,14 @@ impl GuardEngine {
         if score >= profile.challenge_threshold {
             match profile.antibot {
                 AntibotMode::Silent => {
-                    return GuardDecision::Reject {
+                    return AntibotDecision::Reject {
                         status: StatusCode::SERVICE_UNAVAILABLE,
-                        reason: format!("silent guard blocked (score {score})"),
+                        reason: format!("silent antibot blocked (score {score})"),
                     };
                 }
                 AntibotMode::Challenge | AntibotMode::Always => {
                     let encoded = url_encode(path_and_query);
-                    return GuardDecision::ChallengeRedirect {
+                    return AntibotDecision::ChallengeRedirect {
                         location: format!("/cdn-cgi/?redirect={encoded}"),
                     };
                 }
@@ -704,57 +478,7 @@ impl GuardEngine {
             }
         }
 
-        GuardDecision::Allow
-    }
-
-    fn consume_token(
-        &self,
-        bucket_name: &str,
-        def: &RateLimitBucket,
-        client_ip: IpAddr,
-    ) -> Result<(), (u64, bool)> {
-        let now = Instant::now();
-        if self.buckets.len() >= MAX_RATE_LIMIT_BUCKETS {
-            self.buckets
-                .retain(|_, v| now.duration_since(v.last_refill) < BUCKET_IDLE_TTL);
-            if self.buckets.len() >= MAX_RATE_LIMIT_BUCKETS {
-                // Shed a bounded subset rather than wiping all limiter state (fail-open)
-                evict_half(&self.buckets);
-            }
-        }
-
-        let key = (
-            bucket_name.to_string(),
-            if def.effective_per_ip() {
-                canonical_ip(client_ip).to_string()
-            } else {
-                "*".to_string()
-            },
-        );
-        let mut entry = self.buckets.entry(key).or_insert_with(|| TokenBucketState {
-            tokens: def.capacity,
-            last_refill: now,
-            blocked_hits: 0,
-        });
-        let elapsed = now.duration_since(entry.last_refill).as_secs_f64();
-        entry.tokens = (entry.tokens + elapsed * def.refill_per_sec).min(def.capacity);
-        entry.last_refill = now;
-
-        if entry.tokens >= 1.0 {
-            entry.tokens -= 1.0;
-            entry.blocked_hits = 0;
-            Ok(())
-        } else {
-            entry.blocked_hits = entry.blocked_hits.saturating_add(1);
-            let show_error_page = entry.blocked_hits <= MAX_RATE_LIMIT_HTML_RESPONSES;
-            let needed = 1.0 - entry.tokens;
-            let wait = if def.refill_per_sec > 0.0 {
-                (needed / def.refill_per_sec).ceil().max(1.0) as u64
-            } else {
-                60
-            };
-            Err((wait, show_error_page))
-        }
+        AntibotDecision::Allow
     }
 
     fn extract_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
@@ -804,13 +528,13 @@ impl GuardEngine {
     /// a valid PoW clearance cookie with `fp_hash` or a valid passive `exposure_fp` cookie.
     pub fn verified_fp_info(
         &self,
-        profile: Option<&GuardProfile>,
+        profile: Option<&AntibotProfile>,
         secret: &str,
         host: &str,
         client_ip: IpAddr,
         headers: &HeaderMap,
     ) -> Option<(String, &'static str, bool)> {
-        let fallback = GuardProfile::default();
+        let fallback = AntibotProfile::default();
         let eff = profile.unwrap_or(&fallback);
         let canon = canonical_ip(client_ip);
         if let Some(claims) = self.valid_clearance_claims(eff, secret, host, canon, headers) {
@@ -826,7 +550,7 @@ impl GuardEngine {
 
     pub fn has_valid_fp_clearance(
         &self,
-        profile: Option<&GuardProfile>,
+        profile: Option<&AntibotProfile>,
         secret: &str,
         host: &str,
         client_ip: IpAddr,
@@ -848,7 +572,7 @@ impl GuardEngine {
         host: &str,
         headers: &HeaderMap,
         secret: &str,
-        profile: Option<&GuardProfile>,
+        profile: Option<&AntibotProfile>,
         node_beacon_default: bool,
         rule_beacon_override: Option<bool>,
     ) -> bool {
@@ -926,7 +650,7 @@ impl GuardEngine {
     }
 
     fn consume_fp_report_rate_limit(&self, client_ip: IpAddr) -> Result<(), u64> {
-        Self::consume_per_ip_limiter(
+        consume_per_ip_limiter(
             &self.fp_report_limiter,
             client_ip,
             12.0,
@@ -955,7 +679,7 @@ impl GuardEngine {
     /// Returns `true` if the client presents a valid, non-expired clearance cookie matching policy binding rules.
     pub fn has_valid_clearance(
         &self,
-        profile: &GuardProfile,
+        profile: &AntibotProfile,
         secret: &str,
         host: &str,
         client_ip: IpAddr,
@@ -968,7 +692,7 @@ impl GuardEngine {
 
     fn valid_clearance_claims(
         &self,
-        profile: &GuardProfile,
+        profile: &AntibotProfile,
         secret: &str,
         host: &str,
         client_ip: IpAddr,
@@ -1049,10 +773,10 @@ impl GuardEngine {
         client_ip: IpAddr,
         is_tls: bool,
         tls_signal: Option<&ClientHelloSignal>,
-        profile: Option<&GuardProfile>,
+        profile: Option<&AntibotProfile>,
         clearance_secret: &str,
         fp_ttl_secs: u64,
-    ) -> (GuardHttpResponse, Option<VerifiedFpSubmission>) {
+    ) -> (AntibotHttpResponse, Option<VerifiedFpSubmission>) {
         self.handle_cdn_cgi_with_pages(
             method,
             path,
@@ -1085,12 +809,12 @@ impl GuardEngine {
         is_tls: bool,
         h3_enabled: bool,
         tls_signal: Option<&ClientHelloSignal>,
-        profile: Option<&GuardProfile>,
+        profile: Option<&AntibotProfile>,
         clearance_secret: &str,
         fp_ttl_secs: u64,
         custom_pages: Option<&ResolvedPages>,
         exempt: bool,
-    ) -> (GuardHttpResponse, Option<VerifiedFpSubmission>) {
+    ) -> (AntibotHttpResponse, Option<VerifiedFpSubmission>) {
         let client_ip = canonical_ip(client_ip);
         let host_clean = normalize_host(host);
         let ip_key = client_ip_binding_key(client_ip);
@@ -1116,12 +840,12 @@ impl GuardEngine {
         };
 
         let rate_limit_resp =
-            |retry_after: u64, msg: &[u8]| -> (GuardHttpResponse, Option<VerifiedFpSubmission>) {
+            |retry_after: u64, msg: &[u8]| -> (AntibotHttpResponse, Option<VerifiedFpSubmission>) {
                 let mut extra = sec_headers();
                 extra.push(("Retry-After".into(), retry_after.to_string()));
                 extra.push(("Cache-Control".into(), "no-store".into()));
                 (
-                    GuardHttpResponse {
+                    AntibotHttpResponse {
                         status: StatusCode::TOO_MANY_REQUESTS,
                         content_type: "text/plain; charset=utf-8",
                         body: msg.to_vec(),
@@ -1134,7 +858,7 @@ impl GuardEngine {
 
         if method == Method::GET && sub == "/challenge" {
             if !exempt {
-                if let Err(retry_after) = Self::consume_per_ip_limiter(
+                if let Err(retry_after) = consume_per_ip_limiter(
                     &self.cdn_cgi_challenge_limiter,
                     client_ip,
                     30.0,
@@ -1170,7 +894,7 @@ impl GuardEngine {
             let mut extra = sec_headers();
             extra.push(("Cache-Control".into(), "no-store".into()));
             return (
-                GuardHttpResponse {
+                AntibotHttpResponse {
                     status: StatusCode::OK,
                     content_type: "application/json; charset=utf-8",
                     body: serde_json::to_vec(&payload).unwrap_or_default(),
@@ -1183,9 +907,9 @@ impl GuardEngine {
 
         // Passive JS fingerprint beacon ingestion endpoint (authenticated via short-lived single-use HMAC nonce)
         if method == Method::POST && sub == "/fp-report" {
-            let fp_forbidden = || -> (GuardHttpResponse, Option<VerifiedFpSubmission>) {
+            let fp_forbidden = || -> (AntibotHttpResponse, Option<VerifiedFpSubmission>) {
                 (
-                    GuardHttpResponse {
+                    AntibotHttpResponse {
                         status: StatusCode::FORBIDDEN,
                         content_type: "text/plain; charset=utf-8",
                         body: b"forbidden".to_vec(),
@@ -1202,7 +926,7 @@ impl GuardEngine {
             }
             if body.len() > 8192 {
                 return (
-                    GuardHttpResponse {
+                    AntibotHttpResponse {
                         status: StatusCode::PAYLOAD_TOO_LARGE,
                         content_type: "text/plain; charset=utf-8",
                         body: b"payload too large".to_vec(),
@@ -1231,7 +955,7 @@ impl GuardEngine {
                 Ok(r) => r,
                 Err(_) => {
                     return (
-                        GuardHttpResponse {
+                        AntibotHttpResponse {
                             status: StatusCode::BAD_REQUEST,
                             content_type: "text/plain; charset=utf-8",
                             body: b"bad request".to_vec(),
@@ -1314,7 +1038,7 @@ impl GuardEngine {
                 Ok(v) => v,
                 Err(_) => {
                     return (
-                        GuardHttpResponse {
+                        AntibotHttpResponse {
                             status: StatusCode::INTERNAL_SERVER_ERROR,
                             content_type: "text/plain; charset=utf-8",
                             body: b"failed to sign fp cookie".to_vec(),
@@ -1334,7 +1058,7 @@ impl GuardEngine {
             extra.push(("Set-Cookie".into(), cookie));
             extra.push(("Cache-Control".into(), "no-store".into()));
             return (
-                GuardHttpResponse {
+                AntibotHttpResponse {
                     status: StatusCode::NO_CONTENT,
                     content_type: "text/plain; charset=utf-8",
                     body: Vec::new(),
@@ -1353,7 +1077,7 @@ impl GuardEngine {
 
         if method == Method::POST && sub == "/verify" {
             if !exempt {
-                if let Err(retry_after) = Self::consume_per_ip_limiter(
+                if let Err(retry_after) = consume_per_ip_limiter(
                     &self.cdn_cgi_challenge_limiter,
                     client_ip,
                     30.0,
@@ -1372,7 +1096,7 @@ impl GuardEngine {
             }
             if body.len() > 8192 {
                 return (
-                    GuardHttpResponse {
+                    AntibotHttpResponse {
                         status: StatusCode::PAYLOAD_TOO_LARGE,
                         content_type: "text/plain; charset=utf-8",
                         body: b"verify payload too large".to_vec(),
@@ -1407,7 +1131,7 @@ impl GuardEngine {
                         self.record_verify_failure(client_ip);
                     }
                     return (
-                        GuardHttpResponse {
+                        AntibotHttpResponse {
                             status: StatusCode::BAD_REQUEST,
                             content_type: "text/plain; charset=utf-8",
                             body: b"invalid verify payload".to_vec(),
@@ -1438,7 +1162,7 @@ impl GuardEngine {
                     self.record_verify_failure(client_ip);
                 }
                 return (
-                    GuardHttpResponse {
+                    AntibotHttpResponse {
                         status: StatusCode::FORBIDDEN,
                         content_type: "text/plain; charset=utf-8",
                         body: b"challenge expired, downgraded, or invalid signature".to_vec(),
@@ -1454,7 +1178,7 @@ impl GuardEngine {
                     self.record_verify_failure(client_ip);
                 }
                 return (
-                    GuardHttpResponse {
+                    AntibotHttpResponse {
                         status: StatusCode::FORBIDDEN,
                         content_type: "text/plain; charset=utf-8",
                         body: b"invalid proof-of-work solution".to_vec(),
@@ -1470,7 +1194,7 @@ impl GuardEngine {
                     self.record_verify_failure(client_ip);
                 }
                 return (
-                    GuardHttpResponse {
+                    AntibotHttpResponse {
                         status: StatusCode::FORBIDDEN,
                         content_type: "text/plain; charset=utf-8",
                         body: b"challenge token already used".to_vec(),
@@ -1508,7 +1232,7 @@ impl GuardEngine {
                         self.record_verify_failure(client_ip);
                     }
                     return (
-                        GuardHttpResponse {
+                        AntibotHttpResponse {
                             status: StatusCode::FORBIDDEN,
                             content_type: "text/plain; charset=utf-8",
                             body: b"headless or tampered browser fingerprint rejected".to_vec(),
@@ -1532,7 +1256,7 @@ impl GuardEngine {
                     self.record_verify_failure(client_ip);
                 }
                 return (
-                    GuardHttpResponse {
+                    AntibotHttpResponse {
                         status: StatusCode::FORBIDDEN,
                         content_type: "text/plain; charset=utf-8",
                         body: b"client browser fingerprint required".to_vec(),
@@ -1565,7 +1289,7 @@ impl GuardEngine {
                 Ok(v) => v,
                 Err(_) => {
                     return (
-                        GuardHttpResponse {
+                        AntibotHttpResponse {
                             status: StatusCode::INTERNAL_SERVER_ERROR,
                             content_type: "text/plain",
                             body: b"failed to sign clearance".to_vec(),
@@ -1586,7 +1310,7 @@ impl GuardEngine {
             extra.push(("Set-Cookie".into(), cookie));
             extra.push(("Cache-Control".into(), "no-store".into()));
             return (
-                GuardHttpResponse {
+                AntibotHttpResponse {
                     status: StatusCode::OK,
                     content_type: "application/json; charset=utf-8",
                     body: serde_json::to_vec(&VerifyResp { ok: true, redirect })
@@ -1599,7 +1323,7 @@ impl GuardEngine {
         }
 
         if !exempt {
-            if let Err(retry_after) = Self::consume_per_ip_limiter(
+            if let Err(retry_after) = consume_per_ip_limiter(
                 &self.cdn_cgi_asset_limiter,
                 client_ip,
                 60.0,
@@ -1626,7 +1350,7 @@ impl GuardEngine {
                     extra.push(("Content-Encoding".into(), encoding.into()));
                 }
                 return (
-                    GuardHttpResponse {
+                    AntibotHttpResponse {
                         status: StatusCode::OK,
                         content_type: "text/html; charset=utf-8",
                         body,
@@ -1660,7 +1384,7 @@ impl GuardEngine {
                 extra.push(("Content-Encoding".into(), encoding.into()));
             }
             return (
-                GuardHttpResponse {
+                AntibotHttpResponse {
                     status: StatusCode::OK,
                     content_type: asset.mime,
                     body,
@@ -1672,7 +1396,7 @@ impl GuardEngine {
         }
 
         (
-            GuardHttpResponse {
+            AntibotHttpResponse {
                 status: StatusCode::NOT_FOUND,
                 content_type: "text/plain; charset=utf-8",
                 body: b"not found".to_vec(),
@@ -2089,82 +1813,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn guard_rate_limit_and_antibot_modes() {
-        let engine = GuardEngine::new();
-        let mut buckets = BTreeMap::new();
-        buckets.insert(
-            "api".into(),
-            RateLimitBucket {
-                capacity: 2.0,
-                refill_per_sec: 0.1,
-                per_ip: Some(true),
-            },
-        );
-        let profile = GuardProfile {
-            antibot: AntibotMode::Off,
-            rate_limit_bucket: Some("api".into()),
-            ..Default::default()
-        };
-        let ip: IpAddr = "203.0.113.10".parse().unwrap();
-        let headers = HeaderMap::new();
-        assert!(matches!(
-            engine.evaluate(
-                &profile,
-                &buckets,
-                "sec",
-                ip,
-                "example.com",
-                "/",
-                &headers,
-                None
-            ),
-            GuardDecision::Allow
-        ));
-        assert!(matches!(
-            engine.evaluate(
-                &profile,
-                &buckets,
-                "sec",
-                ip,
-                "example.com",
-                "/",
-                &headers,
-                None
-            ),
-            GuardDecision::Allow
-        ));
-        assert!(engine.is_bucket_degraded(&profile, &buckets, ip).is_none());
-        for hit in 1..=5 {
-            match engine.evaluate(
-                &profile,
-                &buckets,
-                "sec",
-                ip,
-                "example.com",
-                "/",
-                &headers,
-                None,
-            ) {
-                GuardDecision::RateLimited {
-                    show_error_page, ..
-                } => {
-                    assert_eq!(
-                        show_error_page,
-                        hit <= MAX_RATE_LIMIT_HTML_RESPONSES,
-                        "hit {hit} show_error_page mismatch"
-                    );
-                    assert_eq!(
-                        engine.is_bucket_degraded(&profile, &buckets, ip).is_some(),
-                        hit >= MAX_RATE_LIMIT_HTML_RESPONSES,
-                        "hit {hit} degraded state mismatch"
-                    );
-                }
-                _ => panic!("expected RateLimited on hit {hit}"),
-            }
-        }
-    }
-
-    #[test]
     fn csp_allows_inline_scripts_only_for_custom_pages() {
         let custom = challenge_csp(true);
         assert!(custom.contains("script-src 'self' 'unsafe-inline'"), "{custom}");
@@ -2182,7 +1830,7 @@ mod tests {
 
     #[test]
     fn custom_single_file_pow_page_replaces_builtin() {
-        let engine = GuardEngine::new();
+        let engine = AntibotEngine::new();
         let pow_html = format!("<html><body>Custom PoW {}</body></html>", "x".repeat(4096));
         let pages = ResolvedPages {
             error: None,
@@ -2242,15 +1890,15 @@ mod tests {
     }
 
     #[test]
-    fn guard_pow_challenge_clearance_replay_and_redirect_sanitization() {
+    fn antibot_pow_challenge_clearance_replay_and_redirect_sanitization() {
         assert_eq!(sanitize_redirect("/\\evil.example"), "/");
         assert_eq!(sanitize_redirect("//evil.example"), "/");
         assert_eq!(sanitize_redirect("/cdn-cgi/?redirect=%2F"), "/");
         assert_eq!(sanitize_redirect("/cdn-cgi"), "/");
         assert_eq!(sanitize_redirect("/ok?a=1"), "/ok?a=1");
 
-        let engine = GuardEngine::new();
-        let profile = GuardProfile {
+        let engine = AntibotEngine::new();
+        let profile = AntibotProfile {
             antibot: AntibotMode::Challenge,
             challenge_threshold: 40,
             reject_threshold: 95,
@@ -2268,15 +1916,15 @@ mod tests {
 
         let dec = engine.evaluate(
             &profile,
-            &BTreeMap::new(),
             "my-secret-key-for-testing-123456",
             ip,
             "example.com",
             "/hello",
             &headers,
             None,
+            None,
         );
-        assert!(matches!(dec, GuardDecision::ChallengeRedirect { .. }));
+        assert!(matches!(dec, AntibotDecision::ChallengeRedirect { .. }));
 
         let (ch, _) = engine.handle_cdn_cgi(
             &Method::GET,
@@ -2443,17 +2091,17 @@ mod tests {
         // Cookie-less request after PoW MUST still be challenged (no IP+UA server-side bypass!)
         let dec_no_cookie = engine.evaluate(
             &profile,
-            &BTreeMap::new(),
             "my-secret-key-for-testing-123456",
             ip,
             "example.com",
             "/hello",
             &headers,
             None,
+            None,
         );
         assert!(matches!(
             dec_no_cookie,
-            GuardDecision::ChallengeRedirect { .. }
+            AntibotDecision::ChallengeRedirect { .. }
         ));
 
         // Replaying the same solved challenge token must fail!
@@ -2532,23 +2180,23 @@ mod tests {
         assert_eq!(fp_resp.status, StatusCode::NO_CONTENT);
         assert!(fp_sub.is_some());
         // Passive FP report MUST NOT bypass an `antibot: always` route!
-        let strict_profile = GuardProfile {
+        let strict_profile = AntibotProfile {
             antibot: AntibotMode::Always,
             ..Default::default()
         };
         let dec_after_beacon = engine.evaluate(
             &strict_profile,
-            &BTreeMap::new(),
             "my-secret-key-for-testing-123456",
             ip,
             "example.com",
             "/admin",
             &browser_hdrs,
             None,
+            None,
         );
         assert!(matches!(
             dec_after_beacon,
-            GuardDecision::ChallengeRedirect { .. }
+            AntibotDecision::ChallengeRedirect { .. }
         ));
         // Replay must be rejected
         let (fp_replay, _) = engine.handle_cdn_cgi(
@@ -2573,22 +2221,22 @@ mod tests {
 
         let dec2 = engine.evaluate(
             &profile,
-            &BTreeMap::new(),
             "my-secret-key-for-testing-123456",
             ip,
             "example.com",
             "/hello",
             &headers,
             None,
+            None,
         );
-        assert!(matches!(dec2, GuardDecision::Allow));
+        assert!(matches!(dec2, AntibotDecision::Allow));
     }
 
     #[test]
-    fn guard_pentest_hardening_exact_ip_headless_adaptive_pow_and_retry_after() {
-        let engine = GuardEngine::new();
+    fn antibot_pentest_hardening_exact_ip_headless_adaptive_pow_and_retry_after() {
+        let engine = AntibotEngine::new();
         let secret = "my-secret-key-for-testing-123456";
-        let profile = GuardProfile {
+        let profile = AntibotProfile {
             antibot: AntibotMode::Always,
             pow_difficulty: 8,
             ..Default::default() // defaults: bind_ip_prefix=true (/32), block_headless=true
@@ -2714,43 +2362,25 @@ mod tests {
         let mut with_cookie = hdrs.clone();
         with_cookie.insert(header::COOKIE, cookie_pair.parse().unwrap());
         assert!(matches!(
-            engine.evaluate(
-                &profile,
-                &BTreeMap::new(),
-                secret,
-                ip1,
-                "app.local",
-                "/",
-                &with_cookie,
-                None
-            ),
-            GuardDecision::Allow
+            engine.evaluate(&profile, secret, ip1, "app.local", "/", &with_cookie, None, None),
+            AntibotDecision::Allow
+        ));
+        assert!(matches!(
+            engine.evaluate(&profile, secret, ip1, "app.local", "/", &hdrs, None, None),
+            AntibotDecision::ChallengeRedirect { .. }
         ));
         assert!(matches!(
             engine.evaluate(
                 &profile,
-                &BTreeMap::new(),
-                secret,
-                ip1,
-                "app.local",
-                "/",
-                &hdrs,
-                None
-            ),
-            GuardDecision::ChallengeRedirect { .. }
-        ));
-        assert!(matches!(
-            engine.evaluate(
-                &profile,
-                &BTreeMap::new(),
                 secret,
                 ip2_same_24,
                 "app.local",
                 "/",
                 &with_cookie,
+                None,
                 None
             ),
-            GuardDecision::ChallengeRedirect { .. }
+            AntibotDecision::ChallengeRedirect { .. }
         ));
 
         // 4. Isolated /cdn-cgi/challenge rate limiter returns 429 + Retry-After for abusive IP while not blocking other IPs (F4)
@@ -2800,9 +2430,9 @@ mod tests {
     }
 
     #[test]
-    fn guard_always_mode_challenges_normal_browser() {
-        let engine = GuardEngine::new();
-        let profile = GuardProfile {
+    fn antibot_always_mode_challenges_normal_browser() {
+        let engine = AntibotEngine::new();
+        let profile = AntibotProfile {
             antibot: AntibotMode::Always,
             challenge_threshold: 50,
             reject_threshold: 85,
@@ -2824,27 +2454,27 @@ mod tests {
         assert_eq!(compute_suspicion_score(&browser_headers, None), 0);
         let dec = engine.evaluate(
             &profile,
-            &BTreeMap::new(),
             "my-secret",
             ip,
             "example.com",
             "/app",
             &browser_headers,
             None,
+            None,
         );
-        assert!(matches!(dec, GuardDecision::ChallengeRedirect { .. }));
+        assert!(matches!(dec, AntibotDecision::ChallengeRedirect { .. }));
     }
 
     #[test]
-    fn guard_blocks_poc_accept_and_custom_ua_bypasses() {
-        let engine = GuardEngine::new();
-        let default_profile = GuardProfile {
+    fn antibot_blocks_poc_accept_and_custom_ua_bypasses() {
+        let engine = AntibotEngine::new();
+        let default_profile = AntibotProfile {
             antibot: AntibotMode::Challenge,
             challenge_threshold: 50,
             reject_threshold: 85,
             ..Default::default() // browser_only = false (non-browser-safe!)
         };
-        let strict_profile = GuardProfile {
+        let strict_profile = AntibotProfile {
             browser_only: Some(true),
             ..default_profile.clone()
         };
@@ -2864,15 +2494,15 @@ mod tests {
         assert!(matches!(
             engine.evaluate(
                 &default_profile,
-                &BTreeMap::new(),
                 "sec",
                 ip,
                 "app.local",
                 "/index.html",
                 &poc_accept,
+                None,
                 None
             ),
-            GuardDecision::ChallengeRedirect { .. }
+            AntibotDecision::ChallengeRedirect { .. }
         ));
 
         // 2. Empty Accept header on spoofed browser UA must NOT count as valid Accept
@@ -2898,15 +2528,15 @@ mod tests {
             assert!(matches!(
                 engine.evaluate(
                     &default_profile,
-                    &BTreeMap::new(),
                     "sec",
                     ip,
                     "api.local",
                     "/v1/items",
                     &h,
+                    None,
                     None
                 ),
-                GuardDecision::Allow
+                AntibotDecision::Allow
             ));
         }
 
@@ -2923,15 +2553,15 @@ mod tests {
             assert!(!matches!(
                 engine.evaluate(
                     &default_profile,
-                    &BTreeMap::new(),
                     "sec",
                     ip,
                     "api.local",
                     "/v1/items",
                     &h,
+                    None,
                     None
                 ),
-                GuardDecision::Allow
+                AntibotDecision::Allow
             ));
         }
 
@@ -2943,15 +2573,15 @@ mod tests {
             assert!(!matches!(
                 engine.evaluate(
                     &strict_profile,
-                    &BTreeMap::new(),
                     "sec",
                     ip,
                     "app.local",
                     "/index.html",
                     &h,
+                    None,
                     None
                 ),
-                GuardDecision::Allow
+                AntibotDecision::Allow
             ));
             // Even with Accept + Accept-Language, missing Sec-Fetch-Mode + non-Mozilla UA still >= 50
             h.insert(header::ACCEPT, "*/*".parse().unwrap());
@@ -2960,15 +2590,15 @@ mod tests {
             assert!(!matches!(
                 engine.evaluate(
                     &strict_profile,
-                    &BTreeMap::new(),
                     "sec",
                     ip,
                     "app.local",
                     "/index.html",
                     &h,
+                    None,
                     None
                 ),
-                GuardDecision::Allow
+                AntibotDecision::Allow
             ));
         }
 
@@ -2989,15 +2619,15 @@ mod tests {
         assert!(matches!(
             engine.evaluate(
                 &default_profile,
-                &BTreeMap::new(),
                 "sec",
                 ip,
                 "app.local",
                 "/index.html",
                 &real_http_browser,
+                None,
                 None
             ),
-            GuardDecision::Allow
+            AntibotDecision::Allow
         ));
     }
 
@@ -3128,14 +2758,14 @@ mod tests {
 
     #[test]
     fn clearance_capability_cross_path_rules_and_downgrade_checks() {
-        let engine = GuardEngine::new();
+        let engine = AntibotEngine::new();
         let secret = "my-secret-key-for-testing-123456";
         let ip: IpAddr = "198.51.100.42".parse().unwrap();
         let mut base_hdrs = HeaderMap::new();
         base_hdrs.insert(header::USER_AGENT, "Mozilla/5.0 Chrome/130".parse().unwrap());
         base_hdrs.insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
 
-        let solve_with_profile = |profile: &GuardProfile, with_fp: bool| -> String {
+        let solve_with_profile = |profile: &AntibotProfile, with_fp: bool| -> String {
             let (ch, _) = engine.handle_cdn_cgi(
                 &Method::GET,
                 "/cdn-cgi/challenge",
@@ -3200,7 +2830,7 @@ mod tests {
             sc.split(';').next().unwrap().to_string()
         };
 
-        let strict_always = GuardProfile {
+        let strict_always = AntibotProfile {
             antibot: AntibotMode::Always,
             pow_difficulty: 10,
             clearance_ttl_secs: 600,
@@ -3210,7 +2840,7 @@ mod tests {
             require_client_fp: Some(true),
             ..Default::default()
         };
-        let relaxed_sibling = GuardProfile {
+        let relaxed_sibling = AntibotProfile {
             antibot: AntibotMode::Challenge,
             pow_difficulty: 8,
             clearance_ttl_secs: 600,
@@ -3221,7 +2851,7 @@ mod tests {
             browser_only: Some(true),
             ..Default::default()
         };
-        let very_strict = GuardProfile {
+        let very_strict = AntibotProfile {
             antibot: AntibotMode::Always,
             pow_difficulty: 12,
             clearance_ttl_secs: 600,
@@ -3238,35 +2868,35 @@ mod tests {
         assert!(matches!(
             engine.evaluate(
                 &relaxed_sibling,
-                &BTreeMap::new(),
                 secret,
                 ip,
                 "example.com",
                 "/api/v1",
                 &h_with_10,
+                None,
                 None
             ),
-            GuardDecision::Allow
+            AntibotDecision::Allow
         ));
 
         // 2. Clearance solved at 10 bits is rejected by a stricter 12-bit path
         assert!(matches!(
             engine.evaluate(
                 &very_strict,
-                &BTreeMap::new(),
                 secret,
                 ip,
                 "example.com",
                 "/admin",
                 &h_with_10,
+                None,
                 None
             ),
-            GuardDecision::ChallengeRedirect { .. }
+            AntibotDecision::ChallengeRedirect { .. }
         ));
 
         // 3. Clearance minted with block_headless=false & no client_fp is rejected when
         //    block_headless=true or require_client_fp=true
-        let no_fp_profile = GuardProfile {
+        let no_fp_profile = AntibotProfile {
             antibot: AntibotMode::Always,
             pow_difficulty: 8,
             clearance_ttl_secs: 600,
@@ -3280,17 +2910,17 @@ mod tests {
         assert!(matches!(
             engine.evaluate(
                 &relaxed_sibling,
-                &BTreeMap::new(),
                 secret,
                 ip,
                 "example.com",
                 "/sub",
                 &h_no_fp,
+                None,
                 None
             ),
-            GuardDecision::ChallengeRedirect { .. }
+            AntibotDecision::ChallengeRedirect { .. }
         ));
-        let require_fp_only = GuardProfile {
+        let require_fp_only = AntibotProfile {
             antibot: AntibotMode::Challenge,
             pow_difficulty: 8,
             block_headless: Some(false),
@@ -3300,15 +2930,15 @@ mod tests {
         assert!(matches!(
             engine.evaluate(
                 &require_fp_only,
-                &BTreeMap::new(),
                 secret,
                 ip,
                 "example.com",
                 "/sub",
                 &h_no_fp,
+                None,
                 None
             ),
-            GuardDecision::ChallengeRedirect { .. }
+            AntibotDecision::ChallengeRedirect { .. }
         ));
     }
 }

@@ -68,12 +68,6 @@ fn default_max_batch_records() -> usize {
 fn default_max_batch_bytes() -> usize {
     1024 * 1024
 }
-fn default_max_summaries() -> usize {
-    50_000
-}
-fn default_max_fingerprints() -> usize {
-    20_000
-}
 fn default_max_recent_logs() -> usize {
     2_000
 }
@@ -440,7 +434,7 @@ fn default_evilpot_multi_step_min_distinct_requests() -> usize {
 }
 
 /// Node-level configuration for the embedded `evilpot` deception, tarpit & exploit verification engine.
-/// Instantiated lazily only when at least one Ingress GuardProfile selects `waf.mode = evilpot`.
+/// Instantiated lazily only when at least one WAF/Geo/AbuseIPDB policy selects `evilpot`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct EvilpotNodeConfig {
     /// Per-field inheritance from `defaults.ingress.evilpot` (default true). Set `false` to use
@@ -731,7 +725,7 @@ pub struct CrsUpdateConfig {
     /// Default OWASP CRS Paranoia Level (1..=4, default 1).
     #[serde(default = "default_waf_paranoia_level")]
     pub paranoia_level: u8,
-    /// Globally disabled WAF / CRS rule IDs (applies across all guards).
+    /// Globally disabled WAF / CRS rule IDs (applies across all WAF sets).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub disabled_rule_ids: Vec<u32>,
     /// User-defined custom WAF rules pushed from Control to Ingress nodes alongside OWASP CRS.
@@ -898,7 +892,7 @@ pub struct GeoRule {
     pub note: Option<String>,
 }
 
-/// Per-policy GeoIP region-targeting ruleset attached to an `AntibotProfile` or `GuardProfile`.
+/// Per-policy GeoIP region-targeting ruleset attached to a GeoBlock template or `IngressRule`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct GeoPolicyConfig {
     #[serde(default)]
@@ -935,79 +929,11 @@ impl Default for GeoPolicyConfig {
     }
 }
 
-/// Reusable Antibot / Edge Access / GeoIP Region-Targeting policy set (decoupled from Buckets and WAF).
+/// Reusable Antibot / PoW challenge policy set (decoupled from Buckets, GeoBlock, and WAF).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AntibotProfile {
     #[serde(default)]
     pub antibot: AntibotMode,
-    #[serde(default)]
-    pub allow_cidrs: Vec<String>,
-    #[serde(default)]
-    pub deny_cidrs: Vec<String>,
-    #[serde(default = "default_challenge_threshold")]
-    pub challenge_threshold: u8,
-    #[serde(default = "default_reject_threshold")]
-    pub reject_threshold: u8,
-    #[serde(default = "default_pow_difficulty")]
-    pub pow_difficulty: u8,
-    #[serde(default = "default_clearance_ttl_secs")]
-    pub clearance_ttl_secs: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bind_ua: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bind_ip_prefix: Option<bool>,
-    #[serde(default)]
-    pub api_bypass_headers: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub block_bots: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub browser_only: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub block_headless: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub require_client_fp: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub js_fp_beacon: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub js_fp_ttl_secs: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub geo: Option<GeoPolicyConfig>,
-}
-
-impl Default for AntibotProfile {
-    fn default() -> Self {
-        Self {
-            antibot: AntibotMode::Off,
-            allow_cidrs: Vec::new(),
-            deny_cidrs: Vec::new(),
-            challenge_threshold: default_challenge_threshold(),
-            reject_threshold: default_reject_threshold(),
-            pow_difficulty: default_pow_difficulty(),
-            clearance_ttl_secs: default_clearance_ttl_secs(),
-            bind_ua: None,
-            bind_ip_prefix: None,
-            api_bypass_headers: Vec::new(),
-            block_bots: None,
-            browser_only: None,
-            block_headless: None,
-            require_client_fp: None,
-            js_fp_beacon: None,
-            js_fp_ttl_secs: None,
-            geo: None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct GuardProfile {
-    #[serde(default)]
-    pub antibot: AntibotMode,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rate_limit_bucket: Option<String>,
-    #[serde(default)]
-    pub allow_cidrs: Vec<String>,
-    #[serde(default)]
-    pub deny_cidrs: Vec<String>,
     /// Minimum suspicion score (0..100) to trigger PoW challenge or silent reject.
     #[serde(default = "default_challenge_threshold")]
     pub challenge_threshold: u8,
@@ -1022,9 +948,6 @@ pub struct GuardProfile {
     pub bind_ua: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bind_ip_prefix: Option<bool>,
-    /// Authenticated API bypass rules formatted as `"Header-Name: expected-secret-value"`.
-    #[serde(default)]
-    pub api_bypass_headers: Vec<String>,
     /// Block known bot/scraper User-Agents.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub block_bots: Option<bool>,
@@ -1045,15 +968,9 @@ pub struct GuardProfile {
     /// Cooldown TTL in seconds before re-collecting passive JS fingerprint from the same browser.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub js_fp_ttl_secs: Option<u64>,
-    /// Optional OWASP CRS WAF configuration (`None` inherits `GuardDefaults.waf`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub waf: Option<WafConfig>,
-    /// Optional GeoIP region-targeting policy (`None` = disabled).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub geo: Option<GeoPolicyConfig>,
 }
 
-impl GuardProfile {
+impl AntibotProfile {
     pub fn effective_bind_ua(&self) -> bool {
         self.bind_ua.unwrap_or(true)
     }
@@ -1080,33 +997,24 @@ impl GuardProfile {
             .unwrap_or_else(default_js_fp_ttl_secs)
             .max(60)
     }
-    pub fn effective_waf(&self) -> Option<&WafConfig> {
-        self.waf.as_ref().filter(|w| w.mode != WafMode::Off)
-    }
 }
 
-impl Default for GuardProfile {
+impl Default for AntibotProfile {
     fn default() -> Self {
         Self {
             antibot: AntibotMode::Off,
-            rate_limit_bucket: None,
-            allow_cidrs: Vec::new(),
-            deny_cidrs: Vec::new(),
             challenge_threshold: default_challenge_threshold(),
             reject_threshold: default_reject_threshold(),
             pow_difficulty: default_pow_difficulty(),
             clearance_ttl_secs: default_clearance_ttl_secs(),
             bind_ua: None,
             bind_ip_prefix: None,
-            api_bypass_headers: Vec::new(),
             block_bots: None,
             browser_only: None,
             block_headless: None,
             require_client_fp: None,
             js_fp_beacon: None,
             js_fp_ttl_secs: None,
-            waf: None,
-            geo: None,
         }
     }
 }
@@ -1144,8 +1052,6 @@ pub struct IngressRule {
     /// Service QoS scheduling class (defaults to `Normal`).
     #[serde(default)]
     pub qos: ServiceQos,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub guard: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bucket: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1317,9 +1223,7 @@ pub struct IngressConfig {
     pub listeners: Vec<IngressListener>,
     #[serde(default)]
     pub rules: Vec<IngressRule>,
-    #[serde(default)]
-    pub guards: BTreeMap<String, GuardProfile>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub rate_limit_buckets: BTreeMap<String, RateLimitBucket>,
     /// Per-Ingress reusable Antibot / Access / GeoIP profile sets (overrides/extends `antibot_templates`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -1341,11 +1245,11 @@ pub struct IngressConfig {
     #[serde(default)]
     pub tls_certs: Vec<TlsCertEntry>,
     /// HMAC signing secret for Entry Guard challenges & clearance cookies (must be high-entropy random).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub clearance_secret: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cert_store_dir: Option<String>,
-    #[serde(default = "default_server_header")]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub server_header: String,
     /// Node-level default for passive HTML JS fingerprint beacon injection (tri-state: Default/On/Off).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1416,7 +1320,6 @@ impl Default for IngressConfig {
         Self {
             listeners: Vec::new(),
             rules: Vec::new(),
-            guards: BTreeMap::new(),
             rate_limit_buckets: BTreeMap::new(),
             antibot_sets: BTreeMap::new(),
             waf_sets: BTreeMap::new(),
@@ -1428,7 +1331,7 @@ impl Default for IngressConfig {
             tls_certs: Vec::new(),
             clearance_secret: String::new(),
             cert_store_dir: None,
-            server_header: default_server_header(),
+            server_header: String::new(),
             js_fp_beacon: None,
             js_fp_ttl_secs: None,
             pages: CustomPagesConfig::default(),
@@ -1574,12 +1477,6 @@ pub struct SegmentConfig {
     pub max_disk_bytes: u64,
     #[serde(default = "default_retention_hours")]
     pub retention_hours: u64,
-    /// Maximum aggregated minute summaries retained on Maintainer (prevents unbounded RAM/disk growth, default 50,000).
-    #[serde(default = "default_max_summaries")]
-    pub max_summaries: usize,
-    /// Maximum visitor fingerprint records retained on Maintainer (default 20,000).
-    #[serde(default = "default_max_fingerprints")]
-    pub max_fingerprints: usize,
     /// Maximum recent detailed access logs retained in memory on Maintainer (default 2,000).
     #[serde(default = "default_max_recent_logs")]
     pub max_recent_logs: usize,
@@ -1599,8 +1496,6 @@ impl Default for SegmentConfig {
             max_segment_bytes: default_max_segment_bytes(),
             max_disk_bytes: default_max_disk_bytes(),
             retention_hours: default_retention_hours(),
-            max_summaries: default_max_summaries(),
-            max_fingerprints: default_max_fingerprints(),
             max_recent_logs: default_max_recent_logs(),
         }
     }
@@ -2396,11 +2291,9 @@ impl Default for IngressDefaults {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct GuardDefaults {
+pub struct AntibotDefaults {
     #[serde(default)]
     pub antibot: AntibotMode,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rate_limit_bucket: Option<String>,
     #[serde(default = "default_challenge_threshold")]
     pub challenge_threshold: u8,
     #[serde(default = "default_reject_threshold")]
@@ -2425,15 +2318,12 @@ pub struct GuardDefaults {
     pub js_fp_beacon: bool,
     #[serde(default = "default_js_fp_ttl_secs")]
     pub js_fp_ttl_secs: u64,
-    #[serde(default)]
-    pub waf: WafConfig,
 }
 
-impl Default for GuardDefaults {
+impl Default for AntibotDefaults {
     fn default() -> Self {
         Self {
             antibot: AntibotMode::Challenge,
-            rate_limit_bucket: None,
             challenge_threshold: default_challenge_threshold(),
             reject_threshold: default_reject_threshold(),
             pow_difficulty: default_pow_difficulty(),
@@ -2446,7 +2336,6 @@ impl Default for GuardDefaults {
             require_client_fp: false,
             js_fp_beacon: true,
             js_fp_ttl_secs: default_js_fp_ttl_secs(),
-            waf: WafConfig::default(),
         }
     }
 }
@@ -2508,7 +2397,7 @@ pub struct TopologyDefaults {
     #[serde(default)]
     pub ingress: IngressDefaults,
     #[serde(default)]
-    pub guard: GuardDefaults,
+    pub antibot: AntibotDefaults,
     #[serde(default)]
     pub egress: EgressDefaults,
     #[serde(default)]

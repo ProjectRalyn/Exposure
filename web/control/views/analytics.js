@@ -105,60 +105,64 @@ function renderPaginationShell(prefix, limits = [25, 50, 100]) {
     </div>`;
 }
 
-function wirePaginationShell(prefix, getState, getTotal, onChange) {
+function wirePaginationShell(prefix, getState, getTotal, onChange, getHasMore = null) {
   el(`${prefix}-pg-limit`)?.addEventListener("change", (ev) => {
     const st = getState();
     st.limit = Number(ev.target.value) || 50;
     st.offset = 0;
-    onChange();
+    onChange({ paginate: true });
   });
   el(`${prefix}-pg-first`)?.addEventListener("click", () => {
     const st = getState();
     st.offset = 0;
-    onChange();
+    onChange({ paginate: true });
   });
   el(`${prefix}-pg-prev`)?.addEventListener("click", () => {
     const st = getState();
     const lim = Math.max(1, Number(st.limit) || 50);
     st.offset = Math.max(0, (st.offset || 0) - lim);
-    onChange();
+    onChange({ paginate: true });
   });
   el(`${prefix}-pg-next`)?.addEventListener("click", () => {
     const st = getState();
     const lim = Math.max(1, Number(st.limit) || 50);
     const tot = Math.max(0, Number(getTotal()) || 0);
-    if ((st.offset || 0) + lim < tot) {
+    if (getHasMore?.() || (st.offset || 0) + lim < tot) {
       st.offset = (st.offset || 0) + lim;
-      onChange();
+      onChange({ paginate: true });
     }
   });
   el(`${prefix}-pg-last`)?.addEventListener("click", () => {
     const st = getState();
     const lim = Math.max(1, Number(st.limit) || 50);
     const tot = Math.max(0, Number(getTotal()) || 0);
+    if (getHasMore?.()) return;
     st.offset = Math.max(0, (Math.max(1, Math.ceil(tot / lim)) - 1) * lim);
-    onChange();
+    onChange({ paginate: true });
   });
 }
 
-function updatePaginationBar(prefix, { total, offset, limit }) {
+function updatePaginationBar(prefix, { total, offset, limit, hasMore = false }) {
   const tot = Math.max(0, Number(total) || 0);
   const lim = Math.max(1, Number(limit) || 50);
   const off = Math.max(0, Number(offset) || 0);
   const page = Math.floor(off / lim) + 1;
-  const totalPages = Math.max(1, Math.ceil(tot / lim));
+  const totalPages = hasMore
+    ? Math.max(page + 1, Math.ceil(tot / lim))
+    : Math.max(1, Math.ceil(tot / lim));
   const start = tot === 0 ? 0 : Math.min(tot, off + 1);
   const end = Math.min(tot, off + lim);
   const atStart = off <= 0;
-  const atEnd = off + lim >= tot;
+  const atEnd = !hasMore && off + lim >= tot;
+  const totDisp = hasMore ? `${tot}+` : tot;
 
-  patchText(el(`${prefix}-pg-info`), t("Showing {start}–{end} of {total}", { start, end, total: tot }));
-  patchText(el(`${prefix}-pg-page`), t("Page {page} / {pages}", { page, pages: totalPages }));
+  patchText(el(`${prefix}-pg-info`), t("Showing {start}–{end} of {total}", { start, end, total: totDisp }));
+  patchText(el(`${prefix}-pg-page`), t("Page {page} / {pages}", { page, pages: hasMore ? `${totalPages}+` : totalPages }));
   syncInputValue(el(`${prefix}-pg-limit`), String(lim));
   patchAttr(el(`${prefix}-pg-first`), "disabled", atStart ? "disabled" : null);
   patchAttr(el(`${prefix}-pg-prev`), "disabled", atStart ? "disabled" : null);
   patchAttr(el(`${prefix}-pg-next`), "disabled", atEnd ? "disabled" : null);
-  patchAttr(el(`${prefix}-pg-last`), "disabled", atEnd ? "disabled" : null);
+  patchAttr(el(`${prefix}-pg-last`), "disabled", atEnd || hasMore ? "disabled" : null);
 }
 
 const LOG_SUB_TABS = ["access", "evilpot", "visitors", "alerts", "audit"];
@@ -230,6 +234,7 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
   let obsHeroMetric = "requests";
   let obsNode = "all";
   let obsSvc = "all";
+  let obsLastRange = null;
   let bucketPageState = { offset: 0, limit: 50 };
 
   function applyGlobalTimeRange(qs) {
@@ -302,6 +307,7 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
   let logGroupMode = readLogGroupMode();
   let expandedBurstKeys = new Set();
   let lastLogsFetchCollapsed = null;
+  let clientLogBuf = null;
   let lastBurstKeys = [];
   let logTopPathsOpen = readBoolPref(LOG_TOP_PATHS_OPEN_KEY, false);
 
@@ -605,6 +611,12 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
     const active = cfgs[obsHeroMetric] || cfgs.requests;
     renderAreaLineChart(el("obs-hero-chart"), {
       labels,
+      timeAxis: {
+        epochs: pts.map((p) => p.minute_epoch),
+        fromMs: obsLastRange?.fromMs ?? null,
+        toMs: obsLastRange?.toMs ?? null,
+        windowSecs: obsLastRange?.windowSecs ?? null,
+      },
       height: 260,
       unit: active.unit,
       series: active.series,
@@ -773,7 +785,21 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
     const qs = new URLSearchParams();
     if (obsNode !== "all") qs.set("node", obsNode);
     if (obsSvc !== "all") qs.set("service", obsSvc);
-    applyGlobalTimeRange(qs);
+    if (typeof getTimeRangeParams === "function") {
+      const r = getTimeRangeParams();
+      r.applyTo(qs);
+      const nowMs = Date.now();
+      obsLastRange =
+        r.mode === "custom"
+          ? { fromMs: r.from_ms, toMs: r.to_ms, windowSecs: null }
+          : {
+              fromMs: r.window_secs > 0 ? nowMs - r.window_secs * 1000 : null,
+              toMs: r.window_secs > 0 ? nowMs : null,
+              windowSecs: r.window_secs,
+            };
+    } else {
+      applyGlobalTimeRange(qs);
+    }
     const data = await api(`/api/telemetry${qs.toString() ? `?${qs}` : ""}`);
     store.updateLiveData({ telemetry: data });
     updateAnalytics("live");
@@ -1591,13 +1617,15 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
           btn.addEventListener("click", () => {
             const nextMode = btn.dataset.logMode;
             if (!LOG_GROUP_MODES.includes(nextMode) || nextMode === logGroupMode) return;
+            const prevMode = logGroupMode;
             const needCollapse = nextMode !== "raw";
             logGroupMode = nextMode;
             writeLogGroupMode(nextMode);
-            if (logData && lastLogsFetchCollapsed === needCollapse) {
+            if (logData && lastLogsFetchCollapsed === needCollapse && prevMode !== "client" && nextMode !== "client") {
               updateLogsSubTab();
             } else {
               logFilters.offset = 0;
+              clientLogBuf = null;
               expandedBurstKeys.clear();
               refreshLogs();
             }
@@ -1613,11 +1641,15 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
         wirePaginationShell(
           "log",
           () => logFilters,
-          () => Number(logData?.total_matched ?? (logData?.items || []).length) || 0,
-          () => {
+          () =>
+            logGroupMode === "client" && clientLogBuf
+              ? clientLogBuf.entries.length
+              : Number(logData?.total_matched ?? (logData?.items || []).length) || 0,
+          (opts) => {
             expandedBurstKeys.clear();
-            refreshLogs();
-          }
+            refreshLogs(opts);
+          },
+          () => (logGroupMode === "client" && clientLogBuf ? clientLogBuf.hasMore : false)
         );
       },
     });
@@ -1708,11 +1740,22 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
     let entries;
     let burstCount = 0;
     let flaggedCount = 0;
+    let pgTotal = totalMatched;
+    let pgHasMore = false;
+    const lim = Math.max(1, Number(logFilters.limit) || 50);
+    const off = Math.max(0, Number(logFilters.offset) || 0);
     if (logGroupMode === "client") {
-      const grouped = groupLogsByClientBurst(baseItems);
-      entries = grouped.entries;
-      burstCount = grouped.burstCount;
-      flaggedCount = grouped.flaggedCount;
+      const allEntries =
+        clientLogBuf && Array.isArray(clientLogBuf.entries)
+          ? clientLogBuf.entries
+          : groupLogsByClientBurst(baseItems).entries;
+      pgTotal = allEntries.length;
+      pgHasMore = Boolean(clientLogBuf?.hasMore);
+      entries = clientLogBuf ? allEntries.slice(off, off + lim) : allEntries;
+      for (const e of entries) {
+        if (e.kind === "burst") burstCount += 1;
+        else if (e.problematic) flaggedCount += 1;
+      }
     } else {
       entries = baseItems.map((r, i) => ({
         kind: "single",
@@ -1740,14 +1783,16 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
 
     const rawMatched = Number(data.raw_matched ?? items.length) || 0;
     let countNote = "";
-    if (logGroupMode === "client" && entries.length < baseItems.length) {
-      countNote = ` · ${baseItems.length} → ${entries.length}`;
+    let titleTotal = String(totalMatched);
+    if (logGroupMode === "client") {
+      titleTotal = pgHasMore ? `${pgTotal}+` : String(pgTotal);
+      if (pgTotal < baseItems.length) countNote = ` · ${baseItems.length} → ${pgTotal}`;
     } else if (logGroupMode !== "raw" && isBackendCollapsed && rawMatched > totalMatched) {
       countNote = ` · ${rawMatched} → ${totalMatched}`;
     } else if (logGroupMode !== "raw" && !isBackendCollapsed && baseItems.length < items.length) {
       countNote = ` · ${items.length} → ${baseItems.length}`;
     }
-    patchText(el("log-items-title"), `${t("HTTP Access & URL Logs")} (${totalMatched}${countNote})`);
+    patchText(el("log-items-title"), `${t("HTTP Access & URL Logs")} (${titleTotal}${countNote})`);
 
     const summaryEl = el("log-mode-summary");
     if (summaryEl) {
@@ -2008,26 +2053,71 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
     } else {
       renderLogInspector(activeEntry?.r || null);
     }
-    updatePaginationBar("log", { total: totalMatched, offset: logFilters.offset, limit: logFilters.limit });
+    updatePaginationBar("log", {
+      total: pgTotal,
+      offset: off,
+      limit: lim,
+      hasMore: pgHasMore,
+    });
   }
 
-  async function refreshLogs() {
-    const qs = new URLSearchParams();
-    if (logFilters.q) qs.set("q", logFilters.q);
-    if (logFilters.ip) qs.set("ip", logFilters.ip);
-    if (logFilters.host) qs.set("host", logFilters.host);
-    if (logFilters.node !== "all") qs.set("node", logFilters.node);
-    if (logFilters.service !== "all") qs.set("service", logFilters.service);
-    if (logFilters.role !== "all") qs.set("role", logFilters.role);
-    if (logFilters.method !== "all") qs.set("method", logFilters.method);
-    if (logFilters.status !== "all") qs.set("status", logFilters.status);
-    if (logFilters.action !== "all") qs.set("action", logFilters.action);
-    if (logFilters.country && logFilters.country !== "all") qs.set("country", logFilters.country);
+  async function refreshLogs(opts = {}) {
+    const baseQs = new URLSearchParams();
+    if (logFilters.q) baseQs.set("q", logFilters.q);
+    if (logFilters.ip) baseQs.set("ip", logFilters.ip);
+    if (logFilters.host) baseQs.set("host", logFilters.host);
+    if (logFilters.node !== "all") baseQs.set("node", logFilters.node);
+    if (logFilters.service !== "all") baseQs.set("service", logFilters.service);
+    if (logFilters.role !== "all") baseQs.set("role", logFilters.role);
+    if (logFilters.method !== "all") baseQs.set("method", logFilters.method);
+    if (logFilters.status !== "all") baseQs.set("status", logFilters.status);
+    if (logFilters.action !== "all") baseQs.set("action", logFilters.action);
+    if (logFilters.country && logFilters.country !== "all") baseQs.set("country", logFilters.country);
+    applyGlobalTimeRange(baseQs);
+
+    if (logGroupMode === "client") {
+      const lim = Math.max(1, Number(logFilters.limit) || 50);
+      const off = Math.max(0, Number(logFilters.offset) || 0);
+      const needed = off + lim;
+      const filterKey = baseQs.toString();
+      if (!opts.paginate || !clientLogBuf || clientLogBuf.filterKey !== filterKey) {
+        clientLogBuf = {
+          filterKey,
+          rawItems: [],
+          entries: [],
+          hasMore: true,
+          nextOffset: 0,
+          firstPage: null,
+        };
+      }
+      const batchSize = Math.min(200, Math.max(lim * 3, 100));
+      let batches = 0;
+      while (clientLogBuf.hasMore && clientLogBuf.entries.length < needed + 1 && batches < 6) {
+        batches += 1;
+        const qs = new URLSearchParams(baseQs);
+        qs.set("offset", String(clientLogBuf.nextOffset));
+        qs.set("limit", String(batchSize));
+        qs.set("collapse", "1");
+        const batch = await api(`/api/logs?${qs}`);
+        const batchItems = batch?.items || [];
+        if (!clientLogBuf.firstPage) clientLogBuf.firstPage = batch;
+        clientLogBuf.rawItems.push(...batchItems);
+        clientLogBuf.nextOffset += batchItems.length;
+        clientLogBuf.hasMore = Boolean(batch?.has_more) && batchItems.length > 0;
+        clientLogBuf.entries = groupLogsByClientBurst(clientLogBuf.rawItems).entries;
+      }
+      logData = { ...(clientLogBuf.firstPage || {}), items: clientLogBuf.rawItems };
+      lastLogsFetchCollapsed = true;
+      if (loggingSubTab === "access") updateLogging("live");
+      return logData;
+    }
+
+    clientLogBuf = null;
+    const qs = new URLSearchParams(baseQs);
     qs.set("offset", String(logFilters.offset || 0));
     qs.set("limit", String(logFilters.limit || 50));
     const wantCollapse = logGroupMode !== "raw";
     qs.set("collapse", wantCollapse ? "1" : "0");
-    applyGlobalTimeRange(qs);
     logData = await api(`/api/logs${qs.toString() ? `?${qs}` : ""}`);
     lastLogsFetchCollapsed = wantCollapse;
     if (loggingSubTab === "access") updateLogging("live");

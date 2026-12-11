@@ -24,6 +24,7 @@ import {
 
 export function createOverviewView({ api, store, navigate, getTimeRangeParams }) {
   let alertSeverity = "all";
+  let lastTimeRange = null;
 
   function mount(root = el("tab-overview")) {
     if (!root) return;
@@ -220,8 +221,15 @@ export function createOverviewView({ api, store, navigate, getTimeRangeParams })
     const tc = themeColors();
     const ts = ov.timeseries || [];
     const labels = ts.map((b) => formatMinute(b.minute_epoch));
+    const timeAxis = {
+      epochs: ts.map((b) => b.minute_epoch),
+      fromMs: lastTimeRange?.fromMs ?? null,
+      toMs: lastTimeRange?.toMs ?? null,
+      windowSecs: lastTimeRange?.windowSecs ?? null,
+    };
     renderAreaLineChart(el("ov-traffic-chart"), {
       labels,
+      timeAxis,
       logScale: true,
       series: [
         { name: "Requests", color: tc.accent, values: ts.map((b) => b.requests), area: true },
@@ -234,6 +242,7 @@ export function createOverviewView({ api, store, navigate, getTimeRangeParams })
 
     renderAreaLineChart(el("ov-latency-chart"), {
       labels,
+      timeAxis,
       unit: "ms",
       logScale: true,
       series: [
@@ -282,7 +291,19 @@ export function createOverviewView({ api, store, navigate, getTimeRangeParams })
 
   async function refresh() {
     const qs = new URLSearchParams();
-    if (getTimeRangeParams) getTimeRangeParams().applyTo(qs);
+    if (getTimeRangeParams) {
+      const r = getTimeRangeParams();
+      r.applyTo(qs);
+      const nowMs = Date.now();
+      lastTimeRange =
+        r.mode === "custom"
+          ? { fromMs: r.from_ms, toMs: r.to_ms, windowSecs: null }
+          : {
+              fromMs: r.window_secs > 0 ? nowMs - r.window_secs * 1000 : null,
+              toMs: r.window_secs > 0 ? nowMs : null,
+              windowSecs: r.window_secs,
+            };
+    }
     const ov = await api(`/api/overview?${qs}`);
     store.updateLiveData({ overview: ov, liveNodes: ov.nodes, liveLinks: ov.links });
     if (!store.loaded && ov.spec) {
