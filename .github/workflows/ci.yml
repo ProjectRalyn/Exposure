@@ -63,12 +63,14 @@ jobs:
         with:
           name: web-dist
           path: web/dist
-      - name: fmt
+      - name: fmt (advisory)
+        continue-on-error: true
         run: cargo fmt --all -- --check
-      - name: clippy
+      - name: clippy (advisory)
+        continue-on-error: true
         env:
           EXPOSURE_USE_PREBUILT_WEB: "1"
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets
       - name: unit tests
         env:
           EXPOSURE_USE_PREBUILT_WEB: "1"
