@@ -1,8 +1,8 @@
 name: ShirahaRin0 on-demand review
 
-# collaborator 在任意 PR（含 fork -> dev）评论 /review，按需让 Shiraha 审一遍改动。
-# 用 issue_comment：fork PR 的 pull_request 事件拿不到 secrets，而 issue_comment 可以。
-# 安全：取 diff 与跑模型分成两步，模型步骤拿不到 App token、也不 checkout。
+# collaborator 在任意 PR（含 fork -> dev）评论 /review，按需审一遍改动。
+# 信任规则：仓库协作者/组织成员自动信任（API 查），普通 contributor 拒绝。
+# 安全：取 diff 与跑模型分两步，模型步骤拿不到 App token、也不 checkout。
 on:
   issue_comment:
     types: [created]
@@ -22,34 +22,37 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
+      - name: Mint ShirahaRin0 token
+        id: app
+        continue-on-error: true
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349  # v2
+        with:
+          app-id: ${{ vars.SHIRAHARIN0_APP_ID }}
+          private-key: ${{ secrets.SHIRAHARIN0_PRIVATE_KEY }}
+
       - name: Check trigger
         id: check
         env:
           BODY: ${{ github.event.comment.body }}
           USER_LOGIN: ${{ github.event.comment.user.login }}
           ASSOC: ${{ github.event.comment.author_association }}
-          TRUSTED: ${{ vars.SHIRAHARIN0_TRUSTED_USERS }}
+          GH_TOKEN: ${{ steps.app.outputs.token || github.token }}
           APP_ID: ${{ vars.SHIRAHARIN0_APP_ID }}
           IS_PR: ${{ github.event.issue.pull_request != null }}
         run: |
-          echo "user=$USER_LOGIN assoc=$ASSOC trusted=$TRUSTED is_pr=$IS_PR"
+          echo "user=$USER_LOGIN assoc=$ASSOC is_pr=$IS_PR"
+          PERM="none"
+          if [ -n "$USER_LOGIN" ]; then
+            PERM=$(gh api "repos/${{ github.repository }}/collaborators/$USER_LOGIN/permission" --jq .permission 2>/dev/null || echo none)
+          fi
+          echo "permission=$PERM"
           trusted="false"
-          case ",$TRUSTED," in *",$USER_LOGIN,"*) trusted="true" ;; esac
-          if [ "$ASSOC" = "OWNER" ] || [ "$ASSOC" = "MEMBER" ] || [ "$ASSOC" = "COLLABORATOR" ]; then trusted="true"; fi
-          echo "trusted=$trusted"
+          if [ "$PERM" = "admin" ] || [ "$PERM" = "maintain" ] || [ "$PERM" = "write" ]; then trusted="true"; fi
           if [ -n "$APP_ID" ] && [ "$IS_PR" = "true" ] && [ "$trusted" = "true" ] && printf '%s' "$BODY" | grep -q '/review'; then
             echo "should_run=true" >> "$GITHUB_OUTPUT"
           else
             echo "should_run=false" >> "$GITHUB_OUTPUT"
           fi
-
-      - name: Mint ShirahaRin0 token
-        id: app
-        if: steps.check.outputs.should_run == 'true'
-        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349  # v2
-        with:
-          app-id: ${{ vars.SHIRAHARIN0_APP_ID }}
-          private-key: ${{ secrets.SHIRAHARIN0_PRIVATE_KEY }}
 
       - name: Setup Node
         if: steps.check.outputs.should_run == 'true'
