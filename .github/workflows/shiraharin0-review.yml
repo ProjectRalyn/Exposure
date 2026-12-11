@@ -86,8 +86,11 @@ jobs:
       - name: Review
         id: review
         if: steps.check.outputs.should_run == 'true' && steps.fetch.outputs.skip != 'true'
+        env:
+          DIFF_BYTES: ${{ steps.fetch.outputs.diff_bytes }}
         run: |
           set -euo pipefail
+          DIFF_BYTES="${DIFF_BYTES:-0}"
 
           # 按 diff --git 边界切成 <=35KB 的块；单个超大文件再按字节硬切。
           # 最多审 6 块，超出部分会在 review 末尾明确披露。
