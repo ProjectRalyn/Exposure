@@ -66,6 +66,8 @@ export function createHostsView({ api, store, navigate }) {
   let linkSearchQ = "";
   let linkStateFilter = "all";
   let passphrases = [];
+  let hostDrawerTag = null;
+  let hostDrawerTab = "general";
 
   function computeHostStats() {
     const specNodes = store.spec.nodes || {};
@@ -428,9 +430,14 @@ export function createHostsView({ api, store, navigate }) {
     update("mutate");
   }
 
-  function openHostDrawer(tag) {
+  function openHostDrawer(tag, { preserveScroll = false, onCloseExtra = null } = {}) {
     const node = store.spec.nodes[tag];
     if (!node) return;
+    if (hostDrawerTag !== tag) {
+      hostDrawerTag = tag;
+      hostDrawerTab = "general";
+      preserveScroll = false;
+    }
     store.beginLocalDraft("hosts:drawer");
 
     const defs = store.spec.defaults || defaultTopologyDefaults();
@@ -451,6 +458,20 @@ export function createHostsView({ api, store, navigate }) {
           hosts: svc.hosts || [],
         });
       }
+    }
+
+    const tabs = [
+      { id: "general", label: t("General") },
+      { id: "mesh", label: t("Mesh") },
+    ];
+    if (node.roles.ingress) {
+      tabs.push({ id: "ingress", label: t("Ingress"), count: (node.ingress.listeners || []).length });
+    }
+    if (node.roles.maintainer) {
+      tabs.push({ id: "maintainer", label: t("Maintainer") });
+    }
+    if (!tabs.some((tab) => tab.id === hostDrawerTab)) {
+      hostDrawerTab = "general";
     }
 
     const allServiceNames = Object.keys(store.spec.services || {}).sort();
@@ -499,9 +520,9 @@ export function createHostsView({ api, store, navigate }) {
       )
       .join("");
 
-    const bodyHtml = `
+    const renderGeneralTab = () => `
       <div class="step-card">
-        <div class="step-card-head"><span>${esc(t("Node Roles"))}</span></div>
+        <div class="step-card-head"><span>${esc(t("Node Roles & Identity"))}</span></div>
         <div class="acl-chips-row" style="margin-bottom:10px;">
           ${["ingress", "relay", "egress", "maintainer"]
             .map((r) => `<button type="button" class="acl-chip ${node.roles[r] ? "active" : ""}" data-hd-role="${r}">${r.toUpperCase()}</button>`)
@@ -510,143 +531,6 @@ export function createHostsView({ api, store, navigate }) {
         <label><span>${esc(t("External Public IPs (IPv4 / IPv6, one per line or CSV — used for DNS sync)"))}</span>
           <input id="hd-ext-ips" value="${esc((node.external_ips || []).join(", "))}" placeholder="203.0.113.10, 2001:db8::10" />
         </label>
-      </div>
-
-      <div class="step-card">
-        <div class="step-card-head">
-          <span>${esc(t("Mesh Link Listener"))}</span>
-          <label class="check-inline"><input type="checkbox" id="hd-ll-en" ${node.link_listener ? "checked" : ""} /> ${esc(t("Enabled"))}</label>
-        </div>
-        ${
-          node.link_listener
-            ? (() => {
-                const llParsed = splitListenScheme(node.link_listener.listen_addr || "");
-                const llPh =
-                  llParsed.scheme === "unix"
-                    ? "/run/exposure/link.sock"
-                    : ["ws", "wss", "h2", "h2c"].includes(llParsed.scheme)
-                      ? "0.0.0.0:10802/exposure-tunnel"
-                      : "0.0.0.0:10802";
-                return `<div class="inspector-row">
-                  <label style="flex:0.85;"><span>${esc(t("Transport"))}</span>
-                    <select id="hd-ll-scheme">
-                      ${HOST_LINK_SCHEMES.map(([k, lbl]) => `<option value="${k}" ${llParsed.scheme === k ? "selected" : ""}>${esc(lbl)}</option>`).join("")}
-                    </select>
-                  </label>
-                  <label style="flex:1.4;"><span>${esc(t("Listen Address"))}</span>
-                    <input id="hd-ll-addr" value="${esc(llParsed.rest)}" placeholder="${esc(llPh)}" />
-                  </label>
-                </div>
-                <div class="muted-sm" style="margin-top:4px;">${esc(t("Optional params: ?cert=/path/cert.pem&key=/path/key.pem (TLS/QUIC/WSS/H2 auto-generates self-signed if omitted)"))}</div>
-                <div class="tri-list" style="margin-top:8px;">
-                  ${renderTriSlider({ attrName: "data-hd-ll-tri", attrVal: "allow_on_demand", label: "Allow On-Demand", val: node.link_listener.allow_on_demand, inherited: llDefs.allow_on_demand })}
-                  ${renderTriSlider({ attrName: "data-hd-ll-tri", attrVal: "allow_tunnel", label: "Allow Reverse Tunnel", val: node.link_listener.allow_tunnel, inherited: llDefs.allow_tunnel })}
-                  ${renderTriSlider({ attrName: "data-hd-ll-tri", attrVal: "allow_bootstrap", label: "Allow Bootstrap", val: node.link_listener.allow_bootstrap, inherited: llDefs.allow_bootstrap })}
-                </div>`;
-              })()
-            : `<div class="muted-sm">Outbound-only mesh host (dials relays via reverse tunnel).</div>`
-        }
-      </div>
-
-      ${
-        node.roles.ingress
-          ? `<div class="step-card">
-              <div class="step-card-head">
-                <span>${esc(t("Ingress Listeners (L7 HTTP/HTTPS & L4 TCP)"))} (${node.ingress.listeners.length})</span>
-                <button type="button" id="hd-add-lis" class="btn sm">+ Listener</button>
-              </div>
-              <div style="display:flex;flex-direction:column;gap:8px;">
-                ${listenersHtml || '<div class="muted-sm">No HTTP/HTTPS listeners yet.</div>'}
-              </div>
-              <div class="inspector-row" style="margin-top:10px;">
-                <label><span>Server Header</span>
-                  <select id="hd-ig-server">
-                    <option value="" ${!node.ingress.server_header ? "selected" : ""}>(Default: ${esc(igDefs.server_header || "nginx")})</option>
-                    <option value="nginx" ${node.ingress.server_header === "nginx" ? "selected" : ""}>nginx</option>
-                    <option value="exposure" ${node.ingress.server_header === "exposure" ? "selected" : ""}>exposure</option>
-                  </select>
-                </label>
-                <label><span>Cert Store Dir</span>
-                  <input id="hd-ig-certdir" value="${esc(node.ingress.cert_store_dir || "")}" placeholder="${esc(igDefs.cert_store_dir || "./data/ingress-certs")}" />
-                </label>
-              </div>
-              <div class="inspector-row" style="margin-top:10px;">
-                <label><span>Clearance Secret (empty = Default)</span>
-                  <div style="display:flex;gap:6px;">
-                    <input id="hd-ig-secret" type="password" autocomplete="off" value="${esc(node.ingress.clearance_secret || "")}" placeholder="Inherited from Defaults" />
-                    <button type="button" id="hd-gen-secret" class="btn sm">${esc(t("Generate"))}</button>
-                  </div>
-                </label>
-                <label><span>JS FP Cooldown TTL (s)</span>
-                  <input id="hd-ig-fpttl" type="number" min="60" value="${node.ingress.js_fp_ttl_secs ?? ""}" placeholder="Default (${igDefs.js_fp_ttl_secs ?? 3600})" />
-                </label>
-              </div>
-              <div class="inspector-row" style="margin-top:10px;">
-                <label><span>Default Bucket Set</span>
-                  <select id="hd-ig-def-bucket">
-                    <option value="">(Inherit: ${esc(igDefs.default_bucket || "none")})</option>
-                    ${[...new Set([...Object.keys(store.spec.bucket_templates || {}), ...Object.keys(node.ingress.rate_limit_buckets || {})])].sort().map((k) => `<option value="${esc(k)}" ${node.ingress.default_bucket === k ? "selected" : ""}>${esc(k)}</option>`).join("")}
-                  </select>
-                </label>
-                <label><span>Default Antibot Set</span>
-                  <select id="hd-ig-def-antibot">
-                    <option value="">(Inherit: ${esc(igDefs.default_antibot || "none")})</option>
-                    ${[...new Set([...Object.keys(store.spec.antibot_templates || {}), ...Object.keys(node.ingress.antibot_sets || {})])].sort().map((k) => `<option value="${esc(k)}" ${node.ingress.default_antibot === k ? "selected" : ""}>${esc(k)}</option>`).join("")}
-                  </select>
-                </label>
-              </div>
-              <div class="inspector-row" style="margin-top:10px;">
-                <label><span>Default WAF Set</span>
-                  <select id="hd-ig-def-waf">
-                    <option value="">(Inherit: ${esc(igDefs.default_waf || "none")})</option>
-                    ${[...new Set([...Object.keys(store.spec.waf_templates || {}), ...Object.keys(node.ingress.waf_sets || {})])].sort().map((k) => `<option value="${esc(k)}" ${node.ingress.default_waf === k ? "selected" : ""}>${esc(k)}</option>`).join("")}
-                  </select>
-                </label>
-                <label><span>${esc(t("Default GeoBlock Set"))}</span>
-                  <select id="hd-ig-def-geo">
-                    <option value="">(Inherit: ${esc(igDefs.default_geo || "none")})</option>
-                    ${[...new Set([...Object.keys(store.spec.geo_templates || {}), ...Object.keys(node.ingress.geo_sets || {})])].sort().map((k) => `<option value="${esc(k)}" ${node.ingress.default_geo === k ? "selected" : ""}>${esc(k)}</option>`).join("")}
-                  </select>
-                </label>
-              </div>
-              <div style="margin-top:8px;">
-                ${renderTriSlider({
-                  attrName: "data-hd-ig-tri",
-                  attrVal: "js_fp_beacon",
-                  label: "Passive JS FP Beacon (Node Default)",
-                  val: node.ingress.js_fp_beacon,
-                  inherited: igDefs.js_fp_beacon,
-                })}
-              </div>
-            </div>`
-          : ""
-      }
-
-      ${
-        node.roles.maintainer
-          ? `<div class="step-card">
-              <div class="step-card-head">
-                <span>${esc(t("Maintainer Template & ACME"))}</span>
-                <button type="button" id="hd-open-certs" class="btn sm">Manage Certs &amp; DNS →</button>
-              </div>
-              <div class="inspector-row">
-                <label><span>Maintainer Template</span>
-                  <input id="hd-maint-tpl" value="${esc(node.maintainer_template || "default-maint")}" />
-                </label>
-                <label class="check-inline" style="align-self:end;padding-bottom:8px;">
-                  <input type="checkbox" id="hd-maint-primary" ${store.spec.maintainer_templates?.[node.maintainer_template || "default-maint"]?.is_primary_cert_manager ? "checked" : ""} /> Primary Cert Manager
-                </label>
-              </div>
-            </div>`
-          : ""
-      }
-
-      <div class="step-card">
-        <div class="step-card-head">
-          <span>${esc(t("Telemetry Hop Path to Maintainer"))}</span>
-          ${maintainerNodes.length ? `<button type="button" id="hd-auto-mhops" class="btn sm">${esc(t("Auto Hops"))}</button>` : ""}
-        </div>
-        <input id="hd-mhops" value="${esc((node.maintainer_hops || []).join(", "))}" placeholder="${esc(tag)}, relay-1, maintainer-1" />
       </div>
 
       <div class="step-card">
@@ -660,11 +544,229 @@ export function createHostsView({ api, store, navigate }) {
               ? hostedServices
                   .map((hs) => `<div class="diff-row"><div><strong>${esc(hs.name)}</strong> <span class="muted-sm">${esc(hs.hosts.join(", "))}</span></div><span class="pill">${esc(hs.role)}</span></div>`)
                   .join("")
-              : `<div class="muted-sm">No declarative services bound to this host yet.</div>`
+              : `<div class="muted-sm">${esc(t("No declarative services bound to this host yet."))}</div>`
           }
         </div>
       </div>
     `;
+
+    const renderMeshTab = () => {
+      const ll = node.link_listener;
+      const llOverrideCount = ll
+        ? [ll.allow_on_demand, ll.allow_tunnel, ll.allow_bootstrap].filter((v) => v !== null && v !== undefined).length
+        : 0;
+      const llParsed = ll ? splitListenScheme(ll.listen_addr || "") : null;
+      const llPh = llParsed
+        ? llParsed.scheme === "unix"
+          ? "/run/exposure/link.sock"
+          : ["ws", "wss", "h2", "h2c"].includes(llParsed.scheme)
+            ? "0.0.0.0:10802/exposure-tunnel"
+            : "0.0.0.0:10802"
+        : "";
+      return `
+        <div class="step-card">
+          <div class="step-card-head">
+            <span>${esc(t("Mesh Link Listener"))}</span>
+            <label class="check-inline"><input type="checkbox" id="hd-ll-en" ${ll ? "checked" : ""} /> ${esc(t("Enabled"))}</label>
+          </div>
+          ${
+            ll
+              ? `<div class="inspector-row">
+                  <label style="flex:0.85;"><span>${esc(t("Transport"))}</span>
+                    <select id="hd-ll-scheme">
+                      ${HOST_LINK_SCHEMES.map(([k, lbl]) => `<option value="${k}" ${llParsed.scheme === k ? "selected" : ""}>${esc(lbl)}</option>`).join("")}
+                    </select>
+                  </label>
+                  <label style="flex:1.4;"><span>${esc(t("Listen Address"))}</span>
+                    <input id="hd-ll-addr" value="${esc(llParsed.rest)}" placeholder="${esc(llPh)}" />
+                  </label>
+                </div>
+                <div class="muted-sm" style="margin-top:4px;">${esc(t("Optional params: ?cert=/path/cert.pem&key=/path/key.pem (TLS/QUIC/WSS/H2 auto-generates self-signed if omitted)"))}</div>
+                <details class="ef-advanced" ${llOverrideCount > 0 ? "open" : ""}>
+                  <summary>
+                    <span>${esc(t("Link Access Overrides"))}</span>
+                    <span class="ef-adv-badge ${llOverrideCount > 0 ? "is-override" : ""}">${esc(llOverrideCount > 0 ? t("{n} overrides", { n: llOverrideCount }) : t("Inherited"))}</span>
+                  </summary>
+                  <div class="ef-advanced-body tri-list">
+                    ${renderTriSlider({ attrName: "data-hd-ll-tri", attrVal: "allow_on_demand", label: "Allow On-Demand", val: ll.allow_on_demand, inherited: llDefs.allow_on_demand })}
+                    ${renderTriSlider({ attrName: "data-hd-ll-tri", attrVal: "allow_tunnel", label: "Allow Reverse Tunnel", val: ll.allow_tunnel, inherited: llDefs.allow_tunnel })}
+                    ${renderTriSlider({ attrName: "data-hd-ll-tri", attrVal: "allow_bootstrap", label: "Allow Bootstrap", val: ll.allow_bootstrap, inherited: llDefs.allow_bootstrap })}
+                  </div>
+                </details>`
+              : `<div class="muted-sm">${esc(t("Outbound-only mesh host (dials relays via reverse tunnel)."))}</div>`
+          }
+        </div>
+
+        <div class="step-card">
+          <div class="step-card-head">
+            <span>${esc(t("Telemetry Hop Path to Maintainer"))}</span>
+            ${maintainerNodes.length ? `<button type="button" id="hd-auto-mhops" class="btn sm">${esc(t("Auto Hops"))}</button>` : ""}
+          </div>
+          <input id="hd-mhops" value="${esc((node.maintainer_hops || []).join(", "))}" placeholder="${esc(tag)}, relay-1, maintainer-1" />
+        </div>
+      `;
+    };
+
+    const renderIngressTab = () => {
+      const secOverrideCount = [
+        node.ingress.default_bucket,
+        node.ingress.default_antibot,
+        node.ingress.default_waf,
+        node.ingress.default_geo,
+      ].filter(Boolean).length;
+      const advOverrideCount = [
+        Boolean(node.ingress.server_header),
+        Boolean(node.ingress.cert_store_dir),
+        Boolean(node.ingress.clearance_secret),
+        node.ingress.js_fp_ttl_secs != null,
+        node.ingress.js_fp_beacon != null,
+      ].filter(Boolean).length;
+      return `
+        <div class="step-card">
+          <div class="step-card-head">
+            <span>${esc(t("Ingress Listeners (L7 HTTP/HTTPS & L4 TCP)"))} (${node.ingress.listeners.length})</span>
+            <button type="button" id="hd-add-lis" class="btn sm">+ Listener</button>
+          </div>
+          <div style="display:flex;flex-direction:column;gap:8px;">
+            ${listenersHtml || `<div class="muted-sm">${esc(t("No HTTP/HTTPS listeners yet."))}</div>`}
+          </div>
+        </div>
+
+        <details class="ef-advanced" ${secOverrideCount > 0 ? "open" : ""}>
+          <summary>
+            <span>${esc(t("Default Security Policy Overrides"))}</span>
+            <span class="ef-adv-badge ${secOverrideCount > 0 ? "is-override" : ""}">${esc(secOverrideCount > 0 ? t("{n} overrides", { n: secOverrideCount }) : t("Inherited"))}</span>
+          </summary>
+          <div class="ef-advanced-body" style="display:flex;flex-direction:column;gap:10px;">
+            <div class="inspector-row">
+              <label><span>${esc(t("Default Bucket Set"))}</span>
+                <select id="hd-ig-def-bucket">
+                  <option value="">(Inherit: ${esc(igDefs.default_bucket || "none")})</option>
+                  ${[...new Set([...Object.keys(store.spec.bucket_templates || {}), ...Object.keys(node.ingress.rate_limit_buckets || {})])].sort().map((k) => `<option value="${esc(k)}" ${node.ingress.default_bucket === k ? "selected" : ""}>${esc(k)}</option>`).join("")}
+                </select>
+              </label>
+              <label><span>${esc(t("Default Antibot Set"))}</span>
+                <select id="hd-ig-def-antibot">
+                  <option value="">(Inherit: ${esc(igDefs.default_antibot || "none")})</option>
+                  ${[...new Set([...Object.keys(store.spec.antibot_templates || {}), ...Object.keys(node.ingress.antibot_sets || {})])].sort().map((k) => `<option value="${esc(k)}" ${node.ingress.default_antibot === k ? "selected" : ""}>${esc(k)}</option>`).join("")}
+                </select>
+              </label>
+            </div>
+            <div class="inspector-row">
+              <label><span>${esc(t("Default WAF Set"))}</span>
+                <select id="hd-ig-def-waf">
+                  <option value="">(Inherit: ${esc(igDefs.default_waf || "none")})</option>
+                  ${[...new Set([...Object.keys(store.spec.waf_templates || {}), ...Object.keys(node.ingress.waf_sets || {})])].sort().map((k) => `<option value="${esc(k)}" ${node.ingress.default_waf === k ? "selected" : ""}>${esc(k)}</option>`).join("")}
+                </select>
+              </label>
+              <label><span>${esc(t("Default GeoBlock Set"))}</span>
+                <select id="hd-ig-def-geo">
+                  <option value="">(Inherit: ${esc(igDefs.default_geo || "none")})</option>
+                  ${[...new Set([...Object.keys(store.spec.geo_templates || {}), ...Object.keys(node.ingress.geo_sets || {})])].sort().map((k) => `<option value="${esc(k)}" ${node.ingress.default_geo === k ? "selected" : ""}>${esc(k)}</option>`).join("")}
+                </select>
+              </label>
+            </div>
+          </div>
+        </details>
+
+        <details class="ef-advanced" ${advOverrideCount > 0 ? "open" : ""}>
+          <summary>
+            <span>${esc(t("Advanced Ingress Runtime"))}</span>
+            <span class="ef-adv-badge ${advOverrideCount > 0 ? "is-override" : ""}">${esc(advOverrideCount > 0 ? t("{n} overrides", { n: advOverrideCount }) : t("Inherited"))}</span>
+          </summary>
+          <div class="ef-advanced-body" style="display:flex;flex-direction:column;gap:10px;">
+            <div class="inspector-row">
+              <label><span>Server Header</span>
+                <select id="hd-ig-server">
+                  <option value="" ${!node.ingress.server_header ? "selected" : ""}>(Default: ${esc(igDefs.server_header || "nginx")})</option>
+                  <option value="nginx" ${node.ingress.server_header === "nginx" ? "selected" : ""}>nginx</option>
+                  <option value="exposure" ${node.ingress.server_header === "exposure" ? "selected" : ""}>exposure</option>
+                </select>
+              </label>
+              <label><span>Cert Store Dir</span>
+                <input id="hd-ig-certdir" value="${esc(node.ingress.cert_store_dir || "")}" placeholder="${esc(igDefs.cert_store_dir || "./data/ingress-certs")}" />
+              </label>
+            </div>
+            <div class="inspector-row">
+              <label><span>Clearance Secret (empty = Default)</span>
+                <div style="display:flex;gap:6px;">
+                  <input id="hd-ig-secret" type="password" autocomplete="off" value="${esc(node.ingress.clearance_secret || "")}" placeholder="Inherited from Defaults" />
+                  <button type="button" id="hd-gen-secret" class="btn sm">${esc(t("Generate"))}</button>
+                </div>
+              </label>
+              <label><span>JS FP Cooldown TTL (s)</span>
+                <input id="hd-ig-fpttl" type="number" min="60" value="${node.ingress.js_fp_ttl_secs ?? ""}" placeholder="Default (${igDefs.js_fp_ttl_secs ?? 3600})" />
+              </label>
+            </div>
+            <div>
+              ${renderTriSlider({
+                attrName: "data-hd-ig-tri",
+                attrVal: "js_fp_beacon",
+                label: "Passive JS FP Beacon (Node Default)",
+                val: node.ingress.js_fp_beacon,
+                inherited: igDefs.js_fp_beacon,
+              })}
+            </div>
+          </div>
+        </details>
+      `;
+    };
+
+    const renderMaintainerTab = () => {
+      const curTpl = node.maintainer_template || "default-maint";
+      const tplNames = [...new Set([...Object.keys(store.spec.maintainer_templates || {}), curTpl])].sort();
+      const sharedBy = Object.entries(store.spec.nodes || {})
+        .filter(([, n]) => n.roles?.maintainer && (n.maintainer_template || "default-maint") === curTpl)
+        .map(([k]) => k);
+      return `
+        <div class="step-card">
+          <div class="step-card-head">
+            <span>${esc(t("Maintainer Template & ACME"))}</span>
+            <button type="button" id="hd-open-certs" class="btn sm">${esc(t("Manage Certs & DNS →"))}</button>
+          </div>
+          <div class="inspector-row">
+            <label><span>${esc(t("Maintainer Template"))}</span>
+              <div style="display:flex;gap:6px;">
+                <select id="hd-maint-tpl">
+                  ${tplNames.map((name) => `<option value="${esc(name)}" ${curTpl === name ? "selected" : ""}>${esc(name)}</option>`).join("")}
+                </select>
+                <button type="button" id="hd-maint-new-tpl" class="btn sm">${esc(t("+ New"))}</button>
+              </div>
+            </label>
+            <label class="check-inline" style="align-self:end;padding-bottom:8px;">
+              <input type="checkbox" id="hd-maint-primary" ${store.spec.maintainer_templates?.[curTpl]?.is_primary_cert_manager ? "checked" : ""} /> ${esc(t("Primary Cert Manager"))}
+            </label>
+          </div>
+          ${sharedBy.length > 1 ? `<div class="muted-sm" style="margin-top:8px;">${esc(t("Shared by: {nodes}", { nodes: sharedBy.join(", ") }))}</div>` : ""}
+        </div>
+      `;
+    };
+
+    const tabContent =
+      hostDrawerTab === "mesh"
+        ? renderMeshTab()
+        : hostDrawerTab === "ingress"
+          ? renderIngressTab()
+          : hostDrawerTab === "maintainer"
+            ? renderMaintainerTab()
+            : renderGeneralTab();
+
+    const bodyHtml = `
+      <div class="subtabs-bar drawer-subtabs">
+        <div class="subtabs-list">
+          ${tabs
+            .map(
+              (tab) => `<button type="button" class="subtab-btn ${hostDrawerTab === tab.id ? "active" : ""}" data-hd-tab="${tab.id}">
+                ${esc(tab.label)}${tab.count != null ? ` <span class="subtab-count">${tab.count}</span>` : ""}
+              </button>`
+            )
+            .join("")}
+        </div>
+      </div>
+      ${tabContent}
+    `;
+
+    const prevScroll = preserveScroll ? (el("drawer-body")?.scrollTop || 0) : 0;
 
     const drawer = openDrawer({
       title: t("Configure Host: {tag}", { tag }),
@@ -675,11 +777,21 @@ export function createHostsView({ api, store, navigate }) {
         <button type="button" id="hd-done" class="btn sm primary">${esc(t("Close"))}</button>
       `,
       onClose: () => {
+        hostDrawerTag = null;
         store.endLocalDraft("hosts:drawer");
         update("mutate");
+        if (onCloseExtra) onCloseExtra();
       },
     });
     if (!drawer) return;
+    if (preserveScroll) drawer.body.scrollTop = prevScroll;
+
+    drawer.body.querySelectorAll("[data-hd-tab]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        hostDrawerTab = btn.dataset.hdTab;
+        openHostDrawer(tag);
+      });
+    });
 
     drawer.body.querySelectorAll("[data-hd-role]").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -698,7 +810,7 @@ export function createHostsView({ api, store, navigate }) {
           }
         });
         update("mutate");
-        openHostDrawer(tag);
+        openHostDrawer(tag, { preserveScroll: true });
       });
     });
 
@@ -713,7 +825,7 @@ export function createHostsView({ api, store, navigate }) {
           ? { listen_addr: "0.0.0.0:10802", allow_on_demand: null, allow_tunnel: null, allow_bootstrap: null }
           : null;
       });
-      openHostDrawer(tag);
+      openHostDrawer(tag, { preserveScroll: true });
     });
     const syncHostListenAddr = () => {
       const schEl = el("hd-ll-scheme");
@@ -742,12 +854,12 @@ export function createHostsView({ api, store, navigate }) {
       store.mutate((s) => {
         s.nodes[tag].ingress.listeners.push({ listen_addr: "0.0.0.0:443", tls: true, redirect_https: false, http3: false, tls12: false, tls13: true });
       });
-      openHostDrawer(tag);
+      openHostDrawer(tag, { preserveScroll: true });
     });
     drawer.body.querySelectorAll("[data-hd-del-lis]").forEach((btn) => {
       btn.addEventListener("click", () => {
         store.mutate((s) => { s.nodes[tag].ingress.listeners.splice(Number(btn.dataset.hdDelLis), 1); });
-        openHostDrawer(tag);
+        openHostDrawer(tag, { preserveScroll: true });
       });
     });
     drawer.body.querySelectorAll("[data-hd-lis-addr]").forEach((inp) => {
@@ -772,12 +884,12 @@ export function createHostsView({ api, store, navigate }) {
             l.default_service = null;
           }
         });
-        openHostDrawer(tag);
+        openHostDrawer(tag, { preserveScroll: true });
       });
     });
     wireBinSliders(drawer.body, "data-hd-lis-sni", (idx, val) => {
       store.mutate((s) => { s.nodes[tag].ingress.listeners[Number(idx)].tls_passthrough = val; });
-      openHostDrawer(tag);
+      openHostDrawer(tag, { preserveScroll: true });
     });
     drawer.body.querySelectorAll("[data-hd-lis-defsvc]").forEach((sel) => {
       sel.addEventListener("change", () => {
@@ -793,14 +905,14 @@ export function createHostsView({ api, store, navigate }) {
         if (val) s.nodes[tag].ingress.listeners[Number(idx)].redirect_https = false;
         else s.nodes[tag].ingress.listeners[Number(idx)].http3 = false;
       });
-      openHostDrawer(tag);
+      openHostDrawer(tag, { preserveScroll: true });
     });
     wireBinSliders(drawer.body, "data-hd-lis-tls13", (idx, val) => {
       store.mutate((s) => {
         s.nodes[tag].ingress.listeners[Number(idx)].tls13 = val;
         if (!val) s.nodes[tag].ingress.listeners[Number(idx)].http3 = false;
       }, false);
-      if (!val) openHostDrawer(tag);
+      if (!val) openHostDrawer(tag, { preserveScroll: true });
     });
     wireBinSliders(drawer.body, "data-hd-lis-tls12", (idx, val) => {
       store.mutate((s) => { s.nodes[tag].ingress.listeners[Number(idx)].tls12 = val; }, false);
@@ -835,7 +947,38 @@ export function createHostsView({ api, store, navigate }) {
         if (!s.maintainer_templates[next]) s.maintainer_templates[next] = defaultMaintainerTemplate();
         s.nodes[tag].maintainer_template = next;
       });
-      openHostDrawer(tag);
+      openHostDrawer(tag, { preserveScroll: true });
+    });
+    el("hd-maint-new-tpl")?.addEventListener("click", () => {
+      openModal({
+        title: t("New Maintainer Template"),
+        bodyHtml: `<label><span>${esc(t("Template Name"))}</span>
+          <input id="hd-new-maint-name" type="text" placeholder="e.g. standby-maint" autofocus />
+        </label>`,
+        actions: [
+          { label: t("Cancel"), cls: "ghost" },
+          {
+            label: t("Create"),
+            cls: "primary",
+            close: false,
+            onClick: () => {
+              const name = (el("hd-new-maint-name")?.value || "").trim();
+              if (!name || isReservedKey(name) || !/^[A-Za-z0-9._-]+$/.test(name)) {
+                showToast("Invalid template name (use letters, digits, ., _, -)", true);
+                return;
+              }
+              store.mutate((s) => {
+                if (!s.maintainer_templates[name]) {
+                  s.maintainer_templates[name] = defaultMaintainerTemplate();
+                }
+                s.nodes[tag].maintainer_template = name;
+              });
+              el("modal-backdrop")?.classList.add("hidden");
+              openHostDrawer(tag, { preserveScroll: true });
+            },
+          },
+        ],
+      });
     });
     el("hd-maint-primary")?.addEventListener("change", (ev) => {
       store.mutate((s) => {
@@ -881,6 +1024,19 @@ export function createHostsView({ api, store, navigate }) {
           d.target_nodes = (d.target_nodes || []).filter((x) => x !== tag);
           for (const lr of d.line_routes || []) {
             lr.target_nodes = (lr.target_nodes || []).filter((x) => x !== tag);
+          }
+        }
+        for (const svc of Object.values(s.services || {})) {
+          if (svc.ingress) {
+            if (Array.isArray(svc.ingress.selected)) {
+              svc.ingress.selected = svc.ingress.selected.filter((x) => x !== tag);
+            }
+            if (Array.isArray(svc.ingress.exclude)) {
+              svc.ingress.exclude = svc.ingress.exclude.filter((x) => x !== tag);
+            }
+          }
+          if (svc.egress?.node === tag) {
+            svc.egress.node = "";
           }
         }
       });

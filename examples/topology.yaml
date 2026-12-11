@@ -8,12 +8,12 @@ defaults:
     default_bucket: "web-default"
     default_antibot: "standard"
     default_waf: "monitor-waf"
+    # default_geo: "allow-all"
     intercept_errors: false
     js_fp_beacon: true
     js_fp_ttl_secs: 3600
-  guard:
+  antibot:
     antibot: challenge
-    rate_limit_bucket: web-default
     challenge_threshold: 50
     reject_threshold: 85
     pow_difficulty: 16
@@ -21,6 +21,7 @@ defaults:
     bind_ua: true
     bind_ip_prefix: true
     block_bots: false
+    browser_only: false
     block_headless: true
     require_client_fp: false
     js_fp_beacon: true
@@ -38,7 +39,7 @@ defaults:
     # Keep bootstrap disabled after initial node onboarding
     allow_bootstrap: false
 
-# Globally reusable rate-limit buckets selectable by any Guard template or Ingress node
+# Globally reusable rate-limit buckets selectable by any Ingress node or Service
 bucket_templates:
   web-default:
     capacity: 60
@@ -76,6 +77,14 @@ waf_templates:
     inspect_body: true
     max_body_bytes: 32768
 
+# Globally reusable GeoBlock region-targeting templates selectable on Ingress rules or Services
+geo_templates:
+  allow-all:
+    enabled: false
+    deny_action: block
+    default_action: allow
+    unknown_action: off
+
 dns_providers:
   cf-prod:
     type: cloudflare
@@ -109,7 +118,9 @@ services:
       - "example.com"
     ingress:
       mode: all  # Automatically applies to every Ingress host (or use `selected` / `exclude`)
-    guard: "standard"
+    bucket: "web-default"
+    antibot: "standard"
+    waf: "monitor-waf"
     qos: normal  # low | normal | high | critical (Special/Probe/Bootstrap default to critical)
     egress:
       node: "egress-home"

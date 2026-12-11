@@ -58,6 +58,25 @@ function wafCategoryLabel(cat) {
   }
 }
 
+const CUSTOM_WAF_TARGETS = [
+  "REQUEST_URI",
+  "ARGS",
+  "REQUEST_HEADERS",
+  "REQUEST_BODY",
+  "REQUEST_COOKIES",
+];
+
+function customWafTargetLabel(target) {
+  switch (target) {
+    case "REQUEST_URI": return t("URI");
+    case "ARGS": return t("Query");
+    case "REQUEST_HEADERS": return t("Headers");
+    case "REQUEST_BODY": return t("Body");
+    case "REQUEST_COOKIES": return t("Cookies");
+    default: return target;
+  }
+}
+
 const QUICK_GEO_TOKENS = [
   "CN",
   "HK",
@@ -518,7 +537,7 @@ export function createSecurityView({ api, store }) {
             <option value="always">always (Under Attack)</option>
           </select>
         </label>
-        <label><span>JS FP TTL (s, optional)</span><input type="number" min="30" data-ab-optnum="js_fp_ttl_secs" /></label>
+        <label><span>JS FP TTL (s, optional)</span><input type="number" min="60" data-ab-optnum="js_fp_ttl_secs" /></label>
       </div>
       <div class="inspector-row">
         <label><span>Challenge Score</span><input type="number" min="0" max="100" data-ab-num="challenge_threshold" /></label>
@@ -526,13 +545,6 @@ export function createSecurityView({ api, store }) {
         <label><span>PoW Bits</span><input type="number" min="4" max="28" data-ab-num="pow_difficulty" /></label>
         <label><span>Clearance TTL (s)</span><input type="number" min="10" data-ab-num="clearance_ttl_secs" /></label>
       </div>
-      <div class="inspector-row">
-        <label><span>Allow CIDRs (CSV)</span><input data-ab-csv="allow_cidrs" placeholder="10.0.0.0/8" /></label>
-        <label><span>Deny CIDRs (CSV)</span><input data-ab-csv="deny_cidrs" placeholder="198.51.100.0/24" /></label>
-      </div>
-      <label><span>API Bypass Headers (one per line: <code>X-Api-Key: secret</code>)</span>
-        <textarea rows="2" data-ab-lines placeholder="X-Api-Key: secret"></textarea>
-      </label>
       <div class="tri-list">
         ${renderTriSlider({ attrName: "data-ab-tri", attrVal: "bind_ua", label: "Bind User-Agent", val: null, inherited: gDefs.bind_ua })}
         ${renderTriSlider({ attrName: "data-ab-tri", attrVal: "bind_ip_prefix", label: "Bind Client IP", val: null, inherited: gDefs.bind_ip_prefix })}
@@ -603,35 +615,9 @@ export function createSecurityView({ api, store }) {
         const raw = inp.value.trim();
         store.mutate((s) => {
           const ab = getSetConfig("antibot").getMap(s)[abName];
-          if (ab) ab[inp.dataset.abOptnum] = raw ? parseNum(raw, 3600, 30) : null;
+          if (ab) ab[inp.dataset.abOptnum] = raw ? parseNum(raw, 3600, 60) : null;
         }, false);
       });
-    });
-
-    card.querySelectorAll("[data-ab-csv]").forEach((inp) => {
-      inp.addEventListener("input", () => {
-        store.mutate((s) => {
-          const ab = getSetConfig("antibot").getMap(s)[abName];
-          if (ab) {
-            ab[inp.dataset.abCsv] = inp.value
-              .split(",")
-              .map((x) => x.trim())
-              .filter(Boolean);
-          }
-        }, false);
-      });
-    });
-
-    card.querySelector("[data-ab-lines]").addEventListener("input", (ev) => {
-      store.mutate((s) => {
-        const ab = getSetConfig("antibot").getMap(s)[abName];
-        if (ab) {
-          ab.api_bypass_headers = ev.target.value
-            .split("\n")
-            .map((x) => x.trim())
-            .filter(Boolean);
-        }
-      }, false);
     });
 
     wireTriSliders(card, "data-ab-tri", (field, val) => {
@@ -649,7 +635,7 @@ export function createSecurityView({ api, store }) {
     const grid = el("sec-antibot-grid");
     if (!grid) return;
 
-    const gDefs = store.spec.defaults?.guard || defaultTopologyDefaults().guard;
+    const abDefs = store.spec.defaults?.antibot || defaultTopologyDefaults().antibot;
     const cfg = getSetConfig("antibot");
     const abMap = cfg.getMap(store.spec);
     const abKeys = Object.keys(abMap).sort();
@@ -660,7 +646,7 @@ export function createSecurityView({ api, store }) {
       emptyHtml: `<div style="grid-column:1/-1;">${renderEmptyState({
         title: t("No Antibot policy sets in this scope yet."),
       })}</div>`,
-      create: (abName) => createAntibotCard(abName, gDefs),
+      create: (abName) => createAntibotCard(abName, abDefs),
       update: (card, abName) => {
         const ab = abMap[abName];
         if (!ab) return;
@@ -688,16 +674,13 @@ export function createSecurityView({ api, store }) {
         syncInputValue(card.querySelector("[data-ab-mode]"), ab.antibot || "off");
         const ttlInp = card.querySelector('[data-ab-optnum="js_fp_ttl_secs"]');
         if (ttlInp) {
-          patchAttr(ttlInp, "placeholder", String(store.spec.defaults?.ingress?.js_fp_ttl_secs ?? 3600));
+          patchAttr(ttlInp, "placeholder", String(abDefs.js_fp_ttl_secs ?? 3600));
           syncInputValue(ttlInp, ab.js_fp_ttl_secs ?? "");
         }
-        syncInputValue(card.querySelector('[data-ab-num="challenge_threshold"]'), ab.challenge_threshold ?? 35);
-        syncInputValue(card.querySelector('[data-ab-num="reject_threshold"]'), ab.reject_threshold ?? 80);
-        syncInputValue(card.querySelector('[data-ab-num="pow_difficulty"]'), ab.pow_difficulty ?? 18);
-        syncInputValue(card.querySelector('[data-ab-num="clearance_ttl_secs"]'), ab.clearance_ttl_secs ?? 3600);
-        syncInputValue(card.querySelector('[data-ab-csv="allow_cidrs"]'), (ab.allow_cidrs || []).join(", "));
-        syncInputValue(card.querySelector('[data-ab-csv="deny_cidrs"]'), (ab.deny_cidrs || []).join(", "));
-        syncInputValue(card.querySelector("[data-ab-lines]"), (ab.api_bypass_headers || []).join("\n"));
+        syncInputValue(card.querySelector('[data-ab-num="challenge_threshold"]'), ab.challenge_threshold ?? 50);
+        syncInputValue(card.querySelector('[data-ab-num="reject_threshold"]'), ab.reject_threshold ?? 85);
+        syncInputValue(card.querySelector('[data-ab-num="pow_difficulty"]'), ab.pow_difficulty ?? 16);
+        syncInputValue(card.querySelector('[data-ab-num="clearance_ttl_secs"]'), ab.clearance_ttl_secs ?? 600);
 
         for (const f of ["bind_ua", "bind_ip_prefix", "block_bots", "browser_only", "block_headless", "require_client_fp", "js_fp_beacon"]) {
           syncTriSliderUI(card, "data-ab-tri", f, ab[f]);
@@ -1368,21 +1351,21 @@ export function createSecurityView({ api, store }) {
     }
     box.innerHTML = list.map((r, idx) => {
       const targets = Array.isArray(r.targets) ? r.targets : ["REQUEST_URI", "ARGS"];
-      const tStr = targets.join(",");
+      const activeTargets = new Set(targets.map((x) => String(x).toUpperCase()));
       return `
         <div class="pr-card" data-cw-idx="${idx}" style="padding:10px;border:1px solid var(--border);background:var(--surface-2);">
           <div style="display:flex;gap:8px;align-items:flex-end;flex-wrap:wrap;margin-bottom:8px;">
             <label style="width:100px;"><span>Rule ID</span><input type="number" min="100000" data-cw-id="${idx}" value="${Number(r.id) || (100001 + idx)}" /></label>
             <label style="flex:1;min-width:160px;"><span>Message</span><input type="text" data-cw-msg="${idx}" value="${esc(r.msg || "")}" placeholder="Block custom pattern" /></label>
-            <label style="width:170px;"><span>Targets</span>
-              <select data-cw-targets="${idx}">
-                <option value="REQUEST_URI,ARGS" ${tStr === "REQUEST_URI,ARGS" ? "selected" : ""}>URI + Query</option>
-                <option value="REQUEST_URI,ARGS,REQUEST_BODY" ${tStr === "REQUEST_URI,ARGS,REQUEST_BODY" ? "selected" : ""}>URI + Query + Body</option>
-                <option value="REQUEST_HEADERS" ${tStr === "REQUEST_HEADERS" ? "selected" : ""}>Headers Only</option>
-                <option value="REQUEST_BODY" ${tStr === "REQUEST_BODY" ? "selected" : ""}>Body Only</option>
-                <option value="REQUEST_URI,ARGS,REQUEST_HEADERS,REQUEST_BODY" ${tStr === "REQUEST_URI,ARGS,REQUEST_HEADERS,REQUEST_BODY" ? "selected" : ""}>All Targets</option>
-              </select>
-            </label>
+            <div style="display:flex;flex-direction:column;gap:4px;">
+              <span class="muted-sm" style="font-size:11px;">${esc(t("Targets"))}</span>
+              <div style="display:flex;flex-wrap:wrap;gap:4px;">
+                ${CUSTOM_WAF_TARGETS.map((code) => {
+                  const active = activeTargets.has(code);
+                  return `<button type="button" class="btn sm ${active ? "primary" : "ghost"}" data-cw-target-idx="${idx}" data-cw-target="${code}">${esc(customWafTargetLabel(code))}</button>`;
+                }).join("")}
+              </div>
+            </div>
             <label style="width:76px;"><span>PL</span>
               <select data-cw-pl="${idx}">
                 ${[1, 2, 3, 4].map((pl) => `<option value="${pl}" ${(r.paranoia_level || 1) === pl ? "selected" : ""}>PL${pl}</option>`).join("")}
@@ -1405,9 +1388,26 @@ export function createSecurityView({ api, store }) {
       const i = Number(inp.dataset.cwMsg);
       store.mutate((s) => { const l = ensureCrs(s).custom_rules; if (l && l[i]) l[i].msg = inp.value; }, false);
     }));
-    box.querySelectorAll("[data-cw-targets]").forEach((sel) => sel.addEventListener("change", () => {
-      const i = Number(sel.dataset.cwTargets);
-      store.mutate((s) => { const l = ensureCrs(s).custom_rules; if (l && l[i]) l[i].targets = sel.value.split(","); }, false);
+    box.querySelectorAll("[data-cw-target]").forEach((btn) => btn.addEventListener("click", () => {
+      const i = Number(btn.dataset.cwTargetIdx);
+      const code = btn.dataset.cwTarget;
+      const rule = ensureCrs(store.spec).custom_rules?.[i];
+      if (!rule) return;
+      const cur = Array.isArray(rule.targets) ? rule.targets.slice() : ["REQUEST_URI", "ARGS"];
+      const has = cur.some((x) => String(x).toUpperCase() === code);
+      if (has && cur.filter((x) => String(x).toUpperCase() !== code).length === 0) {
+        showToast(t("Select at least one target"));
+        return;
+      }
+      const extras = cur.filter((x) => !CUSTOM_WAF_TARGETS.includes(String(x).toUpperCase()));
+      const selectedCanonical = CUSTOM_WAF_TARGETS.filter((c) =>
+        c === code ? !has : cur.some((x) => String(x).toUpperCase() === c)
+      );
+      const next = [...selectedCanonical, ...extras];
+      store.mutate((s) => { const l = ensureCrs(s).custom_rules; if (l && l[i]) l[i].targets = next; }, false);
+      const nowActive = !has;
+      btn.classList.toggle("primary", nowActive);
+      btn.classList.toggle("ghost", !nowActive);
     }));
     box.querySelectorAll("[data-cw-pl]").forEach((sel) => sel.addEventListener("change", () => {
       const i = Number(sel.dataset.cwPl);
@@ -2522,32 +2522,32 @@ export function createSecurityView({ api, store }) {
               <button type="button" class="subtab-btn" data-sec-sub="buckets">
                 ${esc(t("Buckets"))} <span id="sec-cnt-buckets" class="subtab-count">0</span>
               </button>
-              <button type="button" class="subtab-btn" data-sec-sub="antibot">
-                ${esc(t("Antibot"))} <span id="sec-cnt-antibot" class="subtab-count">0</span>
-              </button>
               <button type="button" class="subtab-btn" data-sec-sub="geoblock">
                 ${esc(t("GeoBlock"))} <span id="sec-cnt-geoblock" class="subtab-count">0</span>
               </button>
               <button type="button" class="subtab-btn" data-sec-sub="waf">
                 ${esc(t("WAF (OWASP CRS)"))} <span id="sec-cnt-waf" class="subtab-count">0</span>
               </button>
+              <button type="button" class="subtab-btn" data-sec-sub="antibot">
+                ${esc(t("Antibot"))} <span id="sec-cnt-antibot" class="subtab-count">0</span>
+              </button>
             </div>
             <div class="ef-subtab-group">
               <span class="ef-group-tag"><span class="group-idx">02</span>${esc(t("Engines"))}</span>
-              <button type="button" class="subtab-btn" data-sec-sub="intel">
-                ${esc(t("AbuseIPDB"))}
-              </button>
               <button type="button" class="subtab-btn" data-sec-sub="geoip">
                 ${esc(t("GeoIP DB"))}
+              </button>
+              <button type="button" class="subtab-btn" data-sec-sub="intel">
+                ${esc(t("AbuseIPDB"))}
               </button>
             </div>
             <div class="ef-subtab-group">
               <span class="ef-group-tag"><span class="group-idx">03</span>${esc(t("Enforcement"))}</span>
-              <button type="button" class="subtab-btn" data-sec-sub="bans">
-                ${esc(t("Honeypot & Bans"))}
-              </button>
               <button type="button" class="subtab-btn" data-sec-sub="exempt">
                 ${esc(t("IP Exemption List"))}
+              </button>
+              <button type="button" class="subtab-btn" data-sec-sub="bans">
+                ${esc(t("Honeypot & Bans"))}
               </button>
             </div>
             <div class="ef-subtab-group">
@@ -2607,13 +2607,13 @@ export function createSecurityView({ api, store }) {
         });
         el("btn-sec-add-antibot")?.addEventListener("click", () => {
           const cfg = getSetConfig("antibot");
-          const gDefs = store.spec.defaults?.guard || defaultTopologyDefaults().guard;
+          const abDefs = store.spec.defaults?.antibot || defaultTopologyDefaults().antibot;
           store.mutate((s) => {
             const m = cfg.getMap(s);
             let name = "web-challenge";
             let k = 1;
             while (m[name]) name = `antibot-${k++}`;
-            m[name] = defaultAntibotProfile(gDefs);
+            m[name] = defaultAntibotProfile(abDefs);
           });
           update("mutate");
         });

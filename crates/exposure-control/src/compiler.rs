@@ -2,13 +2,13 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
 
 use exposure_core::config::{
-    AbuseIpDbConfig, AntibotMode, AntibotProfile, AutoBanConfig, CertOrderConfig, CrsUpdateConfig,
-    CustomPagesConfig, DomainLineRecordType, EgressConfig, EgressDefaults, EgressServiceConfig,
-    EvilpotNodeConfig, GeoIpConfig, GeoPolicyConfig, GuardDefaults, GuardProfile, IngressConfig,
+    AbuseIpDbConfig, AntibotDefaults, AntibotProfile, AutoBanConfig, CertOrderConfig,
+    CrsUpdateConfig, CustomPagesConfig, DomainLineRecordType, EgressConfig, EgressDefaults,
+    EgressServiceConfig, EvilpotNodeConfig, GeoIpConfig, GeoPolicyConfig, IngressConfig,
     IngressDefaults, IngressRule, LinkListenConfig, LinkListenerDefaults, LinkMode, LoggerConfig,
     MaintainerRetentionConfig, NodeCacheConfig, NodeConfig, PeerConfig, ProbeConfig,
     RateLimitBucket, RelayConfig, RelayRule, RuleMatch, ServiceIngressMode, ServiceRoutingMode,
-    TopologySpec, TrustedMaintainer, TrustedOrigin, TunnelDirection, WafConfig, WafMode,
+    TopologySpec, TrustedMaintainer, TrustedOrigin, TunnelDirection, WafConfig,
     resolve_domain_binding,
 };
 use exposure_core::crs::WafRuleDescriptor;
@@ -161,7 +161,7 @@ fn normalize_waf_config(mut waf: WafConfig) -> WafConfig {
     waf
 }
 
-fn resolve_antibot_profile(ab: &AntibotProfile, defs: &GuardDefaults) -> AntibotProfile {
+fn resolve_antibot_profile(ab: &AntibotProfile, defs: &AntibotDefaults) -> AntibotProfile {
     let mut out = ab.clone();
     out.bind_ua = Some(out.bind_ua.unwrap_or(defs.bind_ua));
     out.bind_ip_prefix = Some(out.bind_ip_prefix.unwrap_or(defs.bind_ip_prefix));
@@ -174,90 +174,8 @@ fn resolve_antibot_profile(ab: &AntibotProfile, defs: &GuardDefaults) -> Antibot
     out
 }
 
-fn synthesize_guard_from_sets(
-    antibot_set: Option<&AntibotProfile>,
-    eff_bucket: Option<&str>,
-    waf_set: Option<&WafConfig>,
-    geo_set: Option<&GeoPolicyConfig>,
-    defs: &GuardDefaults,
-) -> GuardProfile {
-    let mut out = if let Some(ab) = antibot_set {
-        let ab = resolve_antibot_profile(ab, defs);
-        GuardProfile {
-            antibot: ab.antibot,
-            rate_limit_bucket: None,
-            allow_cidrs: ab.allow_cidrs,
-            deny_cidrs: ab.deny_cidrs,
-            challenge_threshold: ab.challenge_threshold,
-            reject_threshold: ab.reject_threshold,
-            pow_difficulty: ab.pow_difficulty,
-            clearance_ttl_secs: ab.clearance_ttl_secs,
-            bind_ua: ab.bind_ua,
-            bind_ip_prefix: ab.bind_ip_prefix,
-            api_bypass_headers: ab.api_bypass_headers,
-            block_bots: ab.block_bots,
-            browser_only: ab.browser_only,
-            block_headless: ab.block_headless,
-            require_client_fp: ab.require_client_fp,
-            js_fp_beacon: ab.js_fp_beacon,
-            js_fp_ttl_secs: ab.js_fp_ttl_secs,
-            waf: Some(WafConfig {
-                mode: WafMode::Off,
-                ..Default::default()
-            }),
-            geo: ab.geo,
-        }
-    } else {
-        // Pure bucket and/or WAF binding without an antibot set must keep antibot and all
-        // bot/browser/beacon flags strictly disabled so `GuardDefaults` cannot leak into them.
-        GuardProfile {
-            antibot: AntibotMode::Off,
-            rate_limit_bucket: None,
-            allow_cidrs: Vec::new(),
-            deny_cidrs: Vec::new(),
-            challenge_threshold: defs.challenge_threshold,
-            reject_threshold: defs.reject_threshold,
-            pow_difficulty: defs.pow_difficulty,
-            clearance_ttl_secs: defs.clearance_ttl_secs,
-            bind_ua: Some(false),
-            bind_ip_prefix: Some(false),
-            api_bypass_headers: Vec::new(),
-            block_bots: Some(false),
-            browser_only: Some(false),
-            block_headless: Some(false),
-            require_client_fp: Some(false),
-            js_fp_beacon: None,
-            js_fp_ttl_secs: None,
-            waf: Some(WafConfig {
-                mode: WafMode::Off,
-                ..Default::default()
-            }),
-            geo: None,
-        }
-    };
-    if let Some(b) = eff_bucket {
-        out.rate_limit_bucket = Some(b.to_string());
-    }
-    if let Some(w) = waf_set {
-        out.waf = Some(normalize_waf_config(w.clone()));
-    } else {
-        out.waf = Some(WafConfig {
-            mode: WafMode::Off,
-            ..Default::default()
-        });
-    }
-    if let Some(g) = geo_set {
-        out.geo = Some(g.clone());
-    }
-    out
-}
-
 fn validate_set_name(name: &str, kind: &str, errors: &mut Vec<String>) {
-    if name.starts_with("__sec:") {
-        errors.push(format!(
-            "{kind} name '{name}' uses reserved '__sec:' prefix"
-        ));
-    } else if let Err(e) = validate_identifier(name, kind) {
+    if let Err(e) = validate_identifier(name, kind) {
         errors.push(e.to_string());
     }
 }
@@ -760,7 +678,7 @@ fn merge_maintainer_retention(
 fn resolve_ingress_config(
     src: &IngressConfig,
     ingress_defs: &IngressDefaults,
-    guard_defs: &GuardDefaults,
+    antibot_defs: &AntibotDefaults,
     page_defs: &CustomPagesConfig,
     global_buckets: &BTreeMap<String, RateLimitBucket>,
     global_antibots: &BTreeMap<String, AntibotProfile>,
@@ -782,10 +700,10 @@ fn resolve_ingress_config(
     // Merge global antibot sets + node-local overrides
     let mut eff_antibots: BTreeMap<String, AntibotProfile> = global_antibots
         .iter()
-        .map(|(k, v)| (k.clone(), resolve_antibot_profile(v, guard_defs)))
+        .map(|(k, v)| (k.clone(), resolve_antibot_profile(v, antibot_defs)))
         .collect();
     for (k, v) in &src.antibot_sets {
-        eff_antibots.insert(k.clone(), resolve_antibot_profile(v, guard_defs));
+        eff_antibots.insert(k.clone(), resolve_antibot_profile(v, antibot_defs));
     }
     out.antibot_sets = eff_antibots;
 
@@ -805,7 +723,6 @@ fn resolve_ingress_config(
         eff_geos.insert(k.clone(), v.clone());
     }
     out.geo_sets = eff_geos;
-    out.guards = BTreeMap::new();
 
     if out
         .default_bucket
@@ -855,8 +772,12 @@ fn resolve_ingress_config(
     if out.clearance_secret.trim().is_empty() && !ingress_defs.clearance_secret.trim().is_empty() {
         out.clearance_secret = ingress_defs.clearance_secret.clone();
     }
-    if out.server_header.trim().is_empty() && !ingress_defs.server_header.trim().is_empty() {
-        out.server_header = ingress_defs.server_header.clone();
+    if out.server_header.trim().is_empty() {
+        out.server_header = if !ingress_defs.server_header.trim().is_empty() {
+            ingress_defs.server_header.clone()
+        } else {
+            "nginx".to_string()
+        };
     }
     if out
         .cert_store_dir
@@ -892,67 +813,17 @@ fn resolve_ingress_config(
     }
 
     for rule in &mut out.rules {
-        let eff_bucket = opt_non_empty(&rule.bucket).or_else(|| out.default_bucket.clone());
-        let eff_antibot = opt_non_empty(&rule.antibot).or_else(|| out.default_antibot.clone());
-        let eff_waf = opt_non_empty(&rule.waf).or_else(|| out.default_waf.clone());
-        let eff_geo = opt_non_empty(&rule.geo).or_else(|| out.default_geo.clone());
-
-        if eff_bucket.is_some() || eff_antibot.is_some() || eff_waf.is_some() || eff_geo.is_some() {
-            rule.bucket = eff_bucket.clone();
-            rule.antibot = eff_antibot.clone();
-            rule.waf = eff_waf.clone();
-            rule.geo = eff_geo.clone();
-
-            let ab_ok = eff_antibot
-                .as_deref()
-                .map(|k| out.antibot_sets.contains_key(k))
-                .unwrap_or(true);
-            let waf_ok = eff_waf
-                .as_deref()
-                .map(|k| out.waf_sets.contains_key(k))
-                .unwrap_or(true);
-            let bk_ok = eff_bucket
-                .as_deref()
-                .map(|k| out.rate_limit_buckets.contains_key(k))
-                .unwrap_or(true);
-            let geo_ok = eff_geo
-                .as_deref()
-                .map(|k| out.geo_sets.contains_key(k))
-                .unwrap_or(true);
-
-            if ab_ok && waf_ok && bk_ok && geo_ok {
-                let synth_key = format!(
-                    "__sec:b={}|a={}|w={}|g={}",
-                    eff_bucket.as_deref().unwrap_or("-"),
-                    eff_antibot.as_deref().unwrap_or("-"),
-                    eff_waf.as_deref().unwrap_or("-"),
-                    eff_geo.as_deref().unwrap_or("-")
-                );
-                if !out.guards.contains_key(&synth_key) {
-                    let ab_ref = eff_antibot.as_deref().and_then(|k| out.antibot_sets.get(k));
-                    let waf_ref = eff_waf.as_deref().and_then(|k| out.waf_sets.get(k));
-                    let geo_ref = eff_geo.as_deref().and_then(|k| out.geo_sets.get(k));
-                    let synth = synthesize_guard_from_sets(
-                        ab_ref,
-                        eff_bucket.as_deref(),
-                        waf_ref,
-                        geo_ref,
-                        guard_defs,
-                    );
-                    out.guards.insert(synth_key.clone(), synth);
-                }
-                rule.guard = Some(synth_key);
-            }
-        } else {
-            rule.guard = None;
-        }
+        rule.bucket = opt_non_empty(&rule.bucket).or_else(|| out.default_bucket.clone());
+        rule.antibot = opt_non_empty(&rule.antibot).or_else(|| out.default_antibot.clone());
+        rule.waf = opt_non_empty(&rule.waf).or_else(|| out.default_waf.clone());
+        rule.geo = opt_non_empty(&rule.geo).or_else(|| out.default_geo.clone());
 
         rule.intercept_errors = Some(
             rule.intercept_errors
                 .unwrap_or(ingress_defs.intercept_errors),
         );
-        // Rule js_fp_beacon: preserve explicit override, else let guard/node default apply
-        if rule.js_fp_beacon.is_none() && rule.guard.is_none() {
+        // Rule js_fp_beacon: preserve explicit override, else let antibot/node default apply
+        if rule.js_fp_beacon.is_none() && rule.antibot.is_none() {
             rule.js_fp_beacon = out.js_fp_beacon;
         }
     }
@@ -1633,7 +1504,6 @@ fn expand_declarative_services(
                             next_peer: next_peer.clone(),
                             fallback_peers: fallback_peers.clone(),
                             qos: eff_qos,
-                            guard: None,
                             bucket: pr_bucket.clone(),
                             antibot: pr_antibot.clone(),
                             waf: pr_waf.clone(),
@@ -1663,7 +1533,6 @@ fn expand_declarative_services(
                         next_peer: next_peer.clone(),
                         fallback_peers: fallback_peers.clone(),
                         qos: eff_qos,
-                        guard: None,
                         bucket: svc_eff_bucket.clone(),
                         antibot: svc_eff_antibot.clone(),
                         waf: svc_eff_waf.clone(),
@@ -1827,7 +1696,7 @@ pub fn compile_topology_full(
                 resolve_ingress_config(
                     &spec.ingress,
                     &topo.defaults.ingress,
-                    &topo.defaults.guard,
+                    &topo.defaults.antibot,
                     &topo.defaults.pages,
                     &topo.bucket_templates,
                     &topo.antibot_templates,
@@ -1850,7 +1719,7 @@ pub fn compile_topology_full(
         })
         .collect();
 
-    // 0. Validate global logger, global templates, custom pages, node tags, guards, buckets, CIDRs, and maintainer templates
+    // 0. Validate global logger, global templates, custom pages, node tags, policy sets, buckets, CIDRs, and maintainer templates
     validate_custom_pages(&topo.defaults.pages, "defaults", &mut errors);
     if let Some(ref gl) = topo.global_logger {
         if !gl.hmac_key.is_empty() && is_weak_secret(&gl.hmac_key) {
@@ -1914,25 +1783,8 @@ pub fn compile_topology_full(
             &mut errors,
         );
     }
-    for (a_name, ab) in &topo.antibot_templates {
+    for a_name in topo.antibot_templates.keys() {
         validate_set_name(a_name, "antibot_template", &mut errors);
-        validate_cidr_list(
-            &ab.allow_cidrs,
-            &format!("antibot_templates '{a_name}'.allow_cidrs"),
-            &mut errors,
-        );
-        validate_cidr_list(
-            &ab.deny_cidrs,
-            &format!("antibot_templates '{a_name}'.deny_cidrs"),
-            &mut errors,
-        );
-        if let Some(ref geo) = ab.geo {
-            validate_geo_policy_cfg(
-                geo,
-                &format!("antibot_templates '{a_name}'.geo"),
-                &mut errors,
-            );
-        }
     }
 
     for (dom_key, binding) in &topo.domains {
@@ -2182,67 +2034,33 @@ pub fn compile_topology_full(
                     ));
                 }
             }
-            let uses_any_guard = ing.rules.iter().any(|r| {
-                r.guard
+            let uses_antibot_or_challenge = ing.rules.iter().any(|r| {
+                r.antibot
                     .as_deref()
-                    .map(|g| !g.trim().is_empty())
+                    .map(|a| !a.trim().is_empty())
                     .unwrap_or(false)
-                    || r.antibot
+                    || r.geo
                         .as_deref()
-                        .map(|a| !a.trim().is_empty())
+                        .and_then(|g| ing.geo_sets.get(g))
+                        .map(|gp| {
+                            gp.enabled
+                                && (gp.deny_action == exposure_core::config::GeoRuleAction::Challenge
+                                    || gp.default_action
+                                        == exposure_core::config::GeoRuleAction::Challenge
+                                    || gp.unknown_action
+                                        == exposure_core::config::GeoRuleAction::Challenge
+                                    || gp.rules.iter().any(|gr| {
+                                        gr.action == exposure_core::config::GeoRuleAction::Challenge
+                                    }))
+                        })
                         .unwrap_or(false)
             });
-            if (uses_any_guard || !spec.ingress.guards.is_empty() || !ing.antibot_sets.is_empty())
+            if (uses_antibot_or_challenge || !ing.antibot_sets.is_empty())
                 && is_weak_secret(&ing.clearance_secret)
             {
                 warnings.push(format!(
                     "ingress node '{node_tag}' uses a weak or default clearance_secret; set a high-entropy random secret (>=16 chars) on the node or in defaults.ingress"
                 ));
-            }
-            for (a_name, ab) in &ing.antibot_sets {
-                validate_cidr_list(
-                    &ab.allow_cidrs,
-                    &format!("ingress '{node_tag}' antibot_set '{a_name}'.allow_cidrs"),
-                    &mut errors,
-                );
-                validate_cidr_list(
-                    &ab.deny_cidrs,
-                    &format!("ingress '{node_tag}' antibot_set '{a_name}'.deny_cidrs"),
-                    &mut errors,
-                );
-                if let Some(ref geo) = ab.geo {
-                    validate_geo_policy_cfg(
-                        geo,
-                        &format!("ingress '{node_tag}' antibot_set '{a_name}'.geo"),
-                        &mut errors,
-                    );
-                }
-            }
-            for (g_name, g) in &ing.guards {
-                validate_cidr_list(
-                    &g.allow_cidrs,
-                    &format!("ingress '{node_tag}' guard '{g_name}'.allow_cidrs"),
-                    &mut errors,
-                );
-                validate_cidr_list(
-                    &g.deny_cidrs,
-                    &format!("ingress '{node_tag}' guard '{g_name}'.deny_cidrs"),
-                    &mut errors,
-                );
-                if let Some(ref geo) = g.geo {
-                    validate_geo_policy_cfg(
-                        geo,
-                        &format!("ingress '{node_tag}' guard '{g_name}'.geo"),
-                        &mut errors,
-                    );
-                }
-                if let Some(ref bname) = g.rate_limit_bucket {
-                    if !bname.trim().is_empty() && !ing.rate_limit_buckets.contains_key(bname) {
-                        errors.push(format!(
-                            "ingress '{node_tag}' guard '{g_name}' references undefined rate_limit_bucket '{bname}'"
-                        ));
-                    }
-                }
             }
             for rule in &ing.rules {
                 let rule_label = rule.name.as_deref().unwrap_or(&rule.service_tag);
@@ -2288,10 +2106,10 @@ pub fn compile_topology_full(
                         ));
                     }
                 }
-                if let Some(ref gname) = rule.guard {
-                    if !gname.trim().is_empty() && !ing.guards.contains_key(gname) {
+                if let Some(ref gname) = rule.geo {
+                    if !gname.trim().is_empty() && !ing.geo_sets.contains_key(gname) {
                         errors.push(format!(
-                            "ingress '{node_tag}' rule '{}' references undefined guard '{gname}'",
+                            "ingress '{node_tag}' rule '{}' references undefined geoblock set '{gname}'",
                             rule.service_tag
                         ));
                     }
@@ -3239,8 +3057,9 @@ pub fn compute_control_hops(
 mod tests {
     use super::*;
     use exposure_core::config::{
-        EgressConfig, EgressServiceConfig, IngressConfig, IngressRule, LinkListenConfig, NodeRoles,
-        PeerEndpoint, RelayConfig, RelayRule, RuleMatch, TopologyLinkSpec, TopologyNodeSpec,
+        AntibotMode, EgressConfig, EgressServiceConfig, IngressConfig, IngressRule,
+        LinkListenConfig, NodeRoles, PeerEndpoint, RelayConfig, RelayRule, RuleMatch,
+        TopologyLinkSpec, TopologyNodeSpec, WafMode,
     };
     use exposure_core::crypto::NodeKeyPair;
 
@@ -3257,7 +3076,7 @@ mod tests {
         let mut topo = TopologySpec::default();
         topo.defaults.ingress.clearance_secret =
             "super-secret-global-clearance-key-0123456789".into();
-        topo.defaults.guard.block_bots = true;
+        topo.defaults.antibot.block_bots = true;
         topo.bucket_templates.insert(
             "global-std".into(),
             RateLimitBucket {
@@ -3426,11 +3245,11 @@ mod tests {
             compiled["ingress-a"].ingress.clearance_secret,
             "super-secret-global-clearance-key-0123456789"
         );
-        let synth_guard_key = compiled["ingress-a"].ingress.rules[0]
-            .guard
+        let ab_key = compiled["ingress-a"].ingress.rules[0]
+            .antibot
             .as_ref()
-            .expect("synthesized guard key");
-        assert!(compiled["ingress-a"].ingress.guards[synth_guard_key].effective_block_bots());
+            .expect("resolved antibot key");
+        assert!(compiled["ingress-a"].ingress.antibot_sets[ab_key].effective_block_bots());
         assert!(
             compiled["ingress-a"]
                 .ingress
@@ -3851,17 +3670,20 @@ mod tests {
             "cn-challenge".into(),
             AntibotProfile {
                 antibot: AntibotMode::Challenge,
-                geo: Some(GeoPolicyConfig {
-                    enabled: true,
-                    deny_regions: vec!["CONTINENT:AF".into()],
-                    rules: vec![GeoRule {
-                        regions: vec!["CN".into()],
-                        action: GeoRuleAction::Allow,
-                        suspicion_boost: 0,
-                        note: None,
-                    }],
-                    ..Default::default()
-                }),
+                ..Default::default()
+            },
+        );
+        topo.geo_templates.insert(
+            "cn-geo".into(),
+            GeoPolicyConfig {
+                enabled: true,
+                deny_regions: vec!["CONTINENT:AF".into()],
+                rules: vec![GeoRule {
+                    regions: vec!["CN".into()],
+                    action: GeoRuleAction::Allow,
+                    suspicion_boost: 0,
+                    note: None,
+                }],
                 ..Default::default()
             },
         );
@@ -3898,6 +3720,7 @@ mod tests {
                 ingress: IngressConfig {
                     default_bucket: Some("tight-rate".into()),
                     default_antibot: Some("cn-challenge".into()),
+                    default_geo: Some("cn-geo".into()),
                     ..Default::default()
                 },
                 ..Default::default()
@@ -3958,31 +3781,25 @@ mod tests {
         let (rep, compiled) = compile_topology(&topo, "ctrl-pk", &pubkeys, &HashMap::new());
         assert!(rep.valid, "errors: {:?}", rep.errors);
 
-        // ingress-cn gets std-rate + Evilpot WAF, with antibot and bot/browser/beacon flags strictly disabled!
+        // ingress-cn gets std-rate + Evilpot WAF, with antibot and geo unset!
         let cn_ing = &compiled["ingress-cn"].ingress;
-        let cn_g = cn_ing
-            .guards
-            .get(cn_ing.rules[0].guard.as_ref().unwrap())
-            .unwrap();
-        assert_eq!(cn_g.antibot, AntibotMode::Off);
-        assert_eq!(cn_g.block_bots, Some(false));
-        assert_eq!(cn_g.browser_only, Some(false));
-        assert_eq!(cn_g.block_headless, Some(false));
-        assert_eq!(cn_g.require_client_fp, Some(false));
-        assert_eq!(cn_g.js_fp_beacon, None);
-        assert_eq!(cn_g.rate_limit_bucket.as_deref(), Some("std-rate"));
-        assert_eq!(cn_g.waf.as_ref().unwrap().mode, WafMode::Evilpot);
+        let cn_rule = &cn_ing.rules[0];
+        assert_eq!(cn_rule.antibot, None);
+        assert_eq!(cn_rule.geo, None);
+        assert_eq!(cn_rule.bucket.as_deref(), Some("std-rate"));
+        assert_eq!(cn_rule.waf.as_deref(), Some("strict-crs"));
+        assert_eq!(cn_ing.waf_sets["strict-crs"].mode, WafMode::Evilpot);
 
-        // ingress-us gets per-ingress tight-rate + cn-challenge + cluster strict-crs WAF
+        // ingress-us gets per-ingress tight-rate + cn-challenge + cluster strict-crs WAF + cn-geo
         let us_ing = &compiled["ingress-us"].ingress;
-        let us_g = us_ing
-            .guards
-            .get(us_ing.rules[0].guard.as_ref().unwrap())
-            .unwrap();
-        assert_eq!(us_g.antibot, AntibotMode::Challenge);
-        assert_eq!(us_g.rate_limit_bucket.as_deref(), Some("tight-rate"));
-        assert_eq!(us_g.waf.as_ref().unwrap().mode, WafMode::Evilpot);
-        assert!(us_g.geo.as_ref().unwrap().enabled);
+        let us_rule = &us_ing.rules[0];
+        assert_eq!(us_rule.antibot.as_deref(), Some("cn-challenge"));
+        assert_eq!(us_ing.antibot_sets["cn-challenge"].antibot, AntibotMode::Challenge);
+        assert_eq!(us_rule.bucket.as_deref(), Some("tight-rate"));
+        assert_eq!(us_rule.waf.as_deref(), Some("strict-crs"));
+        assert_eq!(us_ing.waf_sets["strict-crs"].mode, WafMode::Evilpot);
+        assert_eq!(us_rule.geo.as_deref(), Some("cn-geo"));
+        assert!(us_ing.geo_sets["cn-geo"].enabled);
 
         // compute_control_hops treats LinkMode::Tunnel with tunnel_direction: None as Outbound
         let mut tun_topo = TopologySpec::default();
@@ -4035,11 +3852,8 @@ mod tests {
         // Invalid Geo region token fails validation
         let mut bad_geo = topo.clone();
         bad_geo
-            .antibot_templates
-            .get_mut("cn-challenge")
-            .unwrap()
-            .geo
-            .as_mut()
+            .geo_templates
+            .get_mut("cn-geo")
             .unwrap()
             .deny_regions
             .push("INVALID_REGION".into());
@@ -4364,6 +4178,46 @@ mod tests {
         });
         assert!(!opted_out.abuseipdb.enabled);
         assert!(opted_out.abuseipdb.api_key.is_empty());
+
+        // `server_header` inherits `defaults.ingress.server_header` when omitted/empty, and overrides when explicit.
+        let mut srv_topo = TopologySpec::default();
+        srv_topo.defaults.ingress.server_header = "exposure".into();
+        srv_topo.nodes.insert(
+            "ing-inherit".into(),
+            TopologyNodeSpec {
+                roles: NodeRoles {
+                    ingress: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        srv_topo.nodes.insert(
+            "ing-override".into(),
+            TopologyNodeSpec {
+                roles: NodeRoles {
+                    ingress: true,
+                    ..Default::default()
+                },
+                ingress: IngressConfig {
+                    server_header: "nginx".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        let (srv_rep, srv_compiled) = compile_topology_full(
+            &srv_topo,
+            "ctl",
+            "ctl",
+            &HashMap::new(),
+            &HashMap::new(),
+            false,
+            None,
+        );
+        assert!(srv_rep.errors.is_empty(), "errors: {:?}", srv_rep.errors);
+        assert_eq!(srv_compiled["ing-inherit"].ingress.server_header, "exposure");
+        assert_eq!(srv_compiled["ing-override"].ingress.server_header, "nginx");
     }
 
     #[test]

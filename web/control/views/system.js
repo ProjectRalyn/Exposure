@@ -24,18 +24,6 @@ import {
   wireBinSliders,
 } from "../ui.js";
 
-function syncSelectOptions(selectEl, names, noneLabel = "(none)") {
-  if (!selectEl) return;
-  const sig = `${noneLabel}|${names.join("|")}`;
-  if (selectEl.dataset.sig === sig) return;
-  selectEl.dataset.sig = sig;
-  const prevVal = selectEl.value;
-  selectEl.innerHTML =
-    `<option value="">${esc(noneLabel)}</option>` +
-    names.map((n) => `<option value="${esc(n)}">${esc(n)}</option>`).join("");
-  if (prevVal) selectEl.value = prevVal;
-}
-
 function syncBinSlider(container, attrName, attrVal, val) {
   if (!container) return;
   const group = container.querySelector(`.bin-slider[${attrName}="${CSS.escape(attrVal)}"]`);
@@ -47,7 +35,7 @@ function syncBinSlider(container, attrName, attrVal, val) {
   });
 }
 
-export function createSystemView({ api, store }) {
+export function createSystemView({ api, store, navigate = null }) {
   let subTab = "defaults"; // defaults | storage | releases | yaml
 
   let storageData = null;
@@ -61,6 +49,18 @@ export function createSystemView({ api, store }) {
   let releasesLoading = false;
 
   let yamlDirty = false;
+
+  function runWithDraftGuard(actionTitle, proceed) {
+    if (!store.dirty) return proceed();
+    openModal({
+      title: actionTitle,
+      bodyHtml: `<p>${esc(t("You have unsaved topology draft changes. Proceeding will reload from the server and discard those draft changes. Continue?"))}</p>`,
+      actions: [
+        { label: t("Cancel"), cls: "ghost" },
+        { label: t("Continue"), cls: "danger", onClick: proceed },
+      ],
+    });
+  }
 
   function releasesCount() {
     if (!releasesData) return 0;
@@ -92,13 +92,11 @@ export function createSystemView({ api, store }) {
         sample_rate: 0.1,
         hll_precision: 12,
         segment: {
-          flush_interval_secs: 30,
-          max_batch_records: 500,
+          flush_interval_secs: 10,
+          max_batch_records: 512,
           max_batch_bytes: 1024 * 1024,
-          max_disk_bytes: 512 * 1024 * 1024,
+          max_disk_bytes: 256 * 1024 * 1024,
           retention_hours: 72,
-          max_summaries: 50000,
-          max_fingerprints: 20000,
           max_recent_logs: 2000,
         },
         protection: defaultLogProtectionConfig(),
@@ -114,9 +112,9 @@ export function createSystemView({ api, store }) {
     return s.defaults.ingress.cache;
   }
 
-  function ensureGd(s) {
-    if (!s.defaults.guard) s.defaults.guard = defaultTopologyDefaults().guard;
-    return s.defaults.guard;
+  function ensureAb(s) {
+    if (!s.defaults.antibot) s.defaults.antibot = defaultTopologyDefaults().antibot;
+    return s.defaults.antibot;
   }
 
   function mountDefaults(body) {
@@ -125,7 +123,10 @@ export function createSystemView({ api, store }) {
       html: `
         <div class="defaults-grid">
           <div class="panel">
-            <div class="panel-header"><h3>Ingress Defaults</h3></div>
+            <div class="panel-header">
+              <h3>Ingress Defaults</h3>
+              ${navigate ? `<button type="button" id="sd-go-security" class="btn sm ghost">${esc(t("Security Policy Defaults →"))}</button>` : ""}
+            </div>
             <div class="form-grid">
               <label><span>Server Header</span>
                 <select id="sd-ig-srv">
@@ -133,23 +134,11 @@ export function createSystemView({ api, store }) {
                   <option value="exposure">exposure</option>
                 </select>
               </label>
-              <label><span>Default Bucket Set</span>
-                <select id="sd-ig-dbk"><option value="">(none)</option></select>
-              </label>
-              <label><span>Default Antibot Set</span>
-                <select id="sd-ig-dab"><option value="">(none)</option></select>
-              </label>
-              <label><span>Default WAF Set</span>
-                <select id="sd-ig-dwf"><option value="">(none)</option></select>
-              </label>
-              <label><span>${esc(t("Default GeoBlock Set"))}</span>
-                <select id="sd-ig-dgeo"><option value="">(none)</option></select>
-              </label>
-              <label><span>Cert Store Dir</span>
-                <input id="sd-ig-cdir" type="text" placeholder="./data/ingress-certs" />
-              </label>
               <label><span>JS FP TTL (s)</span>
                 <input id="sd-ig-ttl" type="number" min="60" />
+              </label>
+              <label class="span-2"><span>Cert Store Dir</span>
+                <input id="sd-ig-cdir" type="text" placeholder="./data/ingress-certs" />
               </label>
               <label class="span-2"><span>Shared Clearance Secret</span>
                 <div style="display:flex;gap:8px;align-items:center;">
@@ -184,7 +173,6 @@ export function createSystemView({ api, store }) {
             <div class="tri-list" style="margin-top:12px;">
               ${renderBinSlider({ attrName: "data-sd-eg-bin", attrVal: "tls", label: "Backend TLS", val: false })}
               ${renderBinSlider({ attrName: "data-sd-eg-bin", attrVal: "insecure_skip_verify", label: "Skip Backend Cert Verify", val: false })}
-              ${renderBinSlider({ attrName: "data-sd-eg-bin", attrVal: "allow_any_origin", label: "Allow Any Origin Node", val: false })}
               ${renderBinSlider({ attrName: "data-sd-eg-bin", attrVal: "intercept_errors", label: "Intercept 5xx Errors", val: false })}
             </div>
           </div>
@@ -212,38 +200,38 @@ export function createSystemView({ api, store }) {
           </div>
 
           <div class="panel">
-            <div class="panel-header"><h3>${esc(t("Antibot / Guard Defaults"))}</h3></div>
-            <p class="muted-sm" style="margin-bottom:10px;">${esc(t("Inherited by Antibot sets whose sliders are set to Default, and used as initial values when creating new Antibot sets."))}</p>
+            <div class="panel-header"><h3>${esc(t("Antibot Defaults"))}</h3></div>
+            <p class="muted-sm" style="margin-bottom:10px;">${esc(t("7 toggles & JS FP TTL are inherited by Antibot sets set to Default; numeric thresholds set initial values when creating new sets."))}</p>
             <div class="tri-list" style="margin-bottom:12px;">
-              ${renderBinSlider({ attrName: "data-sd-gd-bin", attrVal: "bind_ua", label: "Bind Clearance to User-Agent", val: true })}
-              ${renderBinSlider({ attrName: "data-sd-gd-bin", attrVal: "bind_ip_prefix", label: "Bind Clearance to IP /24 Prefix", val: true })}
-              ${renderBinSlider({ attrName: "data-sd-gd-bin", attrVal: "block_bots", label: "Block Known Bot User-Agents", val: false })}
-              ${renderBinSlider({ attrName: "data-sd-gd-bin", attrVal: "browser_only", label: "Browser-Only Mode", val: false })}
-              ${renderBinSlider({ attrName: "data-sd-gd-bin", attrVal: "block_headless", label: "Block Headless Browsers", val: true })}
-              ${renderBinSlider({ attrName: "data-sd-gd-bin", attrVal: "require_client_fp", label: "Require Client JS Fingerprint", val: false })}
-              ${renderBinSlider({ attrName: "data-sd-gd-bin", attrVal: "js_fp_beacon", label: "Inject Passive JS FP Beacon", val: true })}
+              ${renderBinSlider({ attrName: "data-sd-ab-bin", attrVal: "bind_ua", label: "Bind Clearance to User-Agent", val: true })}
+              ${renderBinSlider({ attrName: "data-sd-ab-bin", attrVal: "bind_ip_prefix", label: "Bind Clearance to IP /24 Prefix", val: true })}
+              ${renderBinSlider({ attrName: "data-sd-ab-bin", attrVal: "block_bots", label: "Block Known Bot User-Agents", val: false })}
+              ${renderBinSlider({ attrName: "data-sd-ab-bin", attrVal: "browser_only", label: "Browser-Only Mode", val: false })}
+              ${renderBinSlider({ attrName: "data-sd-ab-bin", attrVal: "block_headless", label: "Block Headless Browsers", val: true })}
+              ${renderBinSlider({ attrName: "data-sd-ab-bin", attrVal: "require_client_fp", label: "Require Client JS Fingerprint", val: false })}
+              ${renderBinSlider({ attrName: "data-sd-ab-bin", attrVal: "js_fp_beacon", label: "Inject Passive JS FP Beacon", val: true })}
             </div>
             <div class="form-grid">
-              <label><span>${esc(t("Default Challenge Score"))}</span><input id="sd-gd-ch" type="number" min="0" max="100" /></label>
-              <label><span>${esc(t("Default Reject Score"))}</span><input id="sd-gd-rej" type="number" min="0" max="100" /></label>
-              <label><span>${esc(t("Default PoW Bits"))}</span><input id="sd-gd-pow" type="number" min="4" max="28" /></label>
-              <label><span>${esc(t("Default Clearance TTL (s)"))}</span><input id="sd-gd-ttl" type="number" min="10" /></label>
-              <label><span>${esc(t("Guard JS FP TTL (s)"))}</span><input id="sd-gd-fpttl" type="number" min="60" /></label>
+              <label><span>${esc(t("Default Challenge Score"))}</span><input id="sd-ab-ch" type="number" min="0" max="100" /></label>
+              <label><span>${esc(t("Default Reject Score"))}</span><input id="sd-ab-rej" type="number" min="0" max="100" /></label>
+              <label><span>${esc(t("Default PoW Bits"))}</span><input id="sd-ab-pow" type="number" min="4" max="28" /></label>
+              <label><span>${esc(t("Default Clearance TTL (s)"))}</span><input id="sd-ab-ttl" type="number" min="10" /></label>
+              <label class="span-2"><span>${esc(t("Antibot JS FP TTL (s)"))}</span><input id="sd-ab-fpttl" type="number" min="60" /></label>
             </div>
           </div>
 
-          <div class="panel">
+          <div class="panel span-2">
             <div class="panel-header"><h3>${esc(t("Mesh Listener Defaults"))}</h3></div>
-            <div class="tri-list">
+            <div class="tri-list-cols-3">
               ${renderBinSlider({ attrName: "data-sd-ll-bin", attrVal: "allow_on_demand", label: "Allow On-Demand Links", val: true })}
               ${renderBinSlider({ attrName: "data-sd-ll-bin", attrVal: "allow_tunnel", label: "Allow Reverse Tunnels", val: true })}
               ${renderBinSlider({ attrName: "data-sd-ll-bin", attrVal: "allow_bootstrap", label: "Allow Bootstrap Onboarding", val: false })}
             </div>
           </div>
 
-          <div class="panel">
+          <div class="panel span-2">
             <div class="panel-header"><h3>${esc(t("Privacy Logger & Telemetry"))}</h3></div>
-            <div class="tri-list" style="margin-bottom:12px;">
+            <div class="tri-list-cols-2" style="margin-bottom:12px;">
               ${renderBinSlider({ attrName: "data-sd-log-bin", attrVal: "store_raw_ip", label: "Store Raw Client IP in Fingerprints & Logs", val: false })}
               ${renderBinSlider({ attrName: "data-sd-logp-bin", attrVal: "enabled", label: t("Enable Log DoS Protection"), val: true })}
               ${renderBinSlider({ attrName: "data-sd-logp-bin", attrVal: "log_query_string", label: t("Log Redacted URL Query Strings"), val: true })}
@@ -252,16 +240,14 @@ export function createSystemView({ api, store }) {
             <div class="form-grid">
               <label><span>Sample Rate</span><input id="sd-log-sr" type="number" step="0.05" min="0.01" max="1" /></label>
               <label><span>${esc(t("Node Push Interval (s)"))}</span><input id="sd-log-flush" type="number" min="5" /></label>
-              <label><span>${esc(t("Maintainer Retention (h)"))}</span><input id="sd-log-ret" type="number" min="1" /></label>
-              <label><span>${esc(t("Maintainer Max Disk (MiB)"))}</span><input id="sd-log-disk" type="number" min="16" /></label>
+              <label><span>${esc(t("Node Segment Buffer Retention (h)"))}</span><input id="sd-log-ret" type="number" min="1" /></label>
+              <label><span>${esc(t("Node Segment Max Disk (MiB)"))}</span><input id="sd-log-disk" type="number" min="16" /></label>
             </div>
             <details class="ef-advanced">
               <summary>${esc(t("Advanced Logger & Flood Limits"))}</summary>
               <div class="ef-advanced-body form-grid">
                 <label><span>${esc(t("Early Flush Records"))}</span><input id="sd-log-brec" type="number" min="50" /></label>
                 <label><span>${esc(t("Early Flush Size (KiB)"))}</span><input id="sd-log-bkb" type="number" min="16" /></label>
-                <label><span>${esc(t("Max Summaries in Store"))}</span><input id="sd-log-maxsum" type="number" min="500" /></label>
-                <label><span>${esc(t("Max Fingerprints in Store"))}</span><input id="sd-log-maxfp" type="number" min="500" /></label>
                 <label><span>${esc(t("Recent URL Logs Cap"))}</span><input id="sd-log-maxrec" type="number" min="100" max="10000" /></label>
                 <label><span>${esc(t("Global Log Cap (rec/s)"))}</span><input id="sd-logp-rps" type="number" min="10" max="100000" /></label>
                 <label><span>${esc(t("Per-IP Log Cap (rec/s)"))}</span><input id="sd-logp-iprps" type="number" min="1" max="50000" /></label>
@@ -274,11 +260,8 @@ export function createSystemView({ api, store }) {
         </div>
       `,
       onMount: (container) => {
-        el("sd-ig-srv")?.addEventListener("change", (ev) => store.mutate((s) => { s.defaults.ingress.server_header = ev.target.value; }, false));
-        el("sd-ig-dbk")?.addEventListener("change", (ev) => store.mutate((s) => { s.defaults.ingress.default_bucket = ev.target.value || null; }, false));
-        el("sd-ig-dab")?.addEventListener("change", (ev) => store.mutate((s) => { s.defaults.ingress.default_antibot = ev.target.value || null; }, false));
-        el("sd-ig-dwf")?.addEventListener("change", (ev) => store.mutate((s) => { s.defaults.ingress.default_waf = ev.target.value || null; }, false));
-        el("sd-ig-dgeo")?.addEventListener("change", (ev) => store.mutate((s) => { s.defaults.ingress.default_geo = ev.target.value || null; }, false));
+        el("sd-go-security")?.addEventListener("click", () => navigate?.("security"));
+        el("sd-ig-srv")?.addEventListener("change", (ev) => store.mutate((s) => { s.defaults.ingress.server_header = ev.target.value; }));
         el("sd-ig-cdir")?.addEventListener("input", (ev) => store.mutate((s) => { s.defaults.ingress.cert_store_dir = ev.target.value.trim() || null; }, false));
         el("sd-ig-ttl")?.addEventListener("input", (ev) => store.mutate((s) => { s.defaults.ingress.js_fp_ttl_secs = parseNum(ev.target.value, 3600, 60); }, false));
         el("sd-ig-sec")?.addEventListener("input", (ev) => store.mutate((s) => { s.defaults.ingress.clearance_secret = ev.target.value.trim(); }, false));
@@ -289,25 +272,23 @@ export function createSystemView({ api, store }) {
           if (inp) inp.value = next;
           showToast("Generated cluster clearance secret");
         });
-        wireBinSliders(container, "data-sd-ig-bin", (f, v) => store.mutate((s) => { s.defaults.ingress[f] = v; }, false));
+        wireBinSliders(container, "data-sd-ig-bin", (f, v) => store.mutate((s) => { s.defaults.ingress[f] = v; }));
 
-        el("sd-eg-proto")?.addEventListener("change", (ev) => store.mutate((s) => { s.defaults.egress.protocol = ev.target.value; }, false));
+        el("sd-eg-proto")?.addEventListener("change", (ev) => store.mutate((s) => { s.defaults.egress.protocol = ev.target.value; }));
         el("sd-eg-to")?.addEventListener("input", (ev) => store.mutate((s) => { s.defaults.egress.timeout_ms = parseNum(ev.target.value, 30000, 100); }, false));
         el("sd-eg-ca")?.addEventListener("input", (ev) => store.mutate((s) => { s.defaults.egress.ca_cert_path = ev.target.value.trim() || null; }, false));
-        wireBinSliders(container, "data-sd-eg-bin", (f, v) => store.mutate((s) => { s.defaults.egress[f] = v; }, false));
+        wireBinSliders(container, "data-sd-eg-bin", (f, v) => store.mutate((s) => { s.defaults.egress[f] = v; }));
 
-        wireBinSliders(container, "data-sd-ll-bin", (f, v) => store.mutate((s) => { s.defaults.link_listener[f] = v; }, false));
-        wireBinSliders(container, "data-sd-log-bin", (f, v) => store.mutate((s) => { ensureGl(s)[f] = v; }, false));
-        wireBinSliders(container, "data-sd-logp-bin", (f, v) => store.mutate((s) => { ensureGl(s).protection[f] = v; }, false));
+        wireBinSliders(container, "data-sd-ll-bin", (f, v) => store.mutate((s) => { s.defaults.link_listener[f] = v; }));
+        wireBinSliders(container, "data-sd-log-bin", (f, v) => store.mutate((s) => { ensureGl(s)[f] = v; }));
+        wireBinSliders(container, "data-sd-logp-bin", (f, v) => store.mutate((s) => { ensureGl(s).protection[f] = v; }));
 
         el("sd-log-sr")?.addEventListener("input", (ev) => store.mutate((s) => { ensureGl(s).sample_rate = parseNum(ev.target.value, 0.1, 0.01, 1.0); }, false));
-        el("sd-log-flush")?.addEventListener("input", (ev) => store.mutate((s) => { ensureGl(s).segment.flush_interval_secs = parseNum(ev.target.value, 30, 5); }, false));
-        el("sd-log-brec")?.addEventListener("input", (ev) => store.mutate((s) => { ensureGl(s).segment.max_batch_records = parseNum(ev.target.value, 500, 50); }, false));
+        el("sd-log-flush")?.addEventListener("input", (ev) => store.mutate((s) => { ensureGl(s).segment.flush_interval_secs = parseNum(ev.target.value, 10, 5); }, false));
+        el("sd-log-brec")?.addEventListener("input", (ev) => store.mutate((s) => { ensureGl(s).segment.max_batch_records = parseNum(ev.target.value, 512, 50); }, false));
         el("sd-log-bkb")?.addEventListener("input", (ev) => store.mutate((s) => { ensureGl(s).segment.max_batch_bytes = parseNum(ev.target.value, 1024, 16) * 1024; }, false));
         el("sd-log-ret")?.addEventListener("input", (ev) => store.mutate((s) => { ensureGl(s).segment.retention_hours = parseNum(ev.target.value, 72, 1); }, false));
-        el("sd-log-disk")?.addEventListener("input", (ev) => store.mutate((s) => { ensureGl(s).segment.max_disk_bytes = parseNum(ev.target.value, 512, 16) * 1048576; }, false));
-        el("sd-log-maxsum")?.addEventListener("input", (ev) => store.mutate((s) => { ensureGl(s).segment.max_summaries = parseNum(ev.target.value, 50000, 500); }, false));
-        el("sd-log-maxfp")?.addEventListener("input", (ev) => store.mutate((s) => { ensureGl(s).segment.max_fingerprints = parseNum(ev.target.value, 20000, 500); }, false));
+        el("sd-log-disk")?.addEventListener("input", (ev) => store.mutate((s) => { ensureGl(s).segment.max_disk_bytes = parseNum(ev.target.value, 256, 16) * 1048576; }, false));
         el("sd-log-maxrec")?.addEventListener("input", (ev) => store.mutate((s) => { ensureGl(s).segment.max_recent_logs = parseNum(ev.target.value, 2000, 100, 10000); }, false));
         el("sd-logp-rps")?.addEventListener("input", (ev) => store.mutate((s) => { ensureGl(s).protection.max_records_per_sec = parseNum(ev.target.value, 500, 10, 100000); }, false));
         el("sd-logp-iprps")?.addEventListener("input", (ev) => store.mutate((s) => { ensureGl(s).protection.max_per_ip_per_sec = parseNum(ev.target.value, 20, 1, 50000); }, false));
@@ -315,7 +296,7 @@ export function createSystemView({ api, store }) {
         el("sd-logp-dedup")?.addEventListener("input", (ev) => store.mutate((s) => { ensureGl(s).protection.dedup_window_secs = parseNum(ev.target.value, 10, 0, 300); }, false));
         el("sd-logp-warn")?.addEventListener("input", (ev) => store.mutate((s) => { ensureGl(s).protection.warn_rate_per_sec = parseNum(ev.target.value, 20, 1, 1000); }, false));
 
-        wireBinSliders(container, "data-sd-ca-bin", (f, v) => store.mutate((s) => { ensureCa(s)[f] = v; }, false));
+        wireBinSliders(container, "data-sd-ca-bin", (f, v) => store.mutate((s) => { ensureCa(s)[f] = v; }));
         el("sd-ca-mem")?.addEventListener("input", (ev) => store.mutate((s) => { ensureCa(s).max_memory_bytes = parseNum(ev.target.value, 64, 1, 16384) * 1048576; }, false));
         el("sd-ca-obj")?.addEventListener("input", (ev) => store.mutate((s) => { ensureCa(s).max_object_bytes = parseNum(ev.target.value, 4, 1, 512) * 1048576; }, false));
         el("sd-ca-entries")?.addEventListener("input", (ev) => store.mutate((s) => { ensureCa(s).max_entries = parseNum(ev.target.value, 10000, 100); }, false));
@@ -329,12 +310,12 @@ export function createSystemView({ api, store }) {
         }, false));
         el("sd-ca-ck")?.addEventListener("input", (ev) => store.mutate((s) => { ensureCa(s).bypass_cookie_prefixes = ev.target.value.split(",").map((x) => x.trim()).filter(Boolean); }, false));
 
-        wireBinSliders(container, "data-sd-gd-bin", (f, v) => store.mutate((s) => { ensureGd(s)[f] = v; }, false));
-        el("sd-gd-ch")?.addEventListener("input", (ev) => store.mutate((s) => { ensureGd(s).challenge_threshold = parseNum(ev.target.value, 50, 0, 100); }, false));
-        el("sd-gd-rej")?.addEventListener("input", (ev) => store.mutate((s) => { ensureGd(s).reject_threshold = parseNum(ev.target.value, 85, 0, 100); }, false));
-        el("sd-gd-pow")?.addEventListener("input", (ev) => store.mutate((s) => { ensureGd(s).pow_difficulty = parseNum(ev.target.value, 16, 4, 28); }, false));
-        el("sd-gd-ttl")?.addEventListener("input", (ev) => store.mutate((s) => { ensureGd(s).clearance_ttl_secs = parseNum(ev.target.value, 600, 10); }, false));
-        el("sd-gd-fpttl")?.addEventListener("input", (ev) => store.mutate((s) => { ensureGd(s).js_fp_ttl_secs = parseNum(ev.target.value, 3600, 60); }, false));
+        wireBinSliders(container, "data-sd-ab-bin", (f, v) => store.mutate((s) => { ensureAb(s)[f] = v; }));
+        el("sd-ab-ch")?.addEventListener("input", (ev) => store.mutate((s) => { ensureAb(s).challenge_threshold = parseNum(ev.target.value, 50, 0, 100); }, false));
+        el("sd-ab-rej")?.addEventListener("input", (ev) => store.mutate((s) => { ensureAb(s).reject_threshold = parseNum(ev.target.value, 85, 0, 100); }, false));
+        el("sd-ab-pow")?.addEventListener("input", (ev) => store.mutate((s) => { ensureAb(s).pow_difficulty = parseNum(ev.target.value, 16, 4, 28); }, false));
+        el("sd-ab-ttl")?.addEventListener("input", (ev) => store.mutate((s) => { ensureAb(s).clearance_ttl_secs = parseNum(ev.target.value, 600, 10); }, false));
+        el("sd-ab-fpttl")?.addEventListener("input", (ev) => store.mutate((s) => { ensureAb(s).js_fp_ttl_secs = parseNum(ev.target.value, 3600, 60); }, false));
       },
     });
   }
@@ -350,13 +331,11 @@ export function createSystemView({ api, store }) {
       store_raw_ip: false,
       sample_rate: 0.1,
       segment: {
-        flush_interval_secs: 30,
-        max_batch_records: 500,
+        flush_interval_secs: 10,
+        max_batch_records: 512,
         max_batch_bytes: 1024 * 1024,
-        max_disk_bytes: 512 * 1024 * 1024,
+        max_disk_bytes: 256 * 1024 * 1024,
         retention_hours: 72,
-        max_summaries: 50000,
-        max_fingerprints: 20000,
         max_recent_logs: 2000,
       },
       protection: defaultLogProtectionConfig(),
@@ -364,16 +343,7 @@ export function createSystemView({ api, store }) {
     const seg = gl.segment || {};
     const prot = { ...defaultLogProtectionConfig(), ...(gl.protection || {}) };
 
-    syncSelectOptions(el("sd-ig-dbk"), Object.keys(store.spec.bucket_templates || {}).sort(), "(none)");
-    syncSelectOptions(el("sd-ig-dab"), Object.keys(store.spec.antibot_templates || {}).sort(), "(none)");
-    syncSelectOptions(el("sd-ig-dwf"), Object.keys(store.spec.waf_templates || {}).sort(), "(none)");
-    syncSelectOptions(el("sd-ig-dgeo"), Object.keys(store.spec.geo_templates || {}).sort(), "(none)");
-
     syncInputValue(el("sd-ig-srv"), ig.server_header || "nginx");
-    syncInputValue(el("sd-ig-dbk"), ig.default_bucket || "");
-    syncInputValue(el("sd-ig-dab"), ig.default_antibot || "");
-    syncInputValue(el("sd-ig-dwf"), ig.default_waf || "");
-    syncInputValue(el("sd-ig-dgeo"), ig.default_geo || "");
     syncInputValue(el("sd-ig-cdir"), ig.cert_store_dir || "");
     syncInputValue(el("sd-ig-ttl"), ig.js_fp_ttl_secs ?? 3600);
     syncInputValue(el("sd-ig-sec"), ig.clearance_secret || "");
@@ -385,7 +355,6 @@ export function createSystemView({ api, store }) {
     syncInputValue(el("sd-eg-ca"), eg.ca_cert_path || "");
     syncBinSlider(body, "data-sd-eg-bin", "tls", eg.tls);
     syncBinSlider(body, "data-sd-eg-bin", "insecure_skip_verify", eg.insecure_skip_verify);
-    syncBinSlider(body, "data-sd-eg-bin", "allow_any_origin", eg.allow_any_origin);
     syncBinSlider(body, "data-sd-eg-bin", "intercept_errors", eg.intercept_errors);
 
     syncBinSlider(body, "data-sd-ca-bin", "enabled", ca.enabled);
@@ -399,19 +368,19 @@ export function createSystemView({ api, store }) {
     syncInputValue(el("sd-ca-statuses"), (ca.cacheable_statuses || []).join(", "));
     syncInputValue(el("sd-ca-ck"), (ca.bypass_cookie_prefixes || []).join(", "));
 
-    const gd = defs.guard || defaultTopologyDefaults().guard;
-    syncBinSlider(body, "data-sd-gd-bin", "bind_ua", gd.bind_ua);
-    syncBinSlider(body, "data-sd-gd-bin", "bind_ip_prefix", gd.bind_ip_prefix);
-    syncBinSlider(body, "data-sd-gd-bin", "block_bots", gd.block_bots);
-    syncBinSlider(body, "data-sd-gd-bin", "browser_only", gd.browser_only);
-    syncBinSlider(body, "data-sd-gd-bin", "block_headless", gd.block_headless);
-    syncBinSlider(body, "data-sd-gd-bin", "require_client_fp", gd.require_client_fp);
-    syncBinSlider(body, "data-sd-gd-bin", "js_fp_beacon", gd.js_fp_beacon);
-    syncInputValue(el("sd-gd-ch"), gd.challenge_threshold ?? 50);
-    syncInputValue(el("sd-gd-rej"), gd.reject_threshold ?? 85);
-    syncInputValue(el("sd-gd-pow"), gd.pow_difficulty ?? 16);
-    syncInputValue(el("sd-gd-ttl"), gd.clearance_ttl_secs ?? 600);
-    syncInputValue(el("sd-gd-fpttl"), gd.js_fp_ttl_secs ?? 3600);
+    const ab = defs.antibot || defaultTopologyDefaults().antibot;
+    syncBinSlider(body, "data-sd-ab-bin", "bind_ua", ab.bind_ua);
+    syncBinSlider(body, "data-sd-ab-bin", "bind_ip_prefix", ab.bind_ip_prefix);
+    syncBinSlider(body, "data-sd-ab-bin", "block_bots", ab.block_bots);
+    syncBinSlider(body, "data-sd-ab-bin", "browser_only", ab.browser_only);
+    syncBinSlider(body, "data-sd-ab-bin", "block_headless", ab.block_headless);
+    syncBinSlider(body, "data-sd-ab-bin", "require_client_fp", ab.require_client_fp);
+    syncBinSlider(body, "data-sd-ab-bin", "js_fp_beacon", ab.js_fp_beacon);
+    syncInputValue(el("sd-ab-ch"), ab.challenge_threshold ?? 50);
+    syncInputValue(el("sd-ab-rej"), ab.reject_threshold ?? 85);
+    syncInputValue(el("sd-ab-pow"), ab.pow_difficulty ?? 16);
+    syncInputValue(el("sd-ab-ttl"), ab.clearance_ttl_secs ?? 600);
+    syncInputValue(el("sd-ab-fpttl"), ab.js_fp_ttl_secs ?? 3600);
 
     syncBinSlider(body, "data-sd-ll-bin", "allow_on_demand", ll.allow_on_demand);
     syncBinSlider(body, "data-sd-ll-bin", "allow_tunnel", ll.allow_tunnel);
@@ -422,13 +391,11 @@ export function createSystemView({ api, store }) {
     syncBinSlider(body, "data-sd-logp-bin", "access_log_stdout", prot.access_log_stdout);
 
     syncInputValue(el("sd-log-sr"), gl.sample_rate ?? 0.1);
-    syncInputValue(el("sd-log-flush"), seg.flush_interval_secs ?? 30);
-    syncInputValue(el("sd-log-brec"), seg.max_batch_records ?? 500);
+    syncInputValue(el("sd-log-flush"), seg.flush_interval_secs ?? 10);
+    syncInputValue(el("sd-log-brec"), seg.max_batch_records ?? 512);
     syncInputValue(el("sd-log-bkb"), Math.max(16, Math.round((seg.max_batch_bytes ?? 1048576) / 1024)));
     syncInputValue(el("sd-log-ret"), seg.retention_hours ?? 72);
-    syncInputValue(el("sd-log-disk"), Math.max(16, Math.round((seg.max_disk_bytes ?? 536870912) / 1048576)));
-    syncInputValue(el("sd-log-maxsum"), seg.max_summaries ?? 50000);
-    syncInputValue(el("sd-log-maxfp"), seg.max_fingerprints ?? 20000);
+    syncInputValue(el("sd-log-disk"), Math.max(16, Math.round((seg.max_disk_bytes ?? 268435456) / 1048576)));
     syncInputValue(el("sd-log-maxrec"), seg.max_recent_logs ?? 2000);
     syncInputValue(el("sd-logp-rps"), prot.max_records_per_sec ?? 500);
     syncInputValue(el("sd-logp-iprps"), prot.max_per_ip_per_sec ?? 20);
@@ -486,16 +453,25 @@ export function createSystemView({ api, store }) {
       key: "storage",
       html: `
         <div class="panel">
+          <div class="panel-header" style="margin-bottom:0;">
+            <div>
+              <h3>${esc(t("Retention Policy Controls"))}</h3>
+              <span class="muted-sm">${esc(t("Applies immediately to both Control Plane and Maintainer nodes (independent of Cluster Defaults draft)."))}</span>
+            </div>
+            <div class="btn-row">
+              <span id="st-dirty-pill" class="pill warn hidden">DRAFT</span>
+              <button type="button" id="btn-storage-reset" class="btn sm ghost hidden">${esc(t("Reset"))}</button>
+              <button type="button" id="btn-storage-cleanup" class="btn sm">${esc(t("Run Cleanup Now"))}</button>
+              <button type="button" id="btn-storage-save" class="btn sm primary">${esc(t("Save & Push"))}</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel">
           <div class="panel-header">
             <div>
               <h3>Control Plane Storage</h3>
               <span class="muted-sm" id="st-cp-usage">Loading storage stats…</span>
-            </div>
-            <div class="btn-row">
-              <span id="st-dirty-pill" class="pill warn hidden">DRAFT</span>
-              <button type="button" id="btn-storage-reset" class="btn sm ghost hidden">Reset</button>
-              <button type="button" id="btn-storage-cleanup" class="btn sm">Run Cleanup Now</button>
-              <button type="button" id="btn-storage-save" class="btn sm primary">Save &amp; Push</button>
             </div>
           </div>
           <div class="kpi-grid" style="margin-bottom:16px;">
@@ -524,22 +500,35 @@ export function createSystemView({ api, store }) {
               <tbody id="st-maint-tbody"></tbody>
             </table>
           </div>
-          <div class="form-grid">
-            ${numField("Access logs retention (hours)", "data-mret", "access_logs_retention_hours", 0)}
-            ${numField("Access logs max rows", "data-mret", "access_logs_max_rows", 1)}
-            ${numField("Stats retention (days)", "data-mret", "stats_retention_days", 0)}
-            ${numField("Max minute summaries", "data-mret", "max_summaries", 1)}
-            ${numField("Fingerprint retention (days)", "data-mret", "fingerprints_retention_days", 0)}
-            ${numField("Max fingerprints", "data-mret", "max_fingerprints", 1)}
-            ${numField("Evilpot retention (days)", "data-mret", "evilpot_retention_days", 0)}
-            ${numField("Max evilpot events", "data-mret", "evilpot_max_events", 1)}
-            ${numField("Max evilpot sessions", "data-mret", "evilpot_max_sessions", 1)}
-            ${numField("Ban history retention (days)", "data-mret", "bans_retention_days", 0)}
-            ${numField("Max ban rows", "data-mret", "bans_max_rows", 1)}
-            ${numField("Alert retention (days)", "data-mret", "alerts_retention_days", 0)}
-            ${numField("Max alert rows", "data-mret", "alerts_max_rows", 1)}
-            ${numField("Max DB size (MiB)", "data-mret-mib", "max_db_bytes", 16)}
-            ${numField("Cleanup interval (mins)", "data-mret", "cleanup_interval_mins", 1)}
+          <div class="storage-section" style="margin-top:0;padding-top:0;border-top:none;">
+            <div class="storage-section-title">${esc(t("Traffic, Stats & Fingerprints"))}</div>
+            <div class="form-grid">
+              ${numField("Access logs retention (hours)", "data-mret", "access_logs_retention_hours", 0)}
+              ${numField("Access logs max rows", "data-mret", "access_logs_max_rows", 1)}
+              ${numField("Stats retention (days)", "data-mret", "stats_retention_days", 0)}
+              ${numField("Max minute summaries", "data-mret", "max_summaries", 1)}
+              ${numField("Fingerprint retention (days)", "data-mret", "fingerprints_retention_days", 0)}
+              ${numField("Max fingerprints", "data-mret", "max_fingerprints", 1)}
+            </div>
+          </div>
+          <div class="storage-section">
+            <div class="storage-section-title">${esc(t("Evilpot Honeypot"))}</div>
+            <div class="form-grid-3">
+              ${numField("Evilpot retention (days)", "data-mret", "evilpot_retention_days", 0)}
+              ${numField("Max evilpot events", "data-mret", "evilpot_max_events", 1)}
+              ${numField("Max evilpot sessions", "data-mret", "evilpot_max_sessions", 1)}
+            </div>
+          </div>
+          <div class="storage-section">
+            <div class="storage-section-title">${esc(t("Bans, Alerts & DB Limits"))}</div>
+            <div class="form-grid">
+              ${numField("Ban history retention (days)", "data-mret", "bans_retention_days", 0)}
+              ${numField("Max ban rows", "data-mret", "bans_max_rows", 1)}
+              ${numField("Alert retention (days)", "data-mret", "alerts_retention_days", 0)}
+              ${numField("Max alert rows", "data-mret", "alerts_max_rows", 1)}
+              ${numField("Max DB size (MiB)", "data-mret-mib", "max_db_bytes", 16)}
+              ${numField("Cleanup interval (mins)", "data-mret", "cleanup_interval_mins", 5)}
+            </div>
           </div>
         </div>
       `,
@@ -578,7 +567,7 @@ export function createSystemView({ api, store }) {
           syncStorage(container);
         });
 
-        el("btn-storage-save")?.addEventListener("click", async () => {
+        const executeStorageSave = async () => {
           if (storageBusy) return;
           storageBusy = true;
           syncStorageButtons();
@@ -600,6 +589,11 @@ export function createSystemView({ api, store }) {
             storageBusy = false;
             syncStorageButtons();
           }
+        };
+
+        el("btn-storage-save")?.addEventListener("click", () => {
+          if (storageBusy) return;
+          runWithDraftGuard(t("Save & Push Retention"), executeStorageSave);
         });
 
         el("btn-storage-cleanup")?.addEventListener("click", async () => {
@@ -754,9 +748,12 @@ export function createSystemView({ api, store }) {
   }
 
   function confirmRollback(rev) {
+    const dirtyNote = store.dirty
+      ? `<p class="muted-sm" style="margin-top:8px;color:var(--warn);">${esc(t("Warning: you have unsaved topology draft changes that will be discarded after rollback."))}</p>`
+      : "";
     openModal({
       title: `Rollback to ${rev}`,
-      bodyHtml: `<p>Create a new forward release that reverts the cluster to <span class="rev-badge">${esc(rev)}</span>?</p>`,
+      bodyHtml: `<p>Create a new forward release that reverts the cluster to <span class="rev-badge">${esc(rev)}</span>?</p>${dirtyNote}`,
       actions: [
         { label: t("Cancel"), cls: "ghost" },
         {
@@ -847,12 +844,7 @@ export function createSystemView({ api, store }) {
           <td class="muted-sm" data-r-time></td>
           <td data-r-actor></td>
           <td class="muted-sm" data-r-trig></td>
-          <td>
-            <details>
-              <summary class="muted-sm" style="cursor:pointer;" data-r-sum></summary>
-              <div style="margin-top:6px;display:flex;flex-direction:column;gap:3px;" data-r-nodes></div>
-            </details>
-          </td>
+          <td><span data-r-sum></span></td>
           <td>
             <div class="btn-row">
               <button type="button" class="btn sm" data-rel-details="">Details</button>
@@ -881,16 +873,6 @@ export function createSystemView({ api, store }) {
         patchHtml(tr.querySelector("[data-r-sum]"), `<span class="pill ${pillCls}">${applied}/${nodes.length} applied</span>`, {
           guardFocus: false,
         });
-        const nodesHtml =
-          nodes
-            .map(
-              (n) =>
-                `<span class="muted-sm"><code>${esc(n.node_tag)}</code> · <span class="pill ${
-                  n.status === "applied" ? "ok" : n.status === "failed" ? "err" : "warn"
-                }">${esc(n.status)}</span>${n.error ? ` · ${esc(n.error)}` : ""}</span>`
-            )
-            .join("") || `<span class="muted-sm">no per-node records</span>`;
-        patchHtml(tr.querySelector("[data-r-nodes]"), nodesHtml, { guardFocus: false });
 
         const detBtn = tr.querySelector("[data-rel-details]");
         if (detBtn) detBtn.dataset.relDetails = r.revision;
@@ -921,7 +903,8 @@ export function createSystemView({ api, store }) {
               <button type="button" id="btn-yaml-apply" class="btn sm primary">${esc(t("Parse & Apply YAML to Draft"))}</button>
             </div>
           </div>
-          <textarea id="sys-yaml-editor" class="code-editor" spellcheck="false"></textarea>
+          <p class="muted-sm" style="margin-bottom:10px;">${esc(t('Note: Secret fields are shown redacted as "********" and preserved on apply unless replaced.'))}</p>
+          <textarea id="sys-yaml-editor" class="code-editor yaml-editor" spellcheck="false"></textarea>
         </div>
       `,
       onMount: () => {
@@ -1002,7 +985,7 @@ export function createSystemView({ api, store }) {
             </button>
           </div>
         </div>
-        <div id="sys-sub-body"></div>
+        <div id="sys-sub-body" class="defaults-workspace"></div>
       `,
       onMount: (r) => {
         r.querySelectorAll("[data-sys-sub]").forEach((btn) => {
@@ -1010,6 +993,11 @@ export function createSystemView({ api, store }) {
             subTab = btn.dataset.sysSub;
             if (subTab === "storage") loadStorage();
             else if (subTab === "releases") loadReleases();
+            else if (subTab === "yaml" && store.dirty && !yamlDirty) {
+              store.validate(null).then(() => {
+                if (subTab === "yaml") update("live");
+              }).catch(() => {});
+            }
             update("subtab");
           });
         });

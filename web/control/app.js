@@ -127,9 +127,20 @@ const hostsView = createHostsView({ api, store, navigate });
 const servicesView = createServicesView({ store, navigate });
 const domainsView = createDomainsView({ api, store });
 const securityView = createSecurityView({ api, store });
-const topologyView = createTopologyView({ api, store, navigate });
+const topologyView = createTopologyView({
+  api,
+  store,
+  navigate,
+  openHostDrawer: (tag, extra) => hostsView.openHostDrawer(tag, {
+    ...(extra || {}),
+    onCloseExtra: () => {
+      topologyView.update("mutate");
+      extra?.onCloseExtra?.();
+    },
+  }),
+});
 const analyticsViews = createAnalyticsViews({ api, store, navigate, getTimeRangeParams });
-const systemView = createSystemView({ api, store });
+const systemView = createSystemView({ api, store, navigate });
 
 /** Unified view registry supporting both new lifecycle (mount/update/refresh/unmount) and legacy (refresh/render). */
 function getViewController(tab) {

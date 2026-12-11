@@ -315,18 +315,10 @@ async fn e2e_mesh_h2_guard_control_and_maintainer() {
     egress_rt.start().await.unwrap();
 
     // 4. Start Ingress Node (co-located egress for `web@local` + Bootstrap tunnel listener for Control)
-    let mut guards = BTreeMap::new();
-    guards.insert(
-        "rl".into(),
-        GuardProfile {
-            antibot: AntibotMode::Off,
-            rate_limit_bucket: Some("tight".into()),
-            ..Default::default()
-        },
-    );
-    guards.insert(
+    let mut antibot_sets = BTreeMap::new();
+    antibot_sets.insert(
         "pow".into(),
-        GuardProfile {
+        AntibotProfile {
             antibot: AntibotMode::Challenge,
             challenge_threshold: 40,
             reject_threshold: 95,
@@ -433,7 +425,6 @@ async fn e2e_mesh_h2_guard_control_and_maintainer() {
                     },
                     service_tag: "web@remote".into(),
                     next_peer: "relay-1".into(),
-                    guard: None,
                     intercept_errors: Some(false),
                     js_fp_beacon: Some(true),
                     cache: None,
@@ -447,7 +438,6 @@ async fn e2e_mesh_h2_guard_control_and_maintainer() {
                     },
                     service_tag: "web@local".into(),
                     next_peer: "ingress-a".into(),
-                    guard: None,
                     intercept_errors: Some(false),
                     js_fp_beacon: Some(true),
                     cache: None,
@@ -461,7 +451,7 @@ async fn e2e_mesh_h2_guard_control_and_maintainer() {
                     },
                     service_tag: "web@local".into(),
                     next_peer: "ingress-a".into(),
-                    guard: Some("rl".into()),
+                    bucket: Some("tight".into()),
                     intercept_errors: Some(true),
                     js_fp_beacon: Some(false),
                     cache: None,
@@ -475,14 +465,14 @@ async fn e2e_mesh_h2_guard_control_and_maintainer() {
                     },
                     service_tag: "web@local".into(),
                     next_peer: "ingress-a".into(),
-                    guard: Some("pow".into()),
+                    antibot: Some("pow".into()),
                     intercept_errors: Some(false),
                     js_fp_beacon: Some(true),
                     cache: None,
                     ..Default::default()
                 },
             ],
-            guards,
+            antibot_sets,
             rate_limit_buckets: buckets,
             tls_certs: vec![],
             clearance_secret: generate_random_secret_hex(32),
