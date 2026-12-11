@@ -1,7 +1,8 @@
 name: OpenCode Review
 
 # 只审查同仓库的 dev -> main 发布 PR。
-# review 以 GitHub App「ShirahaRin0」身份发布；review 通过则投 APPROVE，发现高/严重问题则 REQUEST_CHANGES。
+# 以 GitHub App「ShirahaRin0」身份发布 COMMENT review；发现高/严重问题时投 REQUEST_CHANGES。
+# 安全：绝不基于 LLM 文本自动 APPROVE（模型输出可被 PR 内容 prompt-injection 操纵）。
 on:
   pull_request:
     types: [opened, reopened, synchronize, ready_for_review]
@@ -50,6 +51,8 @@ jobs:
           use-github-token: true
           review-only: true
 
+      # 只做"阻断"：发现高/严重问题投 REQUEST_CHANGES；没发现则撤销旧的 REQUEST_CHANGES。
+      # 永不自动 APPROVE —— 模型输出受 PR 内容影响，自动批准可被 prompt-injection 欺骗。
       - name: Cast ShirahaRin0 vote
         if: steps.review.outcome == 'success'
         uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b  # v7
@@ -62,18 +65,33 @@ jobs:
             const pull_number = context.issue.number;
             const botLogin = process.env.BOT_LOGIN;
             const { data: reviews } = await github.rest.pulls.listReviews({ owner, repo, pull_number, per_page: 100 });
-            const { data: comments } = await github.rest.pulls.listReviewComments({ owner, repo, pull_number, per_page: 100 });
             const mine = reviews.filter((r) => r.user && r.user.login === botLogin);
             const last = mine[mine.length - 1];
-            const text = [
-              last && last.body ? last.body : '',
-              ...comments.filter((c) => c.user && c.user.login === botLogin).map((c) => c.body || ''),
-            ].join('\n');
+            if (!last) {
+              core.info('No bot review found; nothing to do.');
+              return;
+            }
+            // 只取本次 review 自身的行内评论，避免历史评论 / /ask 回复污染判断。
+            const { data: comments } = await github.rest.pulls.listReviewComments({ owner, repo, pull_number, per_page: 100 });
+            const scoped = comments.filter((c) =>
+              c.user && c.user.login === botLogin && c.pull_request_review_id === last.id
+            );
+            const text = [last.body || '', ...scoped.map((c) => c.body || '')].join('\n');
             const blocking = /(严重|高|critical|high|blocker)/i.test(text);
+
+            if (!blocking) {
+              for (const r of mine.filter((r) => r.state === 'CHANGES_REQUESTED')) {
+                await github.rest.pulls.dismissReview({
+                  owner, repo, pull_number, review_id: r.id,
+                  message: 'A newer ShirahaRin0 review found no blocking issues.',
+                });
+              }
+              core.info('No blocking findings; cleared prior change requests (no auto-approve).');
+              return;
+            }
+
             await github.rest.pulls.createReview({
               owner, repo, pull_number,
-              event: blocking ? 'REQUEST_CHANGES' : 'APPROVE',
-              body: blocking
-                ? 'ShirahaRin0 found high/critical issues; please address them before merging.'
-                : 'ShirahaRin0 reviewed this PR and approves.',
+              event: 'REQUEST_CHANGES',
+              body: 'ShirahaRin0 found high/critical issues; please address them before merging.',
             });
