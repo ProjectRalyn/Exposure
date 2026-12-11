@@ -29,7 +29,7 @@ jobs:
           IS_REVIEW: ${{ github.event_name == 'pull_request_review_comment' }}
         run: |
           echo "author_association=$ASSOC is_pr=$IS_PR is_review=$IS_REVIEW"
-          if [ -n "$APP_ID" ] && [ "$IS_PR" = "true" ] && { [ "$ASSOC" = "OWNER" ] || [ "$ASSOC" = "MEMBER" ] || [ "$ASSOC" = "COLLABORATOR" ]; } && printf '%s' "$BODY" | grep -q '/ask'; then
+          if [ -n "$APP_ID" ] && [ "$IS_PR" = "true" ] && { [ "$ASSOC" = "OWNER" ] || [ "$ASSOC" = "MEMBER" ] || [ "$ASSOC" = "COLLABORATOR" ]; } && printf '%s' "$BODY" | grep -qiE 'shiraharin0|/ask'; then
             echo "should_run=true" >> "$GITHUB_OUTPUT"
           else
             echo "should_run=false" >> "$GITHUB_OUTPUT"
