@@ -1,0 +1,467 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Exposure — Zero-Trust Post-Quantum Service Mesh &amp; Edge Reverse Proxy</title>
+  <meta name="description" content="A zero-trust, multi-hop reverse proxy, post-quantum encrypted service mesh, edge WAF/guard, and telemetry platform written in Rust." />
+  <link rel="icon" type="image/svg+xml" href="./assets/logo-mark.svg" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;600;700;800&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+
+  <!-- Top Navigation Bar -->
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <a href="#top" class="brand-lockup">
+        <img src="./assets/logo-mark.svg" alt="Exposure" class="brand-logo" />
+        <span class="brand-name">EXPOSURE</span>
+        <span class="pill accent">v0.1.6</span>
+      </a>
+
+      <nav class="nav-links" aria-label="Primary">
+        <a href="#architecture" class="nav-link" data-i18n="nav.arch">Architecture</a>
+        <a href="#nodes" class="nav-link" data-i18n="nav.nodes">Node Roles</a>
+        <a href="#security" class="nav-link" data-i18n="nav.security">Mesh &amp; Security</a>
+        <a href="#benchmarks" class="nav-link" data-i18n="nav.bench">Benchmarks</a>
+        <a href="#quickstart" class="nav-link" data-i18n="nav.start">Quick Start</a>
+      </nav>
+
+      <div class="topbar-actions">
+        <button type="button" id="btn-lang" class="btn sm" aria-label="Switch language">中文</button>
+        <button type="button" id="btn-theme" class="btn sm" aria-label="Toggle theme">
+          <span id="theme-icon" aria-hidden="true">☀</span>
+          <span id="theme-label">Light</span>
+        </button>
+        <a href="https://github.com/ProjectRalyn/Exposure" target="_blank" rel="noopener noreferrer" class="btn sm primary">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.57.1.78-.25.78-.55 0-.27-.01-1.17-.02-2.13-3.2.7-3.87-1.36-3.87-1.36-.52-1.33-1.28-1.68-1.28-1.68-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.7 1.26 3.36.96.1-.75.4-1.26.73-1.55-2.55-.29-5.24-1.28-5.24-5.68 0-1.26.45-2.28 1.19-3.09-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.18 1.18a11.1 11.1 0 0 1 5.78 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.59.23 2.76.11 3.05.74.81 1.19 1.83 1.19 3.09 0 4.41-2.69 5.39-5.26 5.67.41.36.78 1.06.78 2.14 0 1.55-.01 2.8-.01 3.18 0 .31.21.66.79.55A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5Z"/></svg>
+          <span>GitHub</span>
+        </a>
+      </div>
+    </div>
+  </header>
+
+  <main id="top">
+    <!-- Hero Section -->
+    <section class="hero">
+      <div class="container">
+        <div class="hero-grid">
+          <div>
+            <div class="hero-eyebrow">
+              <span class="pill ok"><span class="live-dot"></span> <span data-i18n="hero.badge1">RUST 2024</span></span>
+              <span class="pill">ML-KEM-768 + NOISE XXPSK0</span>
+              <span class="pill">ML-DSA-65</span>
+            </div>
+            <h1 class="hero-title" data-i18n-html="hero.title">
+              Zero-Trust, Post-Quantum <span class="accent-text">Service Mesh</span> &amp; Edge Proxy
+            </h1>
+            <p class="hero-lead" data-i18n="hero.lead">
+              Exposure publishes internal or NAT-bound services across untrusted networks through composable Ingress, Relay, Egress, and Maintainer nodes—orchestrated by a centralized Control plane with an embedded Web Admin Panel.
+            </p>
+            <div class="hero-cta">
+              <a href="#quickstart" class="btn lg primary" data-i18n="hero.ctaPrimary">Quick Start</a>
+              <a href="https://github.com/ProjectRalyn/Exposure/blob/main/DESIGN.md" target="_blank" rel="noopener noreferrer" class="btn lg" data-i18n="hero.ctaDesign">Architecture &amp; DESIGN.md</a>
+              <a href="https://github.com/ProjectRalyn/Exposure/releases" target="_blank" rel="noopener noreferrer" class="btn lg ghost" data-i18n="hero.ctaReleases">Releases ↗</a>
+            </div>
+          </div>
+
+          <!-- Interactive Command Terminal -->
+          <div class="terminal-card">
+            <div class="terminal-head">
+              <div class="terminal-tabs" role="tablist">
+                <button type="button" class="tab-btn active" data-cmd-tab="install" data-i18n="term.tabInstall">Install</button>
+                <button type="button" class="tab-btn" data-cmd-tab="build" data-i18n="term.tabBuild">Build</button>
+                <button type="button" class="tab-btn" data-cmd-tab="validate" data-i18n="term.tabValidate">Validate</button>
+              </div>
+              <button type="button" id="btn-copy-cmd" class="btn sm" data-i18n="term.copy">Copy</button>
+            </div>
+            <div class="terminal-body">
+              <pre id="terminal-code"><span class="cmd-comment"># One-line Linux systemd installer (SHA256 verified)</span>
+<span class="cmd-prompt">$</span> curl -fsSL https://raw.githubusercontent.com/ProjectRalyn/Exposure/main/install.sh | sudo bash</pre>
+            </div>
+            <div class="terminal-foot">
+              <span data-i18n="term.footLeft">MIT License · Linux / systemd / Static musl</span>
+              <span class="mono">exposure-cli</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- KPI Strip -->
+        <div class="kpi-grid">
+          <div class="kpi">
+            <div class="kpi-label" data-i18n="kpi.cacheLabel">EDGECACHE HIT (c=64)</div>
+            <div class="kpi-val accent">33,740 RPS</div>
+            <div class="kpi-sub" data-i18n="kpi.cacheSub">1.891 ms avg · server p50 = 10 µs</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-label" data-i18n="kpi.streamLabel">16 MiB STREAMING</div>
+            <div class="kpi-val">1,624 MB/s</div>
+            <div class="kpi-sub" data-i18n="kpi.streamSub">Peak RSS 35.9 MB · 1.64x nginx</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-label" data-i18n="kpi.slowLabel">20ms SLOW BACKEND</div>
+            <div class="kpi-val">97.9%</div>
+            <div class="kpi-sub" data-i18n="kpi.slowSub">Of nginx throughput with full WAF</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-label" data-i18n="kpi.wafLabel">OWASP CRS WAF SCAN</div>
+            <div class="kpi-val">p50 = 7 µs</div>
+            <div class="kpi-sub" data-i18n="kpi.wafSub">Precompiled RegexSet + EvilPot</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Architecture Diagrams Section -->
+    <section id="architecture" class="section">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <div class="section-kicker" data-i18n="arch.kicker">SYSTEM TOPOLOGY</div>
+            <h2 class="section-title" data-i18n="arch.title">Multi-Hop Zero-Trust Architecture</h2>
+            <p class="section-desc" data-i18n="arch.desc">
+              Control compiles declarative YAML into ML-DSA-65 signed bundles. Nodes communicate over hybrid post-quantum Yamux tunnels across TCP, TLS, HTTP/2, WebSocket, QUIC, or Unix sockets.
+            </p>
+          </div>
+        </div>
+
+        <div class="diagram-panel">
+          <div class="diagram-bar">
+            <div class="terminal-tabs" role="tablist">
+              <button type="button" class="tab-btn active" data-diagram="architecture" data-i18n="arch.tabSys">System Architecture</button>
+              <button type="button" class="tab-btn" data-diagram="link-stack" data-i18n="arch.tabLink">Link Protocol Stack</button>
+              <button type="button" class="tab-btn" data-diagram="request-pipeline" data-i18n="arch.tabPipe">Request Pipeline</button>
+            </div>
+            <span class="pill" id="diagram-caption">assets/architecture.svg</span>
+          </div>
+          <div class="diagram-stage">
+            <img id="diagram-img" src="./assets/architecture.svg" alt="Exposure System Architecture" />
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Composable Node Roles -->
+    <section id="nodes" class="section">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <div class="section-kicker" data-i18n="nodes.kicker">EXPOSURE-NODE</div>
+            <h2 class="section-title" data-i18n="nodes.title">Four Composable Node Roles</h2>
+            <p class="section-desc" data-i18n="nodes.desc">
+              Run each role independently or co-locate them in a single binary. When Ingress and Egress share a node, traffic takes a zero-copy local fast path.
+            </p>
+          </div>
+        </div>
+
+        <div class="cards-4">
+          <article class="card">
+            <div class="card-head">
+              <h3 class="card-title">Ingress</h3>
+              <span class="pill accent">EDGE</span>
+            </div>
+            <p class="card-text" data-i18n="nodes.ingress">
+              Terminates HTTP/1.1, HTTP/2, HTTP/3 (QUIC/UDP with Alt-Svc), and L4 TCP/SNI/PROXYv2. Runs AutoBan at accept, Entry Guard, OWASP CRS WAF, and lock-free EdgeCache.
+            </p>
+            <div class="chip-row">
+              <span class="chip">HTTP/3</span>
+              <span class="chip">L4 SNI</span>
+              <span class="chip">EdgeCache</span>
+            </div>
+          </article>
+
+          <article class="card">
+            <div class="card-head">
+              <h3 class="card-title">Relay</h3>
+              <span class="pill">MESH</span>
+            </div>
+            <p class="card-text" data-i18n="nodes.relay">
+              Multi-hop stream forwarding with TTL &amp; hop-tracking loop prevention, health/congestion-aware peer selection, and automatic DEGRADED path offload.
+            </p>
+            <div class="chip-row">
+              <span class="chip">Multi-Hop</span>
+              <span class="chip">QoS</span>
+              <span class="chip">Offload</span>
+            </div>
+          </article>
+
+          <article class="card">
+            <div class="card-head">
+              <h3 class="card-title">Egress</h3>
+              <span class="pill ok">ORIGIN</span>
+            </div>
+            <p class="card-text" data-i18n="nodes.egress">
+              Enforces origin allow_from ACLs (default deny) and proxies HTTP/1.1, HTTP/2 (h2/h2c), WebSockets, and L4 TCP to local backends with pooling &amp; health checks.
+            </p>
+            <div class="chip-row">
+              <span class="chip">Default-Deny</span>
+              <span class="chip">h2 / WS</span>
+              <span class="chip">NAT Tunnel</span>
+            </div>
+          </article>
+
+          <article class="card">
+            <div class="card-head">
+              <h3 class="card-title">Maintainer</h3>
+              <span class="pill warn">OPS</span>
+            </div>
+            <p class="card-text" data-i18n="nodes.maintainer">
+              Automates ACME DNS-01 certificates (Cloudflare, Aliyun DNS, Webhook, Exec Hook, self-signed), executes Control-signed DNS syncs, and aggregates telemetry.
+            </p>
+            <div class="chip-row">
+              <span class="chip">ACME DNS-01</span>
+              <span class="chip">DNS Sync</span>
+              <span class="chip">Telemetry</span>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Security & Control Plane -->
+    <section id="security" class="section">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <div class="section-kicker" data-i18n="sec.kicker">DEFENSE IN DEPTH</div>
+            <h2 class="section-title" data-i18n="sec.title">Post-Quantum Mesh, Edge Guard &amp; Control Plane</h2>
+          </div>
+        </div>
+
+        <div class="cards-2">
+          <div class="card">
+            <div class="card-head">
+              <h3 class="card-title" data-i18n="sec.linkTitle">Post-Quantum Transport (exposure-link)</h3>
+              <span class="pill accent">FIPS 203 / 204</span>
+            </div>
+            <ul class="feature-list">
+              <li data-i18n="sec.link1">Hybrid ML-KEM-768 + Noise_XXpsk0_25519_ChaChaPoly_BLAKE2s encryption over TCP, TLS, HTTP/2, WebSocket, QUIC, and Unix sockets.</li>
+              <li data-i18n="sec.link2">Mutual ML-DSA-65 identity auth with signed HelloFrame nonces, timestamps, and Noise channel binding.</li>
+              <li data-i18n="sec.link3">Yamux multiplexing with per-link bandwidth caps and 4-tier QoS (low / normal / high / critical).</li>
+            </ul>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h3 class="card-title" data-i18n="sec.wafTitle">Entry Guard, OWASP CRS WAF &amp; EvilPot</h3>
+              <span class="pill danger">EDGE SHIELD</span>
+            </div>
+            <ul class="feature-list">
+              <li data-i18n="sec.waf1">Permutation-resistant TLS ClientHello (tls_ja3) and passive QUIC (quic_fp) fingerprinting with /cdn-cgi/ SHA-256 Proof-of-Work challenges.</li>
+              <li data-i18n="sec.waf2">Precompiled RegexSet OWASP CRS WAF (off / monitor / block / evilpot) with multipart upload hardening.</li>
+              <li data-i18n="sec.waf3">Embedded EvilPot honeypot &amp; tarpit engine plus CIDR filtering, GeoBlock, token-bucket rate limits, and AbuseIPDB caching.</li>
+            </ul>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h3 class="card-title" data-i18n="sec.ctrlTitle">Centralized Control Plane &amp; Web UI</h3>
+              <span class="pill ok">EXPOSURE-CONTROL</span>
+            </div>
+            <ul class="feature-list">
+              <li data-i18n="sec.ctrl1">Compiles Topology YAML into per-node ML-DSA-65 signed bundles with compile-time loop, ACL, and reachability checks.</li>
+              <li data-i18n="sec.ctrl2">SQLite persistence, versioned config diff &amp; rollback, audit logs, and active/standby high availability.</li>
+              <li data-i18n="sec.ctrl3">Dependency-free embedded Web Admin Panel with light/dark themes and multi-language i18n.</li>
+            </ul>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h3 class="card-title" data-i18n="sec.telTitle">Privacy-Aware Telemetry</h3>
+              <span class="pill">OBSERVABILITY</span>
+            </div>
+            <ul class="feature-list">
+              <li data-i18n="sec.tel1">Sampled session logging with HMAC-hashed client IPs by default (store_raw_ip: false).</li>
+              <li data-i18n="sec.tel2">Atomic disk segments with per-hop latency breakdowns and minute-level service summaries.</li>
+              <li data-i18n="sec.tel3">Real-time node health, link congestion metrics, and security event timelines in the Control Panel.</li>
+            </ul>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Benchmarks -->
+    <section id="benchmarks" class="section">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <div class="section-kicker" data-i18n="bench.kicker">PERFORMANCE</div>
+            <h2 class="section-title" data-i18n="bench.title">Measured Benchmarks vs. nginx 1.22.1</h2>
+            <p class="section-desc" data-i18n="bench.desc">
+              2 vCPU (Intel Xeon Platinum 8481C), 7.8 GiB RAM, Linux 6.12, rustc 1.100.1, HTTP/1.1 Keep-Alive, 1 KiB payload, 0 errors. Exposure Full enables Entry Guard, OWASP CRS WAF, EdgeCache, and telemetry.
+            </p>
+          </div>
+        </div>
+
+        <div class="table-wrap">
+          <table class="bench-table">
+            <thead>
+              <tr>
+                <th data-i18n="bench.colScenario">Scenario</th>
+                <th class="num">nginx 1.22.1</th>
+                <th class="num">Exposure Pure</th>
+                <th class="num">Exposure Full</th>
+                <th data-i18n="bench.colNotes">Notes</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>OneReq (c=1)</strong></td>
+                <td class="num">20,018 RPS (0.048 ms)</td>
+                <td class="num">11,201 RPS (0.087 ms)</td>
+                <td class="num">8,994 RPS (0.106 ms)</td>
+                <td data-i18n="bench.n1">Single-request p50</td>
+              </tr>
+              <tr>
+                <td><strong>GET (c=64)</strong></td>
+                <td class="num">64,390 RPS (0.966 ms)</td>
+                <td class="num">22,714 RPS (2.813 ms)</td>
+                <td class="num">18,713 RPS (3.398 ms)</td>
+                <td data-i18n="bench.n2">0ms loopback backend</td>
+              </tr>
+              <tr>
+                <td><strong>POST 1 KiB + WAF (c=64)</strong></td>
+                <td class="num">62,871 RPS (no WAF)</td>
+                <td class="num">22,008 RPS (no WAF)</td>
+                <td class="num">17,262 RPS (3.694 ms)</td>
+                <td data-i18n="bench.n3">WAF body scan p50 = 7 µs</td>
+              </tr>
+              <tr>
+                <td><strong>20ms Slow Backend (c=128)</strong></td>
+                <td class="num">5,892 RPS (21.55 ms)</td>
+                <td class="num">5,767 RPS (22.02 ms)</td>
+                <td class="num highlight">5,750 RPS (22.12 ms)</td>
+                <td data-i18n="bench.n4">97.6%–97.9% of nginx</td>
+              </tr>
+              <tr>
+                <td><strong>EdgeCache Hit (c=64)</strong></td>
+                <td class="num">—</td>
+                <td class="num">—</td>
+                <td class="num highlight">33,740 RPS (1.891 ms)</td>
+                <td data-i18n="bench.n5">Server-side p50 = 10 µs</td>
+              </tr>
+              <tr>
+                <td><strong>16 MiB Streaming (c=8)</strong></td>
+                <td class="num">988 MB/s</td>
+                <td class="num">1,614 MB/s</td>
+                <td class="num highlight">1,624 MB/s</td>
+                <td data-i18n="bench.n6">Peak RSS 35.9 MB</td>
+              </tr>
+              <tr>
+                <td><strong>Cross-Process Mesh (c=64)</strong></td>
+                <td class="num">—</td>
+                <td class="num">14,397 RPS (0-hop)</td>
+                <td class="num">12,249 (1-hop) / 11,182 (2-hop)</td>
+                <td>ML-KEM-768 + Noise + Yamux</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="bench-note">
+          <span data-i18n="bench.repro">Reproduce locally or generate the interactive HTML dashboard via</span>
+          <a href="https://github.com/ProjectRalyn/Exposure/tree/main/bench" target="_blank" rel="noopener noreferrer"><code>bench/README.md</code></a>.
+        </p>
+      </div>
+    </section>
+
+    <!-- Quick Start & Workspace -->
+    <section id="quickstart" class="section">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <div class="section-kicker" data-i18n="start.kicker">DEPLOY IN MINUTES</div>
+            <h2 class="section-title" data-i18n="start.title">Quick Start &amp; Workspace Layout</h2>
+          </div>
+        </div>
+
+        <div class="cards-2" style="margin-bottom: 24px;">
+          <div class="terminal-card">
+            <div class="terminal-head">
+              <span class="pill accent" data-i18n="start.step1">1. INIT NODE &amp; CONTROL</span>
+              <button type="button" class="btn sm copy-block" data-copy-target="code-init" data-i18n="term.copy">Copy</button>
+            </div>
+            <div class="terminal-body">
+              <pre id="code-init"><span class="cmd-comment"># Generate Node config (prints 5-word bootstrap passphrase)</span>
+exposure init-node --tag edge-1 --output ./node.yaml \
+  --listen 0.0.0.0:10802 --ingress --egress
+
+<span class="cmd-comment"># Initialize Control plane</span>
+exposure init-control --id control-1 --output ./control.yaml \
+  --panel 127.0.0.1:8090 --admin-user admin \
+  --admin-password "change-me-now" \
+  --bootstrap-tag edge-1 --bootstrap-addr 127.0.0.1:10802 \
+  --bootstrap-passphrase "&lt;five-word-passphrase&gt;"</pre>
+            </div>
+          </div>
+
+          <div class="terminal-card">
+            <div class="terminal-head">
+              <span class="pill" data-i18n="start.step2">2. RUN &amp; ACCESS PANEL</span>
+              <button type="button" class="btn sm copy-block" data-copy-target="code-run" data-i18n="term.copy">Copy</button>
+            </div>
+            <div class="terminal-body">
+              <pre id="code-run"><span class="cmd-comment"># Start Node and Control in separate terminals</span>
+exposure node --config ./node.yaml
+exposure control --config ./control.yaml
+
+<span class="cmd-comment"># Validate a declarative Topology YAML</span>
+exposure validate-topology --file examples/topology.yaml
+
+<span class="cmd-comment"># Open Web Admin Panel</span>
+http://127.0.0.1:8090</pre>
+            </div>
+          </div>
+        </div>
+
+        <div class="cards-3">
+          <a class="crate-card" href="https://github.com/ProjectRalyn/Exposure/tree/main/crates/exposure-core" target="_blank" rel="noopener noreferrer">
+            <div class="crate-name">crates/exposure-core</div>
+            <div class="crate-desc" data-i18n="crate.core">Config schemas, ML-DSA-65/HMAC/PoW crypto, wire frames, routing helpers, segmented storage, and embedded web assets.</div>
+          </a>
+          <a class="crate-card" href="https://github.com/ProjectRalyn/Exposure/tree/main/crates/exposure-link" target="_blank" rel="noopener noreferrer">
+            <div class="crate-name">crates/exposure-link</div>
+            <div class="crate-desc" data-i18n="crate.link">Hybrid ML-KEM-768 + Noise XXpsk0, multi-transport links, Yamux multiplexing, HelloFrame handshake, QoS &amp; offload.</div>
+          </a>
+          <a class="crate-card" href="https://github.com/ProjectRalyn/Exposure/tree/main/crates/exposure-node" target="_blank" rel="noopener noreferrer">
+            <div class="crate-name">crates/exposure-node</div>
+            <div class="crate-desc" data-i18n="crate.node">Ingress (H1/H2/H3/L4), Relay, Egress, Maintainer, OWASP CRS WAF, EvilPot, EdgeCache, and Entry Guard.</div>
+          </a>
+          <a class="crate-card" href="https://github.com/ProjectRalyn/Exposure/tree/main/crates/exposure-control" target="_blank" rel="noopener noreferrer">
+            <div class="crate-name">crates/exposure-control</div>
+            <div class="crate-desc" data-i18n="crate.control">Control plane runtime, Topology compiler, SQLite persistence, signed bundle distribution, and Axum API.</div>
+          </a>
+          <a class="crate-card" href="https://github.com/ProjectRalyn/Exposure/tree/main/crates/exposure-cli" target="_blank" rel="noopener noreferrer">
+            <div class="crate-name">crates/exposure-cli</div>
+            <div class="crate-desc" data-i18n="crate.cli">Unified exposure CLI (init-node, init-control, node, control, keygen, validate-topology) and E2E tests.</div>
+          </a>
+          <a class="crate-card" href="https://github.com/ProjectRalyn/Exposure/tree/main/web" target="_blank" rel="noopener noreferrer">
+            <div class="crate-name">web/</div>
+            <div class="crate-desc" data-i18n="crate.web">Vanilla HTML/CSS/JS frontend for the Control Admin Panel, /cdn-cgi/ PoW Challenge, and interception pages.</div>
+          </a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="container footer-inner">
+      <div class="brand-lockup">
+        <img src="./assets/logo-mark.svg" alt="" class="brand-logo" />
+        <span class="mono">EXPOSURE</span>
+        <span>· MIT License</span>
+      </div>
+      <div class="footer-links">
+        <a href="https://github.com/ProjectRalyn/Exposure" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a href="https://github.com/ProjectRalyn/Exposure/blob/main/DESIGN.md" target="_blank" rel="noopener noreferrer">DESIGN.md</a>
+        <a href="https://github.com/ProjectRalyn/Exposure/blob/main/README.zh-CN.md" target="_blank" rel="noopener noreferrer">简体中文 README</a>
+        <a href="https://github.com/ProjectRalyn/Exposure/blob/main/CONTRIBUTING.md" target="_blank" rel="noopener noreferrer">Contributing</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="./app.js"></script>
+</body>
+</html>

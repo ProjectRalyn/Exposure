@@ -1,0 +1,128 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 540" width="1100" height="540" role="img" aria-label="Exposure System Architecture">
+  <defs>
+    <linearGradient id="arch-bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#12171e" />
+      <stop offset="100%" stop-color="#1b232e" />
+    </linearGradient>
+    <linearGradient id="cyan-stroke" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#0284c7" />
+      <stop offset="100%" stop-color="#38bdf8" />
+    </linearGradient>
+    <marker id="arrow-cyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 8 5 L 0 9 z" fill="#38bdf8" />
+    </marker>
+    <marker id="arrow-slate" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 8 5 L 0 9 z" fill="#94a3b8" />
+    </marker>
+    <marker id="arrow-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 8 5 L 0 9 z" fill="#f59e0b" />
+    </marker>
+  </defs>
+
+  <rect width="1100" height="540" rx="18" fill="url(#arch-bg)" />
+
+  <!-- Subtle grid dots -->
+  <g fill="#334155" opacity="0.28">
+    <circle cx="40" cy="40" r="1.5" /><circle cx="1060" cy="40" r="1.5" />
+    <circle cx="40" cy="500" r="1.5" /><circle cx="1060" cy="500" r="1.5" />
+  </g>
+
+  <!-- Title -->
+  <text x="36" y="42" fill="#f8fafc" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="18" font-weight="700">Exposure System Architecture</text>
+  <text x="36" y="64" fill="#94a3b8" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="12">Zero-Trust Post-Quantum Mesh  •  Composable Node Roles  •  Centralized Control Plane</text>
+
+  <!-- Legend -->
+  <g transform="translate(650, 32)" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" fill="#cbd5e1">
+    <line x1="0" y1="8" x2="22" y2="8" stroke="#38bdf8" stroke-width="2.5" />
+    <text x="28" y="12">Data Plane (Service)</text>
+    <line x1="155" y1="8" x2="177" y2="8" stroke="#94a3b8" stroke-width="2" stroke-dasharray="4 3" />
+    <text x="183" y="12">Control / SpecialFrame</text>
+    <line x1="320" y1="8" x2="342" y2="8" stroke="#f59e0b" stroke-width="2" stroke-dasharray="2 3" />
+    <text x="348" y="12">ACME / Telemetry</text>
+  </g>
+
+  <!-- Control Plane Box -->
+  <g transform="translate(360, 86)">
+    <rect width="380" height="96" rx="12" fill="#1e293b" stroke="#38bdf8" stroke-width="1.6" />
+    <rect x="0" y="0" width="380" height="28" rx="12" fill="#0f172a" />
+    <rect x="0" y="16" width="380" height="12" fill="#0f172a" />
+    <text x="190" y="19" text-anchor="middle" fill="#38bdf8" font-family="Inter, sans-serif" font-size="12" font-weight="700" letter-spacing="0.6">CONTROL PLANE</text>
+    <text x="190" y="50" text-anchor="middle" fill="#f8fafc" font-family="Inter, sans-serif" font-size="13" font-weight="600">Topology Compiler  •  ML-DSA-65 Bundle Signing</text>
+    <text x="190" y="72" text-anchor="middle" fill="#94a3b8" font-family="Inter, sans-serif" font-size="11.5">SQLite Versioning &amp; Rollback  •  Axum API &amp; Web Admin UI</text>
+  </g>
+
+  <!-- Data Plane Group Border -->
+  <rect x="36" y="218" width="1028" height="176" rx="14" fill="#0f172a" fill-opacity="0.45" stroke="#334155" stroke-width="1.2" stroke-dasharray="6 4" />
+  <text x="54" y="238" fill="#64748b" font-family="Inter, sans-serif" font-size="11" font-weight="600" letter-spacing="0.8">DATA PLANE  (ML-KEM-768 + Noise XXpsk0 + Yamux  •  TCP / TLS / H2 / WS / QUIC / Unix)</text>
+
+  <!-- Client -->
+  <g transform="translate(54, 266)">
+    <rect width="128" height="96" rx="10" fill="#16202e" stroke="#475569" stroke-width="1.4" />
+    <text x="64" y="34" text-anchor="middle" fill="#f8fafc" font-family="Inter, sans-serif" font-size="14" font-weight="700">Client</text>
+    <text x="64" y="56" text-anchor="middle" fill="#94a3b8" font-family="Inter, sans-serif" font-size="11">HTTP/1.1, H2, H3</text>
+    <text x="64" y="74" text-anchor="middle" fill="#94a3b8" font-family="Inter, sans-serif" font-size="11">WS, L4 TCP/SNI</text>
+  </g>
+
+  <!-- Ingress Node -->
+  <g transform="translate(238, 256)">
+    <rect width="196" height="116" rx="12" fill="#1e293b" stroke="#0ea5e9" stroke-width="1.8" />
+    <text x="98" y="26" text-anchor="middle" fill="#38bdf8" font-family="Inter, sans-serif" font-size="14" font-weight="700">Ingress Node</text>
+    <line x1="16" y1="36" x2="180" y2="36" stroke="#334155" stroke-width="1" />
+    <text x="98" y="55" text-anchor="middle" fill="#e2e8f0" font-family="Inter, sans-serif" font-size="11.5">TLS / QUIC &amp; AutoBan</text>
+    <text x="98" y="73" text-anchor="middle" fill="#e2e8f0" font-family="Inter, sans-serif" font-size="11.5">Entry Guard &amp; GeoBlock</text>
+    <text x="98" y="91" text-anchor="middle" fill="#e2e8f0" font-family="Inter, sans-serif" font-size="11.5">OWASP WAF / EvilPot / Cache</text>
+  </g>
+
+  <!-- Relay Node -->
+  <g transform="translate(496, 256)">
+    <rect width="172" height="116" rx="12" fill="#1e293b" stroke="#526378" stroke-width="1.6" />
+    <text x="86" y="26" text-anchor="middle" fill="#f8fafc" font-family="Inter, sans-serif" font-size="14" font-weight="700">Relay Node</text>
+    <line x1="16" y1="36" x2="156" y2="36" stroke="#334155" stroke-width="1" />
+    <text x="86" y="55" text-anchor="middle" fill="#cbd5e1" font-family="Inter, sans-serif" font-size="11.5">Multi-Hop Forwarding</text>
+    <text x="86" y="73" text-anchor="middle" fill="#cbd5e1" font-family="Inter, sans-serif" font-size="11.5">TTL &amp; Loop Prevention</text>
+    <text x="86" y="91" text-anchor="middle" fill="#cbd5e1" font-family="Inter, sans-serif" font-size="11.5">QoS &amp; Congestion Offload</text>
+  </g>
+
+  <!-- Egress Node -->
+  <g transform="translate(730, 256)">
+    <rect width="176" height="116" rx="12" fill="#1e293b" stroke="#0ea5e9" stroke-width="1.8" />
+    <text x="88" y="26" text-anchor="middle" fill="#38bdf8" font-family="Inter, sans-serif" font-size="14" font-weight="700">Egress Node</text>
+    <line x1="16" y1="36" x2="160" y2="36" stroke="#334155" stroke-width="1" />
+    <text x="88" y="55" text-anchor="middle" fill="#e2e8f0" font-family="Inter, sans-serif" font-size="11.5">allow_from Origin ACL</text>
+    <text x="88" y="73" text-anchor="middle" fill="#e2e8f0" font-family="Inter, sans-serif" font-size="11.5">HTTP/1.1, h2/h2c, WS</text>
+    <text x="88" y="91" text-anchor="middle" fill="#e2e8f0" font-family="Inter, sans-serif" font-size="11.5">L4 TCP / PROXYv2 &amp; Health</text>
+  </g>
+
+  <!-- Local Backend -->
+  <g transform="translate(946, 266)">
+    <rect width="102" height="96" rx="10" fill="#16202e" stroke="#475569" stroke-width="1.4" />
+    <text x="51" y="38" text-anchor="middle" fill="#f8fafc" font-family="Inter, sans-serif" font-size="13" font-weight="700">Backend</text>
+    <text x="51" y="58" text-anchor="middle" fill="#94a3b8" font-family="Inter, sans-serif" font-size="11">NAT / Private</text>
+    <text x="51" y="74" text-anchor="middle" fill="#94a3b8" font-family="Inter, sans-serif" font-size="11">Services</text>
+  </g>
+
+  <!-- Maintainer Node -->
+  <g transform="translate(360, 422)">
+    <rect width="380" height="88" rx="12" fill="#1e293b" stroke="#f59e0b" stroke-width="1.5" />
+    <text x="190" y="26" text-anchor="middle" fill="#fbbf24" font-family="Inter, sans-serif" font-size="14" font-weight="700">Maintainer Node</text>
+    <text x="190" y="48" text-anchor="middle" fill="#e2e8f0" font-family="Inter, sans-serif" font-size="11.5">ACME DNS-01 Certs (Cloudflare / Aliyun / Webhook / Exec)</text>
+    <text x="190" y="68" text-anchor="middle" fill="#94a3b8" font-family="Inter, sans-serif" font-size="11.5">Signed Cert Push  •  Telemetry &amp; Fingerprint Aggregation</text>
+  </g>
+
+  <!-- Data Plane Arrows -->
+  <line x1="182" y1="314" x2="232" y2="314" stroke="#38bdf8" stroke-width="2.4" marker-end="url(#arrow-cyan)" />
+  <line x1="434" y1="314" x2="490" y2="314" stroke="#38bdf8" stroke-width="2.4" marker-end="url(#arrow-cyan)" />
+  <line x1="724" y1="314" x2="674" y2="314" stroke="#38bdf8" stroke-width="2.4" marker-end="url(#arrow-cyan)" />
+  <text x="699" y="302" text-anchor="middle" fill="#7dd3fc" font-family="Inter, sans-serif" font-size="10">Tunnel</text>
+  <line x1="906" y1="314" x2="940" y2="314" stroke="#38bdf8" stroke-width="2.4" marker-end="url(#arrow-cyan)" />
+
+  <!-- Control to Nodes Arrows -->
+  <path d="M 420 182 L 336 250" fill="none" stroke="#94a3b8" stroke-width="1.8" stroke-dasharray="4 3" marker-end="url(#arrow-slate)" />
+  <path d="M 550 182 L 582 250" fill="none" stroke="#94a3b8" stroke-width="1.8" stroke-dasharray="4 3" marker-end="url(#arrow-slate)" />
+  <path d="M 680 182 L 818 250" fill="none" stroke="#94a3b8" stroke-width="1.8" stroke-dasharray="4 3" marker-end="url(#arrow-slate)" />
+
+  <!-- Maintainer Arrows -->
+  <path d="M 420 422 L 336 378" fill="none" stroke="#f59e0b" stroke-width="1.8" stroke-dasharray="2 3" marker-end="url(#arrow-amber)" />
+  <path d="M 550 378 L 550 416" fill="none" stroke="#f59e0b" stroke-width="1.8" stroke-dasharray="2 3" marker-end="url(#arrow-amber)" />
+  <path d="M 680 422 L 818 378" fill="none" stroke="#f59e0b" stroke-width="1.8" stroke-dasharray="2 3" marker-start="url(#arrow-amber)" />
+</svg>
