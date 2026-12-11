@@ -77,6 +77,16 @@ Exposure uses two long-lived branches:
 > [!NOTE]
 > Direct PRs to `main` (other than `dev` → `main` release PRs) are automatically closed by CI.
 
+> [!TIP]
+> **Maintainers:** after merging a `dev` → `main` release PR, back-merge `main` into `dev`. The merge commit lives only on `main`, so without this step GitHub reports `dev` as “N commits behind” even though the file contents are identical:
+>
+> ```bash
+> git checkout dev
+> git pull --ff-only
+> git merge <remote>/main
+> git push
+> ```
+
 ### Submitting a Pull Request
 
 1. **Fork** the repository on GitHub and clone your fork locally:
