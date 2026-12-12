@@ -109,6 +109,8 @@ cargo build --release --bin exposure
 
 浏览器打开 `http://127.0.0.1:8090` 即可访问 Control Web 管理面板。
 
+如果 Control 面板位于反向代理之后，请在 Control YAML 中配置 `panel_public_origin: https://control.example.com`；若需要使用代理提供的真实客户端地址，另设置 `trusted_proxy_ips: [127.0.0.1]`（替换为实际直连代理 IP），并确保代理覆盖而非追加 X-Forwarded-* 头。未受信的转发头将被忽略。浏览器 Cookie 变更请求须同源；CLI 可继续使用 Bearer token。
+
 ### 4. 校验拓扑文件
 
 ```bash

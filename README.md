@@ -109,6 +109,8 @@ Binary output: `target/release/exposure`.
 
 Open `http://127.0.0.1:8090` to access the Control Web Admin Panel.
 
+When Control is behind a reverse proxy, set `panel_public_origin: https://control.example.com` in Control YAML. To use proxy-provided client addresses, also set `trusted_proxy_ips: [127.0.0.1]` (replace with the actual direct proxy IP). The trusted proxy must replace rather than append X-Forwarded-* headers. Untrusted forwarded headers are ignored. Browser cookie-authenticated mutations require same-origin requests; CLI Bearer authentication remains supported.
+
 ### 4. Validate a Topology File
 
 ```bash

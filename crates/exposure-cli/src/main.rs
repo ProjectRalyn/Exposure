@@ -297,6 +297,8 @@ async fn main() -> Result<()> {
                 control_id: id.clone(),
                 role: ControlRole::Active,
                 panel_listen_addr: panel,
+                panel_public_origin: None,
+                trusted_proxy_ips: vec![],
                 tls: None,
                 sqlite_path: sqlite,
                 signing_secret_key: sign_kp.secret_key_b64(),

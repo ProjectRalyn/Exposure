@@ -1161,5 +1161,11 @@
   "YAML Source": "YAML 源码",
   "Yes": "是",
   "You can also configure inline or per-URL rules directly inside any Service.": "你也可以在任意服务内直接配置内联策略或按 URL 路径覆写规则。",
-  "You have unsaved topology draft changes. Proceeding will reload from the server and discard those draft changes. Continue?": "当前有未保存的拓扑草稿修改，继续操作将从服务端重载配置并丢弃这些未发布修改，是否继续？"
+  "You have unsaved topology draft changes. Proceeding will reload from the server and discard those draft changes. Continue?": "当前有未保存的拓扑草稿修改，继续操作将从服务端重载配置并丢弃这些未发布修改，是否继续？",
+  "Saving or deploying…": "正在保存或发布…",
+  "Draft saved, deployment pending": "草稿已保存，等待发布",
+  "Deployment incomplete": "发布未全部完成",
+  "Deployment status unknown": "发布状态未知",
+  "Secure random generation unavailable": "安全随机数生成不可用",
+  "Honor upstream freshness headers; private, no-store, no-cache and Set-Cookie are always excluded": "遵循上游缓存新鲜度；private、no-store、no-cache 与 Set-Cookie 始终不缓存"
 }

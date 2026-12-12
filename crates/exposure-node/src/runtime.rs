@@ -2139,95 +2139,100 @@ impl NodeRuntime {
         })
     }
 
+    async fn rollback_snapshot(&self) -> NodeConfig {
+        let mut cfg = self.config.read().await.clone();
+        cfg.ingress.clearance_secret = self.ingress.effective_clearance_secret().await;
+        cfg.logger.hmac_key = self.logger.effective_hmac_key().await;
+        cfg
+    }
+
     /// Apply a Control-signed config with an automatic 25s link-isolation rollback watchdog.
     pub async fn apply_signed_config_with_watchdog(
         self: &Arc<Self>,
         bundle: SignedConfigBundle,
     ) -> Result<()> {
-        let prev_cfg = self.config.read().await.clone();
+        // Capture the actual predecessor under the same lock used to apply the bundle.
+        let lock = self.config_reload_lock.lock().await;
+        let prev_cfg = self.rollback_snapshot().await;
         let had_peers = !prev_cfg.peers.is_empty();
         let applied_seq = bundle.sequence;
-
-        self.apply_signed_config(bundle).await?;
-
-        let expects_persistent_tunnel = self
-            .config
-            .read()
-            .await
-            .peers
-            .iter()
+        self.apply_signed_config_locked(bundle).await?;
+        let expects_persistent_tunnel = self.config.read().await.peers.iter()
             .any(|p| p.mode == exposure_core::config::LinkMode::Tunnel);
+        drop(lock);
 
         if had_peers && expects_persistent_tunnel {
             let rt = Arc::clone(self);
             tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_secs(25)).await;
-                let cur_seq = rt.config.read().await.config_sequence;
-                if cur_seq != applied_seq {
-                    return;
-                }
-                if !rt.link_manager.has_any_connected_session() {
-                    error!(
-                        node = %rt.node_tag(),
-                        seq = applied_seq,
-                        "node isolated from all peers 25s after config reload; auto-rolling back to previous valid config"
-                    );
-                    if let Err(e) = rt.restore_previous_config(prev_cfg, applied_seq).await {
-                        error!(node = %rt.node_tag(), error = %e, "auto-rollback failed");
-                    }
-                }
+                rt.rollback_if_still_isolated(prev_cfg, applied_seq).await;
             });
         }
         Ok(())
     }
 
-    async fn restore_previous_config(&self, mut prev_cfg: NodeConfig, keep_seq: u64) -> Result<()> {
+    async fn rollback_if_still_isolated(&self, prev_cfg: NodeConfig, applied_seq: u64) {
+        // The sequence and connectivity checks must occur AFTER acquiring the reload lock.
         let _lock = self.config_reload_lock.lock().await;
-        prev_cfg.config_sequence = keep_seq;
-        self.reload_tls_files(&prev_cfg.ingress.tls_certs).await?;
-        self.persist_config_yaml(&prev_cfg).await?;
-        let trusted_ctrl = collect_trusted_control_keys(&prev_cfg);
-        if !trusted_ctrl.is_empty() {
-            self.link_manager
-                .set_trusted_control_pubkeys(trusted_ctrl)
-                .await;
-        }
-        if let Err(e) = self
-            .link_manager
-            .reconcile_listener(prev_cfg.link_listener.as_ref())
-            .await
+        if self.config.read().await.config_sequence != applied_seq
+            || self.link_manager.has_any_connected_session()
         {
-            warn!(node = %self.node_tag(), error = %e, "failed to restore link_listener during rollback");
+            return;
         }
-        self.link_manager
-            .update_peers(prev_cfg.peers.clone(), prev_cfg.probe.clone())
-            .await;
-        self.forwarder
-            .update_config(prev_cfg.roles.clone(), prev_cfg.relay.clone())
-            .await;
-        self.egress
-            .update_config(prev_cfg.egress.clone(), prev_cfg.trusted_origins.clone())
-            .await;
-        self.ingress.update_default_ttl(prev_cfg.default_ttl);
-        self.ingress
-            .update_config(
-                prev_cfg.ingress.clone(),
-                prev_cfg.roles.ingress && !prev_cfg.roles.maintainer,
-            )
-            .await?;
-        self.logger.update_config(prev_cfg.logger.clone()).await?;
-        self.reconcile_maintainer(&prev_cfg).await?;
-        if prev_cfg.roles.egress && !self.egress_hc_started.swap(true, Ordering::AcqRel) {
-            self.egress.spawn_local_health_checks();
+        let current = self.rollback_snapshot().await;
+        let mut previous = prev_cfg;
+        // Preserve the anti-replay high-water mark even though the content is rolled back.
+        previous.config_sequence = applied_seq;
+        let result = self.reconfigure_components(&previous, true).await;
+        let result = match result {
+            Ok(()) => self.persist_config_yaml(&previous).await,
+            Err(e) => Err(e),
+        };
+        match result {
+            Ok(()) => {
+                *self.config.write().await = previous;
+                let msg = "auto-rolled back: node isolated from all peers after config push".to_string();
+                self.logger.emit_alert("error", msg.clone()).await;
+                *self.last_reload_status.write().await = (false, Some(msg));
+            }
+            Err(e) => {
+                let msg = match self.reconfigure_components(&current, true).await {
+                    Ok(()) => format!("auto-rollback failed, current runtime restored: {e}"),
+                    Err(restore) => format!("auto-rollback failed: {e}; current runtime restoration incomplete: {restore}"),
+                };
+                error!(node = %self.node_tag(), error = %e, "auto-rollback failed");
+                self.logger.emit_alert("error", msg.clone()).await;
+                *self.last_reload_status.write().await = (false, Some(msg));
+            }
         }
-        if prev_cfg.roles.ingress && !self.geoip_updater_started.swap(true, Ordering::AcqRel) {
-            Arc::clone(self.ingress.geoip()).spawn_updater();
+    }
+
+    /// Reconcile all live components. On rollback, attempt every step even if one restoration
+    /// fails; a partial restoration is reported explicitly rather than acknowledged as success.
+    async fn reconfigure_components(&self, cfg: &NodeConfig, rollback: bool) -> Result<()> {
+        let mut errors = Vec::new();
+        macro_rules! step {
+            ($operation:expr) => {
+                if let Err(e) = $operation {
+                    if !rollback { return Err(e); }
+                    errors.push(e.to_string());
+                }
+            };
         }
-        *self.config.write().await = prev_cfg;
-        let msg = "auto-rolled back: node isolated from all peers after config push".to_string();
-        self.logger.emit_alert("error", msg.clone()).await;
-        *self.last_reload_status.write().await = (false, Some(msg));
-        Ok(())
+        step!(self.reload_tls_files(&cfg.ingress.tls_certs).await);
+        step!(self.logger.update_config(cfg.logger.clone()).await);
+        step!(self.reconcile_maintainer(cfg).await);
+        self.link_manager.set_trusted_control_pubkeys(collect_trusted_control_keys(cfg)).await;
+        step!(self.link_manager.reconcile_listener(cfg.link_listener.as_ref()).await);
+        self.link_manager.update_peers(cfg.peers.clone(), cfg.probe.clone()).await;
+        self.forwarder.update_config(cfg.roles.clone(), cfg.relay.clone()).await;
+        self.egress.update_config(cfg.egress.clone(), cfg.trusted_origins.clone()).await;
+        self.ingress.update_default_ttl(cfg.default_ttl);
+        step!(self.ingress.update_config(
+            cfg.ingress.clone(), cfg.roles.ingress && !cfg.roles.maintainer
+        ).await);
+        if errors.is_empty() { Ok(()) }
+        else { Err(ExposureError::Config(errors.join("; "))) }
     }
 
     async fn reconcile_maintainer(&self, cfg: &NodeConfig) -> Result<()> {
@@ -2251,7 +2256,11 @@ impl NodeRuntime {
     /// Serialized, validated hot-reload: validates all fallible operations before mutating runtime state.
     pub async fn apply_signed_config(&self, bundle: SignedConfigBundle) -> Result<()> {
         let _lock = self.config_reload_lock.lock().await;
+        self.apply_signed_config_locked(bundle).await
+    }
 
+    async fn apply_signed_config_locked(&self, bundle: SignedConfigBundle) -> Result<()> {
+        let previous = self.rollback_snapshot().await;
         let (control_pk, control_link_pk, current_seq, prev_maint) = {
             let cfg = self.config.read().await;
             (
@@ -2332,67 +2341,22 @@ impl NodeRuntime {
             new_cfg.identity_secret_key = self.keypair.secret_key_b64();
         }
 
-        let (prev_tls_certs, prev_link_listener) = {
-            let cur = self.config.read().await;
-            (cur.ingress.tls_certs.clone(), cur.link_listener.clone())
+        // Commit the top-level snapshot only after live components and disk agree.
+        // Errors from any stage restore the previous runtime configuration. Atomic file
+        // persistence never replaces the old file when it returns an error.
+        let apply = match self.reconfigure_components(&new_cfg, false).await {
+            Ok(()) => self.persist_config_yaml(&new_cfg).await,
+            Err(e) => Err(e),
         };
-
-        // Pre-validate TLS cert files before mutating live components; rollback on any
-        // subsequent fallible update failure, and persist YAML only after all updates succeed.
-        self.reload_tls_files(&new_cfg.ingress.tls_certs).await?;
-
-        // Update logger & maintainer (fallible) before mutating forwarding planes
-        if let Err(e) = self.logger.update_config(new_cfg.logger.clone()).await {
-            let _ = self.reload_tls_files(&prev_tls_certs).await;
-            return Err(e);
+        if let Err(e) = apply {
+            let message = match self.reconfigure_components(&previous, true).await {
+                Ok(()) => format!("configuration apply failed; previous runtime restored: {e}"),
+                Err(restore) => format!("configuration apply failed: {e}; runtime rollback incomplete: {restore}"),
+            };
+            *self.last_reload_status.write().await = (false, Some(message.clone()));
+            self.logger.emit_alert("error", message.clone()).await;
+            return Err(ExposureError::Config(message));
         }
-        if let Err(e) = self.reconcile_maintainer(&new_cfg).await {
-            let _ = self.reload_tls_files(&prev_tls_certs).await;
-            return Err(e);
-        }
-
-        let trusted_ctrl = collect_trusted_control_keys(&new_cfg);
-        if !trusted_ctrl.is_empty() {
-            self.link_manager
-                .set_trusted_control_pubkeys(trusted_ctrl)
-                .await;
-        }
-        if let Err(e) = self
-            .link_manager
-            .reconcile_listener(new_cfg.link_listener.as_ref())
-            .await
-        {
-            let _ = self.reload_tls_files(&prev_tls_certs).await;
-            let _ = self
-                .link_manager
-                .reconcile_listener(prev_link_listener.as_ref())
-                .await;
-            return Err(e);
-        }
-        self.link_manager
-            .update_peers(new_cfg.peers.clone(), new_cfg.probe.clone())
-            .await;
-        self.forwarder
-            .update_config(new_cfg.roles.clone(), new_cfg.relay.clone())
-            .await;
-        self.egress
-            .update_config(new_cfg.egress.clone(), new_cfg.trusted_origins.clone())
-            .await;
-        self.ingress.update_default_ttl(new_cfg.default_ttl);
-        if let Err(e) = self
-            .ingress
-            .update_config(
-                new_cfg.ingress.clone(),
-                new_cfg.roles.ingress && !new_cfg.roles.maintainer,
-            )
-            .await
-        {
-            let _ = self.reload_tls_files(&prev_tls_certs).await;
-            return Err(e);
-        }
-
-        // Persist YAML only after all fallible live component updates have succeeded.
-        self.persist_config_yaml(&new_cfg).await?;
 
         if new_cfg.roles.egress && !self.egress_hc_started.swap(true, Ordering::AcqRel) {
             self.egress.spawn_local_health_checks();
@@ -2800,5 +2764,105 @@ impl NodeRuntime {
             maint.stop_background_tasks();
             let _ = maint.flush_segments().await;
         }
+    }
+}
+
+#[cfg(test)]
+mod audit_reload_tests {
+    use exposure_core::crypto::generate_random_secret_hex;
+    use super::*;
+
+    fn bundle(control: &NodeKeyPair, config: NodeConfig, sequence: u64) -> SignedConfigBundle {
+        let now = Utc::now().timestamp();
+        let mut bundle = SignedConfigBundle {
+            purpose: ConfigBundlePurpose::Apply,
+            node_tag: config.node_tag.clone(),
+            sequence,
+            min_sequence: 0,
+            config_revision: format!("audit-{sequence}"),
+            issued_at: now,
+            expires_at: now + 60,
+            config,
+            signature: String::new(),
+        };
+        bundle.signature = control.sign_b64(&bundle.canonical_bytes().unwrap());
+        bundle
+    }
+
+    async fn fixture() -> (Arc<NodeRuntime>, NodeKeyPair, PathBuf, SocketAddr) {
+        let control = NodeKeyPair::generate();
+        let key = NodeKeyPair::generate();
+        let dir = std::env::temp_dir().join(format!("exposure-audit-reload-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config: NodeConfig = serde_json::from_value(serde_json::json!({
+            "node_tag": "audit-ingress",
+            "identity_secret_key": key.secret_key_b64(),
+            "control_public_key": control.public_key_b64(),
+            "control_link_public_key": control.public_key_b64(),
+            "roles": { "ingress": true },
+            "logger": { "hmac_key": generate_random_secret_hex(32), "segment": { "dir": dir.join("logs") } },
+            "ingress": {
+                "server_header": "old-config",
+                "listeners": [{"listen_addr":"127.0.0.1:0"}]
+            }
+        })).unwrap();
+        let path = dir.join("config.yaml");
+        write_secret_file_atomic(&path, serde_yaml::to_string(&config).unwrap().as_bytes()).unwrap();
+        let rt = NodeRuntime::new(config, Some(path), None).await.unwrap();
+        let (_, addresses) = rt.start().await.unwrap();
+        (rt, control, dir, addresses[0])
+    }
+
+    async fn response_server(addr: SocketAddr) -> String {
+        let resp = reqwest::Client::builder().no_proxy().build().unwrap()
+            .get(format!("http://{addr}/")).header("host", "test.invalid")
+            .send().await.unwrap();
+        resp.headers().get("server").unwrap().to_str().unwrap().to_string()
+    }
+
+    #[tokio::test]
+    async fn listener_conflict_is_rejected_and_old_listener_survives() {
+        let (rt, control, dir, original_addr) = fixture().await;
+        let occupied = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut candidate = rt.config_snapshot().await;
+        candidate.ingress.listeners[0].listen_addr = occupied.local_addr().unwrap().to_string();
+        candidate.ingress.server_header = "new-config".into();
+        assert!(rt.apply_signed_config(bundle(&control, candidate, 1)).await.is_err());
+        assert_eq!(rt.config_snapshot().await.config_sequence, 0);
+        assert_eq!(response_server(original_addr).await, "old-config");
+        rt.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn persistence_failure_restores_live_behavior_and_sequence() {
+        let (rt, control, dir, addr) = fixture().await;
+        let path = dir.join("config.yaml");
+        std::fs::rename(&path, dir.join("old.yaml")).unwrap();
+        std::fs::create_dir(&path).unwrap(); // atomic file rename to a directory fails deterministically
+        let mut candidate = rt.config_snapshot().await;
+        candidate.ingress.server_header = "new-config".into();
+        assert!(rt.apply_signed_config(bundle(&control, candidate, 1)).await.is_err());
+        assert_eq!(rt.config_snapshot().await.config_sequence, 0);
+        assert_eq!(response_server(addr).await, "old-config");
+        rt.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn stale_watchdog_does_not_rollback_newer_revision() {
+        let (rt, control, dir, addr) = fixture().await;
+        let previous = rt.config_snapshot().await;
+        let mut candidate = previous.clone();
+        candidate.ingress.server_header = "revision-one".into();
+        rt.apply_signed_config(bundle(&control, candidate, 1)).await.unwrap();
+        let mut candidate = rt.config_snapshot().await;
+        candidate.ingress.server_header = "revision-two".into();
+        rt.apply_signed_config(bundle(&control, candidate, 2)).await.unwrap();
+        rt.rollback_if_still_isolated(previous, 1).await;
+        assert_eq!(rt.config_snapshot().await.config_sequence, 2);
+        assert_eq!(response_server(addr).await, "revision-two");
+        rt.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

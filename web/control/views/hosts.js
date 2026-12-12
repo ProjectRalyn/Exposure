@@ -928,7 +928,8 @@ export function createHostsView({ api, store, navigate }) {
     el("hd-ig-certdir")?.addEventListener("input", (ev) => { store.mutate((s) => { s.nodes[tag].ingress.cert_store_dir = ev.target.value.trim() || null; }, false); });
     el("hd-ig-secret")?.addEventListener("input", (ev) => { store.mutate((s) => { s.nodes[tag].ingress.clearance_secret = ev.target.value.trim(); }, false); });
     el("hd-gen-secret")?.addEventListener("click", () => {
-      const secret = generateRandomSecretHex(32);
+      let secret;
+      try { secret = generateRandomSecretHex(32); } catch (err) { showToast(err.message, true); return; }
       store.mutate((s) => { s.nodes[tag].ingress.clearance_secret = secret; });
       if (el("hd-ig-secret")) el("hd-ig-secret").value = secret;
     });

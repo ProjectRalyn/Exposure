@@ -168,6 +168,11 @@ impl ControlClient {
         self.link_manager.keypair().public_key_b64()
     }
 
+    /// Serialize topology writers and release operations with discovery/onboarding edits.
+    pub async fn lock_topology_edits(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.topology_edit_lock.lock().await
+    }
+
     pub fn db(&self) -> &Arc<ControlDb> {
         &self.db
     }
@@ -254,6 +259,7 @@ impl ControlClient {
     /// Sync the latest OWASP Core Rule Set from `coreruleset.org` / GitHub and persist to SQLite.
     pub async fn sync_owasp_crs(&self, actor: &str) -> Result<CrsRulesetSnapshot> {
         let snap = crate::crs_sync::sync_owasp_crs_from_github().await?;
+        let _guard = self.lock_topology_edits().await;
         self.db.set_kv_json(KV_CRS_RULESET, &snap).await?;
         *self.cached_crs.write().await = Some(Arc::new(snap.clone()));
         self.db
@@ -1090,37 +1096,40 @@ impl ControlClient {
             .await?;
 
         let mut futs = FuturesUnordered::new();
+        let topology = Arc::new(topo.clone());
+        let concurrency = Arc::new(Semaphore::new(16));
         for (tag, cfg) in compiled {
             let client = Arc::clone(self);
-            let topo_c = topo.clone();
+            let topo_c = Arc::clone(&topology);
+            let semaphore = Arc::clone(&concurrency);
             let rev = rel.revision.clone();
             let seq = rel.release_seq;
             let actor_s = actor.to_string();
-            futs.push(tokio::spawn(async move {
-                let res = client
-                    .send_config_push_with_seq(&actor_s, &topo_c, &tag, cfg, seq, Some(&rev))
-                    .await;
-                (tag, res)
-            }));
+            let task_tag = tag.clone();
+            let handle = tokio::spawn(async move {
+                let _permit = semaphore.acquire_owned().await.map_err(|e| ExposureError::Config(e.to_string()))?;
+                client.send_config_push_with_seq(&actor_s, &topo_c, &task_tag, cfg, seq, Some(&rev)).await
+            });
+            // Keep the tag outside the task so JoinError cannot silently disappear.
+            futs.push(async move { (tag, handle.await) });
         }
 
         let mut results = Vec::new();
-        while let Some(joined) = futs.next().await {
-            if let Ok((tag, res)) = joined {
-                match res {
-                    Ok(()) => results.push(serde_json::json!({
-                        "node_tag": tag,
-                        "ok": true,
-                        "sequence": rel.release_seq,
-                        "revision": rel.revision,
-                    })),
-                    Err(e) => results.push(serde_json::json!({
-                        "node_tag": tag,
-                        "ok": false,
-                        "sequence": rel.release_seq,
-                        "revision": rel.revision,
+        while let Some((tag, joined)) = futs.next().await {
+            let result = match joined {
+                Ok(result) => result,
+                Err(e) => Err(ExposureError::Config(format!("config push task failed: {e}"))),
+            };
+            match result {
+                Ok(()) => results.push(serde_json::json!({
+                    "node_tag": tag, "ok": true, "sequence": rel.release_seq, "revision": rel.revision,
+                })),
+                Err(e) => {
+                    let _ = self.db.update_release_node_status(rel.release_seq, &tag, "failed", Some(&e.to_string())).await;
+                    results.push(serde_json::json!({
+                        "node_tag": tag, "ok": false, "sequence": rel.release_seq, "revision": rel.revision,
                         "error": e.to_string(),
-                    })),
+                    }));
                 }
             }
         }

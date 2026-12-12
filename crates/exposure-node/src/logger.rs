@@ -798,6 +798,10 @@ impl NodeLogger {
         self.dos_guard.should_log_warn(key, &prot)
     }
 
+    pub(crate) async fn effective_hmac_key(&self) -> String {
+        self.cfg.read().await.hmac_key.clone()
+    }
+
     pub async fn update_config(&self, mut new_cfg: LoggerConfig) -> Result<()> {
         if is_weak_secret(&new_cfg.hmac_key) {
             new_cfg.hmac_key = self.cfg.read().await.hmac_key.clone();

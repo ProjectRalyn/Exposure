@@ -1,3 +1,4 @@
+import { createLatestRequestGate } from "../request-generation.js";
 // Analytics & Unified Logging (Access URL Explorer, Evilpot & Bans, Visitors & Fingerprints, Alerts, Audit) Views
 import {
   formatBytes,
@@ -231,6 +232,7 @@ function writeLogGroupMode(mode) {
 }
 
 export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams }) {
+  const latestRequest = createLatestRequestGate();
   let obsHeroMetric = "requests";
   let obsNode = "all";
   let obsSvc = "all";
@@ -785,11 +787,12 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
     const qs = new URLSearchParams();
     if (obsNode !== "all") qs.set("node", obsNode);
     if (obsSvc !== "all") qs.set("service", obsSvc);
+    let requestedRange = null;
     if (typeof getTimeRangeParams === "function") {
       const r = getTimeRangeParams();
       r.applyTo(qs);
       const nowMs = Date.now();
-      obsLastRange =
+      requestedRange =
         r.mode === "custom"
           ? { fromMs: r.from_ms, toMs: r.to_ms, windowSecs: null }
           : {
@@ -800,7 +803,10 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
     } else {
       applyGlobalTimeRange(qs);
     }
-    const data = await api(`/api/telemetry${qs.toString() ? `?${qs}` : ""}`);
+    const result = await latestRequest("analytics", () => api(`/api/telemetry${qs.toString() ? `?${qs}` : ""}`));
+    if (!result.current) return null;
+    const data = result.value;
+    obsLastRange = requestedRange;
     store.updateLiveData({ telemetry: data });
     updateAnalytics("live");
     return data;
@@ -2080,45 +2086,46 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
       const off = Math.max(0, Number(logFilters.offset) || 0);
       const needed = off + lim;
       const filterKey = baseQs.toString();
-      if (!opts.paginate || !clientLogBuf || clientLogBuf.filterKey !== filterKey) {
-        clientLogBuf = {
-          filterKey,
-          rawItems: [],
-          entries: [],
-          hasMore: true,
-          nextOffset: 0,
-          firstPage: null,
-        };
-      }
-      const batchSize = Math.min(200, Math.max(lim * 3, 100));
-      let batches = 0;
-      while (clientLogBuf.hasMore && clientLogBuf.entries.length < needed + 1 && batches < 6) {
-        batches += 1;
-        const qs = new URLSearchParams(baseQs);
-        qs.set("offset", String(clientLogBuf.nextOffset));
-        qs.set("limit", String(batchSize));
-        qs.set("collapse", "1");
-        const batch = await api(`/api/logs?${qs}`);
-        const batchItems = batch?.items || [];
-        if (!clientLogBuf.firstPage) clientLogBuf.firstPage = batch;
-        clientLogBuf.rawItems.push(...batchItems);
-        clientLogBuf.nextOffset += batchItems.length;
-        clientLogBuf.hasMore = Boolean(batch?.has_more) && batchItems.length > 0;
-        clientLogBuf.entries = groupLogsByClientBurst(clientLogBuf.rawItems).entries;
-      }
+      const previous = opts.paginate && clientLogBuf?.filterKey === filterKey ? clientLogBuf : null;
+      const result = await latestRequest("logs", async () => {
+        const buf = previous
+          ? { ...previous, rawItems: [...previous.rawItems], entries: [...previous.entries] }
+          : { filterKey, rawItems: [], entries: [], hasMore: true, nextOffset: 0, firstPage: null };
+        const batchSize = Math.min(200, Math.max(lim * 3, 100));
+        let batches = 0;
+        while (buf.hasMore && buf.entries.length < needed + 1 && batches < 6) {
+          batches += 1;
+          const qs = new URLSearchParams(baseQs);
+          qs.set("offset", String(buf.nextOffset));
+          qs.set("limit", String(batchSize));
+          qs.set("collapse", "1");
+          const batch = await api(`/api/logs?${qs}`);
+          const batchItems = batch?.items || [];
+          if (!buf.firstPage) buf.firstPage = batch;
+          buf.rawItems.push(...batchItems);
+          buf.nextOffset += batchItems.length;
+          buf.hasMore = Boolean(batch?.has_more) && batchItems.length > 0;
+          buf.entries = groupLogsByClientBurst(buf.rawItems).entries;
+        }
+        return buf;
+      });
+      if (!result.current) return null;
+      clientLogBuf = result.value;
       logData = { ...(clientLogBuf.firstPage || {}), items: clientLogBuf.rawItems };
       lastLogsFetchCollapsed = true;
       if (loggingSubTab === "access") updateLogging("live");
       return logData;
     }
 
-    clientLogBuf = null;
     const qs = new URLSearchParams(baseQs);
     qs.set("offset", String(logFilters.offset || 0));
     qs.set("limit", String(logFilters.limit || 50));
     const wantCollapse = logGroupMode !== "raw";
     qs.set("collapse", wantCollapse ? "1" : "0");
-    logData = await api(`/api/logs${qs.toString() ? `?${qs}` : ""}`);
+    const result = await latestRequest("logs", () => api(`/api/logs${qs.toString() ? `?${qs}` : ""}`));
+    if (!result.current) return null;
+    clientLogBuf = null;
+    logData = result.value;
     lastLogsFetchCollapsed = wantCollapse;
     if (loggingSubTab === "access") updateLogging("live");
     return logData;
@@ -2496,7 +2503,9 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
     qs.set("offset", String(fpFilters.offset || 0));
     qs.set("limit", String(fpFilters.limit || 50));
     applyGlobalTimeRange(qs);
-    fpData = await api(`/api/fingerprints${qs.toString() ? `?${qs}` : ""}`);
+    const result = await latestRequest("visitors", () => api(`/api/fingerprints${qs.toString() ? `?${qs}` : ""}`));
+    if (!result.current) return null;
+    fpData = result.value;
     if (loggingSubTab === "visitors") updateLogging("live");
     return fpData;
   }
@@ -2817,10 +2826,12 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
     epQs.set("events_limit", String(evilpotEventPage.limit || 25));
     applyGlobalTimeRange(epQs);
 
-    const [b, ep] = await Promise.all([
+    const result = await latestRequest("bans", () => Promise.all([
       api(`/api/bans${qs.toString() ? `?${qs}` : ""}`),
       api(`/api/evilpot${epQs.toString() ? `?${epQs}` : ""}`),
-    ]);
+    ]));
+    if (!result.current) return null;
+    const [b, ep] = result.value;
     banData = b;
     evilpotData = ep;
     if (loggingSubTab === "evilpot") updateLogging("live");
@@ -2951,7 +2962,9 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
     qs.set("offset", String(alertFilters.offset || 0));
     qs.set("limit", String(alertFilters.limit || 50));
     applyGlobalTimeRange(qs);
-    alertData = await api(`/api/alerts${qs.toString() ? `?${qs}` : ""}`);
+    const result = await latestRequest("alerts", () => api(`/api/alerts${qs.toString() ? `?${qs}` : ""}`));
+    if (!result.current) return null;
+    alertData = result.value;
     if (loggingSubTab === "alerts") updateLogging("live");
     return alertData;
   }
@@ -3065,7 +3078,9 @@ export function createAnalyticsViews({ api, store, navigate, getTimeRangeParams 
     qs.set("offset", String(auditFilters.offset || 0));
     qs.set("limit", String(auditFilters.limit || 50));
     applyGlobalTimeRange(qs);
-    auditData = await api(`/api/audit${qs.toString() ? `?${qs}` : ""}`);
+    const result = await latestRequest("audit", () => api(`/api/audit${qs.toString() ? `?${qs}` : ""}`));
+    if (!result.current) return null;
+    auditData = result.value;
     if (loggingSubTab === "audit") updateLogging("live");
     return auditData;
   }

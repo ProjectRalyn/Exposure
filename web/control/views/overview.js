@@ -1,3 +1,4 @@
+import { createLatestRequestGate } from "../request-generation.js";
 // Overview NOC Dashboard View (Non-Destructive)
 import {
   formatBytes,
@@ -25,6 +26,7 @@ import {
 export function createOverviewView({ api, store, navigate, getTimeRangeParams }) {
   let alertSeverity = "all";
   let lastTimeRange = null;
+  const latestRequest = createLatestRequestGate();
 
   function mount(root = el("tab-overview")) {
     if (!root) return;
@@ -291,11 +293,12 @@ export function createOverviewView({ api, store, navigate, getTimeRangeParams })
 
   async function refresh() {
     const qs = new URLSearchParams();
+    let requestedRange = null;
     if (getTimeRangeParams) {
       const r = getTimeRangeParams();
       r.applyTo(qs);
       const nowMs = Date.now();
-      lastTimeRange =
+      requestedRange =
         r.mode === "custom"
           ? { fromMs: r.from_ms, toMs: r.to_ms, windowSecs: null }
           : {
@@ -304,7 +307,10 @@ export function createOverviewView({ api, store, navigate, getTimeRangeParams })
               windowSecs: r.window_secs,
             };
     }
-    const ov = await api(`/api/overview?${qs}`);
+    const result = await latestRequest("overview", () => api(`/api/overview?${qs}`));
+    if (!result.current) return null;
+    const ov = result.value;
+    lastTimeRange = requestedRange;
     store.updateLiveData({ overview: ov, liveNodes: ov.nodes, liveLinks: ov.links });
     if (!store.loaded && ov.spec) {
       store.setFromServer({ spec: ov.spec, live_nodes: ov.nodes, live_links: ov.links }, false);

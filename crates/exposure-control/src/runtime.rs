@@ -286,7 +286,7 @@ impl ControlRuntime {
                         }
                     }
                     accept_res = listener.accept() => {
-                        let Ok((tcp, _)) = accept_res else {
+                        let Ok((tcp, peer_addr)) = accept_res else {
                             tokio::time::sleep(Duration::from_millis(100)).await;
                             continue;
                         };
@@ -295,7 +295,7 @@ impl ControlRuntime {
                             continue;
                         };
                         let acc_opt = tls_acceptor.clone();
-                        let svc = TowerToHyperService::new(router.clone());
+                        let svc = TowerToHyperService::new(router.clone().layer(axum::Extension(peer_addr.ip())));
                         tokio::spawn(async move {
                             let _permit = permit;
                             let mut builder = AutoServerBuilder::new(TokioExecutor::new());
