@@ -936,6 +936,8 @@ async fn e2e_mesh_h2_guard_control_and_maintainer() {
         control_id: "control-1".into(),
         role: ControlRole::Active,
         panel_listen_addr: "127.0.0.1:0".into(),
+        panel_public_origin: None,
+        trusted_proxy_ips: vec![],
         tls: None,
         sqlite_path: ":memory:".into(),
         signing_secret_key: kp_ctrl_sign.secret_key_b64(),
@@ -1021,6 +1023,33 @@ async fn e2e_mesh_h2_guard_control_and_maintainer() {
     assert!(session_cookie.contains("SameSite=Strict"));
     let login_json: serde_json::Value = login_resp.json().await.unwrap();
     let bearer = login_json["token"].as_str().unwrap().to_string();
+    // Cookie-authenticated mutations must be same-origin, including port.
+    let cookie_pair = session_cookie.split(';').next().unwrap();
+    let missing_origin = http_client
+        .post(format!("http://{panel_addr}/api/auth/logout"))
+        .header("Cookie", cookie_pair)
+        .send().await.unwrap();
+    assert_eq!(missing_origin.status(), 403);
+    let cross_origin = http_client
+        .post(format!("http://{panel_addr}/api/auth/logout"))
+        .header("Cookie", cookie_pair)
+        .header("Origin", "http://127.0.0.1:1")
+        .send().await.unwrap();
+    assert_eq!(cross_origin.status(), 403);
+    let topology = http_client
+        .get(format!("http://{panel_addr}/api/topology"))
+        .bearer_auth(&bearer).send().await.unwrap();
+    assert_eq!(topology.status(), 200);
+    assert_eq!(topology.headers().get("cache-control").unwrap(), "no-store");
+    let topology: serde_json::Value = topology.json().await.unwrap();
+    assert!(topology["draft_revision"].is_string());
+    let stale = http_client
+        .put(format!("http://{panel_addr}/api/topology"))
+        .bearer_auth(&bearer)
+        .json(&serde_json::json!({"spec":{},"expected_revision":"stale","push":false}))
+        .send().await.unwrap();
+    assert_eq!(stale.status(), 409);
+
 
     // Pull telemetry actively via Maintainer Hop Table (Control-signed!)
     let pull_req_id = uuid::Uuid::new_v4().to_string();

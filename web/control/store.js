@@ -516,6 +516,7 @@ export function normalizeEgressService(svc) {
     timeout_ms: src.timeout_ms ?? 30000,
     intercept_errors: normalizeTri(src.intercept_errors),
     local_health_check: src.local_health_check || null,
+    proxy_protocol_v2: normalizeTri(src.proxy_protocol_v2),
   };
 }
 
@@ -1049,6 +1050,26 @@ export function certCoversHost(certDomain, host) {
   return false;
 }
 
+function rebaseDraft(submitted, current, canonical) {
+  if (JSON.stringify(submitted) === JSON.stringify(current)) return canonical;
+  const object = (v) => v && typeof v === "object" && !Array.isArray(v);
+  if (object(submitted) && object(current) && object(canonical)) {
+    const out = {};
+    for (const k of new Set([...Object.keys(canonical), ...Object.keys(current), ...Object.keys(submitted)])) {
+      if (isReservedKey(k)) continue;
+      if (!Object.hasOwn(current, k)) {
+        if (!Object.hasOwn(submitted, k) && Object.hasOwn(canonical, k)) out[k] = canonical[k];
+        continue;
+      }
+      if (!Object.hasOwn(submitted, k)) out[k] = current[k];
+      else if (Object.hasOwn(canonical, k)) out[k] = rebaseDraft(submitted[k], current[k], canonical[k]);
+      else if (JSON.stringify(submitted[k]) !== JSON.stringify(current[k])) out[k] = current[k];
+    }
+    return out;
+  }
+  return current;
+}
+
 export function createControlStore({ api }) {
   const listeners = new Set();
   const localDrafts = new Set();
@@ -1070,6 +1091,9 @@ export function createControlStore({ api }) {
     undoStack: [],
     redoStack: [],
     dirty: false,
+    saving: false,
+    draftRevision: null,
+    publicationState: "unknown",
     liveRevision: 0,
 
     subscribe(fn) {
@@ -1114,7 +1138,7 @@ export function createControlStore({ api }) {
     },
 
     setFromServer(data, force = false) {
-      if ((store.dirty || localDrafts.size > 0) && !force) {
+      if ((store.dirty || store.saving || localDrafts.size > 0) && !force) {
         // Only update live runtime overlays without clobbering unsaved draft or active local form
         if (Array.isArray(data.live_nodes)) store.liveNodes = data.live_nodes;
         if (Array.isArray(data.live_links)) store.liveLinks = data.live_links;
@@ -1124,6 +1148,8 @@ export function createControlStore({ api }) {
       }
       store.spec = normalizeSpec(data.spec || {});
       store.savedSpec = deepClone(store.spec);
+      if (data.draft_revision !== undefined) store.draftRevision = data.draft_revision;
+      if (data.publication_state !== undefined) store.publicationState = data.publication_state;
       store.yaml = data.yaml || "";
       store.compiledPaths = data.paths || [];
       store.errors = data.errors || [];
@@ -1251,21 +1277,48 @@ export function createControlStore({ api }) {
     },
 
     async deploy({ push = true, syncDns = false } = {}) {
-      const res = await api("/api/topology", {
-        method: "PUT",
-        body: JSON.stringify({ spec: store.spec, push, sync_dns: syncDns }),
-      });
-      store.setFromServer(
-        {
-          yaml: res.yaml,
-          spec: res.spec,
-          paths: res.paths || [],
-          errors: res.push_errors || [],
-          warnings: res.warnings || [],
-        },
-        true
-      );
-      return res;
+      if (store.saving) throw new Error("A save or deployment is already in progress");
+      const submitted = deepClone(store.spec);
+      const revision = store.draftRevision;
+      store.saving = true;
+      store.notify("saving");
+      try {
+        const res = await api("/api/topology", {
+          method: "PUT",
+          body: JSON.stringify({
+            spec: submitted, push, sync_dns: syncDns,
+            ...(revision != null ? { expected_revision: revision } : {}),
+          }),
+        });
+        const canonical = normalizeSpec(res.spec || {});
+        const editedDuringSave = JSON.stringify(store.spec) !== JSON.stringify(submitted);
+        const current = editedDuringSave ? rebaseDraft(submitted, store.spec, canonical) : canonical;
+        const publication = res.publication_state || (!push ? "saved" : (res.push_errors || []).length ? "partial" : "unknown");
+        if (editedDuringSave) {
+          store.spec = current;
+          store.savedSpec = deepClone(canonical);
+          store.yaml = res.yaml || "";
+          store.compiledPaths = res.paths || [];
+          store.errors = res.push_errors || [];
+          store.warnings = res.warnings || [];
+          store.draftRevision = res.draft_revision ?? revision;
+          store.publicationState = publication;
+          store.dirty = JSON.stringify(store.spec) !== JSON.stringify(store.savedSpec);
+          store.loaded = true;
+          store.notify("server");
+        } else {
+          store.setFromServer({
+            yaml: res.yaml, spec: canonical, paths: res.paths || [],
+            errors: res.push_errors || [], warnings: res.warnings || [],
+            draft_revision: res.draft_revision ?? revision,
+            publication_state: publication,
+          }, true);
+        }
+        return res;
+      } finally {
+        store.saving = false;
+        store.notify("saved");
+      }
     },
 
     liveNodeMap() {

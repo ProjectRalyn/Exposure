@@ -181,7 +181,7 @@ export function createSystemView({ api, store, navigate = null }) {
             <div class="panel-header"><h3>Edge HTTP Response Cache Defaults</h3></div>
             <div class="tri-list" style="margin-bottom:12px;">
               ${renderBinSlider({ attrName: "data-sd-ca-bin", attrVal: "enabled", label: "Enable Edge Cache by Default", sub: "In-memory LRU cache on Ingress hosts (RFC 9111 Vary + ETag 304 + Stale-if-Error)", val: false })}
-              ${renderBinSlider({ attrName: "data-sd-ca-bin", attrVal: "respect_cache_control", label: "Respect Cache-Control Headers", sub: "Honor s-maxage / max-age / no-store / private (Set-Cookie is never cached)", val: true })}
+              ${renderBinSlider({ attrName: "data-sd-ca-bin", attrVal: "respect_cache_control", label: "Respect Cache-Control Headers", sub: "Honor upstream freshness headers; private, no-store, no-cache and Set-Cookie are always excluded", val: true })}
               ${renderBinSlider({ attrName: "data-sd-ca-bin", attrVal: "ignore_query_string", label: "Ignore Query String in Cache Key", val: false })}
             </div>
             <div class="form-grid">
@@ -266,7 +266,8 @@ export function createSystemView({ api, store, navigate = null }) {
         el("sd-ig-ttl")?.addEventListener("input", (ev) => store.mutate((s) => { s.defaults.ingress.js_fp_ttl_secs = parseNum(ev.target.value, 3600, 60); }, false));
         el("sd-ig-sec")?.addEventListener("input", (ev) => store.mutate((s) => { s.defaults.ingress.clearance_secret = ev.target.value.trim(); }, false));
         el("sd-gen-sec")?.addEventListener("click", () => {
-          const next = generateRandomSecretHex(32);
+          let next;
+      try { next = generateRandomSecretHex(32); } catch (err) { showToast(err.message, true); return; }
           store.mutate((s) => { s.defaults.ingress.clearance_secret = next; });
           const inp = el("sd-ig-sec");
           if (inp) inp.value = next;

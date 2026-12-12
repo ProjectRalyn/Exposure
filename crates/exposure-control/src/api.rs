@@ -8,7 +8,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use chrono::{DateTime, Utc};
 use dashmap::DashMap;
 use exposure_core::assets::{WebApp, load_web_asset_negotiated};
@@ -42,6 +42,7 @@ const MAX_YAML_BYTES: usize = 256 * 1024;
 const REDACTED_SECRET: &str = "********";
 const LOGIN_MAX_FAILURES: u32 = 5;
 const LOGIN_LOCKOUT_SECS: u64 = 60;
+const MAX_LOGIN_SOURCES: usize = 4096;
 const PANEL_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'";
 
 #[derive(Clone)]
@@ -54,6 +55,7 @@ struct AdminSession {
 struct LoginAttemptState {
     failures: u32,
     locked_until: Option<Instant>,
+    last_attempt: Option<Instant>,
 }
 
 #[derive(Clone)]
@@ -161,14 +163,16 @@ pub fn build_router(state: ApiState) -> Router {
         )
         .route("/api/storage/cleanup", post(run_storage_cleanup))
         .fallback(serve_web_panel)
-        .layer(middleware::from_fn(csrf_origin_guard))
+        .layer(middleware::from_fn_with_state(state.clone(), csrf_origin_guard))
         .layer(middleware::from_fn(security_headers_middleware))
         .with_state(state)
 }
 
 async fn security_headers_middleware(req: axum::extract::Request, next: Next) -> Response {
+    let is_api = req.uri().path().starts_with("/api/") || req.uri().path() == "/api";
     let mut resp = next.run(req).await;
     let h = resp.headers_mut();
+    if is_api { h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store")); }
     h.insert(
         header::HeaderName::from_static("x-content-type-options"),
         HeaderValue::from_static("nosniff"),
@@ -226,132 +230,76 @@ fn origin_tuple_from_uri(v: &str) -> Option<(String, String, Option<u16>)> {
     Some((scheme, host, port))
 }
 
-/// CSRF defense for state-changing requests.
-///
-/// `SameSite=Strict` alone does not protect against a same-site sibling subdomain
-/// (`evil.example.com` -> `control.example.com`) because the cookie is still sent. For
-/// browser-originated mutations we require any `Origin` (or `Referer`) `(scheme, host, port)` to
-/// match the request's own authority/forwarded headers (preserving compatibility with proxies that
-/// omit default/forwarded ports unless an explicit mismatched port is present).
-async fn csrf_origin_guard(req: axum::extract::Request, next: Next) -> Response {
-    let state_changing = matches!(req.method().as_str(), "POST" | "PUT" | "PATCH" | "DELETE");
-    if state_changing {
+fn trusted_proxy(state: &ApiState, peer: Option<IpAddr>) -> bool {
+    peer.is_some_and(|p| state.cfg.trusted_proxy_ips.iter().any(|ip| canonical_ip(*ip) == canonical_ip(p)))
+}
+
+/// A configured proxy must replace, not append, these headers with the actual public values.
+fn single_forwarded_header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    let mut values = headers.get_all(name).iter();
+    let value = values.next()?.to_str().ok()?.trim();
+    if values.next().is_some() || value.is_empty() || value.contains(',') { return None; }
+    Some(value)
+}
+
+fn expected_panel_origin(state: &ApiState, headers: &HeaderMap, uri: &Uri, peer: Option<IpAddr>)
+    -> Option<(String, String, Option<u16>)>
+{
+    if let Some(public) = state.cfg.panel_public_origin.as_deref() {
+        let tuple = origin_tuple_from_uri(public)?;
+        return if default_port_for_scheme(&tuple.0).is_some() { Some(tuple) } else { None };
+    }
+    let proxy = trusted_proxy(state, peer);
+    let scheme = if proxy {
+        single_forwarded_header(headers, "x-forwarded-proto").map(str::to_ascii_lowercase)
+    } else { None }.unwrap_or_else(|| if state.cfg.tls.is_some() { "https".into() } else { "http".into() });
+    let default_port = default_port_for_scheme(&scheme)?;
+    let authority = if proxy { single_forwarded_header(headers, "x-forwarded-host") } else { None }
+        .or_else(|| headers.get(header::HOST).and_then(|v| v.to_str().ok()))
+        .or_else(|| uri.authority().map(|a| a.as_str()))?;
+    let (host, explicit_port) = host_and_port_from_authority(authority)?;
+    Some((scheme, host, Some(explicit_port.unwrap_or(default_port))))
+}
+
+/// Exact scheme/host/port checks. Browser cookie mutations must identify a same-origin source;
+/// non-browser Bearer clients without Origin/Referer continue to work.
+async fn csrf_origin_guard(State(state): State<ApiState>, req: axum::extract::Request, next: Next) -> Response {
+    if matches!(req.method().as_str(), "POST" | "PUT" | "PATCH" | "DELETE") {
         let headers = req.headers();
-        let expected_scheme = if let Some(hv) = headers.get("x-forwarded-proto") {
-            let Ok(s) = hv.to_str() else {
+        let source = headers.get(header::ORIGIN).or_else(|| headers.get(header::REFERER));
+        if let Some(raw) = source {
+            let source = raw.to_str().ok().and_then(origin_tuple_from_uri);
+            let expected = expected_panel_origin(&state, headers, req.uri(), req.extensions().get::<IpAddr>().copied());
+            if source.is_none() || source != expected {
                 return json_err(StatusCode::FORBIDDEN, "cross-origin request blocked");
-            };
-            s.split(',')
-                .next()
-                .map(str::trim)
-                .filter(|p| !p.is_empty())
-                .map(|p| p.to_ascii_lowercase())
-        } else {
-            req.uri().scheme_str().map(str::to_ascii_lowercase)
-        };
-
-        let mut expected: Vec<(String, Option<u16>)> = Vec::new();
-        if let Some(a) = req.uri().authority() {
-            expected.push((
-                a.host().trim_matches(['[', ']']).to_ascii_lowercase(),
-                a.port_u16(),
-            ));
-        }
-        for hv in headers.get_all(header::HOST) {
-            let Ok(s) = hv.to_str() else {
-                return json_err(StatusCode::FORBIDDEN, "cross-origin request blocked");
-            };
-            let Some(hp) = host_and_port_from_authority(s) else {
-                return json_err(StatusCode::FORBIDDEN, "cross-origin request blocked");
-            };
-            expected.push(hp);
-        }
-        for hv in headers.get_all("x-forwarded-host") {
-            let Ok(s) = hv.to_str() else {
-                return json_err(StatusCode::FORBIDDEN, "cross-origin request blocked");
-            };
-            let first = s.split(',').next().map(str::trim).unwrap_or("");
-            if !first.is_empty() {
-                let Some(hp) = host_and_port_from_authority(first) else {
-                    return json_err(StatusCode::FORBIDDEN, "cross-origin request blocked");
-                };
-                expected.push(hp);
-            }
-        }
-        expected.sort();
-        expected.dedup();
-
-        let origin = match headers.get(header::ORIGIN) {
-            Some(hv) => {
-                let Ok(s) = hv.to_str() else {
-                    return json_err(StatusCode::FORBIDDEN, "cross-origin request blocked");
-                };
-                let Some(parsed) = origin_tuple_from_uri(s) else {
-                    return json_err(StatusCode::FORBIDDEN, "cross-origin request blocked");
-                };
-                Some(parsed)
-            }
-            None => None,
-        };
-        let referer = if origin.is_none() {
-            match headers.get(header::REFERER) {
-                Some(hv) => {
-                    let Ok(s) = hv.to_str() else {
-                        return json_err(StatusCode::FORBIDDEN, "cross-origin request blocked");
-                    };
-                    let Some(parsed) = origin_tuple_from_uri(s) else {
-                        return json_err(StatusCode::FORBIDDEN, "cross-origin request blocked");
-                    };
-                    Some(parsed)
-                }
-                None => None,
             }
         } else {
-            None
-        };
-
-        if let Some((src_scheme, src_host, src_port)) = origin.or(referer) {
-            let scheme_ok = expected_scheme
-                .as_deref()
-                .map(|es| es == src_scheme)
-                .unwrap_or(true);
-            let target_ok = expected.iter().any(|(exp_host, exp_port)| {
-                if exp_host != &src_host {
-                    return false;
-                }
-                match *exp_port {
-                    Some(ep) => src_port == Some(ep),
-                    None => true,
-                }
-            });
-            if !(scheme_ok && target_ok) {
-                return json_err(StatusCode::FORBIDDEN, "cross-origin request blocked");
+            let bearer = headers.get(header::AUTHORIZATION).and_then(|h| h.to_str().ok())
+                .and_then(|h| h.strip_prefix("Bearer ")).is_some_and(|v| !v.trim().is_empty());
+            let session_cookie = headers.get_all(header::COOKIE).iter().any(|v| v.to_str().ok()
+                .is_some_and(|v| v.split(';').any(|c| c.trim().starts_with("exposure_session="))));
+            if session_cookie && !bearer {
+                return json_err(StatusCode::FORBIDDEN, "cookie mutation requires same-origin request");
             }
         }
     }
     next.run(req).await
 }
 
-/// `Secure` cookie suffix when the panel is served over TLS, including TLS terminated at a
-/// trusted reverse proxy (`X-Forwarded-Proto: https`).
-fn cookie_secure_suffix(state: &ApiState, headers: &HeaderMap) -> &'static str {
-    let tls = state.cfg.tls.is_some();
-    let forwarded_https = headers
-        .get("x-forwarded-proto")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| {
-            s.split(',')
-                .next()
-                .unwrap_or("")
-                .trim()
-                .eq_ignore_ascii_case("https")
-        })
-        .unwrap_or(false);
-    if tls || forwarded_https {
-        "; Secure"
-    } else {
-        ""
+fn cookie_secure_suffix(state: &ApiState, headers: &HeaderMap, peer: Option<IpAddr>) -> &'static str {
+    let configured_https = state.cfg.panel_public_origin.as_deref().and_then(origin_tuple_from_uri)
+        .is_some_and(|(scheme, _, _)| scheme == "https");
+    let trusted_https = trusted_proxy(state, peer) && single_forwarded_header(headers, "x-forwarded-proto")
+        .is_some_and(|s| s.eq_ignore_ascii_case("https"));
+    if state.cfg.tls.is_some() || configured_https || trusted_https { "; Secure" } else { "" }
+}
+
+fn login_source_key(state: &ApiState, headers: &HeaderMap, peer: Option<IpAddr>) -> String {
+    if trusted_proxy(state, peer) {
+        if let Some(forwarded) = single_forwarded_header(headers, "x-forwarded-for")
+            .and_then(|s| s.parse::<IpAddr>().ok()) { return canonical_ip(forwarded).to_string(); }
     }
+    peer.map(|p| canonical_ip(p).to_string()).unwrap_or_else(|| "unknown".into())
 }
 
 fn extract_raw_session_token(headers: &HeaderMap) -> Option<String> {
@@ -689,14 +637,17 @@ struct LoginReq {
 async fn login(
     State(state): State<ApiState>,
     headers: HeaderMap,
+    peer: Option<Extension<IpAddr>>,
     Json(req): Json<LoginReq>,
 ) -> Response {
     // Reject immediately during lockout BEFORE touching Argon2, and cap concurrent
     // password-hashing tasks via `auth_sem` inside `spawn_blocking` to prevent CPU/reactor DoS.
     let now = Instant::now();
+    let peer = peer.map(|Extension(ip)| ip);
+    let source_key = login_source_key(&state, &headers, peer);
     let locked = state
         .login_limiter
-        .get("global")
+        .get(&source_key)
         .and_then(|st| st.locked_until)
         .map(|until| now < until)
         .unwrap_or(false);
@@ -720,12 +671,22 @@ async fn login(
         .await
         .unwrap_or(false);
     if !user_ok || !pass_ok {
-        let mut entry = state.login_limiter.entry("global".into()).or_default();
-        if entry.locked_until.map(|u| now >= u).unwrap_or(false) {
+        // Keep the source table bounded and remove stale counters under pressure.
+        if state.login_limiter.len() >= MAX_LOGIN_SOURCES && !state.login_limiter.contains_key(&source_key) {
+            state.login_limiter.retain(|_, v| v.last_attempt.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(600)));
+            if state.login_limiter.len() >= MAX_LOGIN_SOURCES {
+                let oldest = state.login_limiter.iter().min_by_key(|v| v.last_attempt).map(|v| v.key().clone());
+                if let Some(key) = oldest { state.login_limiter.remove(&key); }
+            }
+        }
+        let mut entry = state.login_limiter.entry(source_key.clone()).or_default();
+        if entry.locked_until.map(|u| now >= u).unwrap_or(false) ||
+            entry.last_attempt.is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_secs(600)) {
             entry.failures = 0;
             entry.locked_until = None;
         }
-        entry.failures += 1;
+        entry.failures = entry.failures.saturating_add(1);
+        entry.last_attempt = Some(now);
         let fails = entry.failures;
         if entry.failures >= LOGIN_MAX_FAILURES {
             entry.locked_until = Some(now + Duration::from_secs(LOGIN_LOCKOUT_SECS));
@@ -744,7 +705,7 @@ async fn login(
         return json_err(StatusCode::UNAUTHORIZED, "invalid username or password");
     }
 
-    state.login_limiter.remove("global");
+    state.login_limiter.remove(&source_key);
     let token = create_admin_session(&state, &state.cfg.admin.username);
     state
         .client
@@ -758,7 +719,7 @@ async fn login(
         )
         .await;
 
-    let secure_flag = cookie_secure_suffix(&state, &headers);
+    let secure_flag = cookie_secure_suffix(&state, &headers, peer);
     let cookie = format!(
         "{SESSION_COOKIE_NAME}={token}; Path=/; HttpOnly; SameSite=Strict{secure_flag}; Max-Age={SESSION_TTL_SECS}"
     );
@@ -778,7 +739,7 @@ async fn login(
     resp
 }
 
-async fn logout(State(state): State<ApiState>, headers: HeaderMap) -> Response {
+async fn logout(State(state): State<ApiState>, headers: HeaderMap, peer: Option<Extension<IpAddr>>) -> Response {
     if let Some(raw_token) = extract_raw_session_token(&headers) {
         let key = hash_session_token(&state.cfg.admin.token_secret, &raw_token);
         if let Some((_, sess)) = state.sessions.remove(&key) {
@@ -789,7 +750,7 @@ async fn logout(State(state): State<ApiState>, headers: HeaderMap) -> Response {
                 .await;
         }
     }
-    let secure_flag = cookie_secure_suffix(&state, &headers);
+    let secure_flag = cookie_secure_suffix(&state, &headers, peer.map(|Extension(ip)| ip));
     let clear_cookie = format!(
         "{SESSION_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Strict{secure_flag}; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT"
     );
@@ -1383,6 +1344,7 @@ async fn push_single_node(
     if let Err(r) = require_active_role(&state) {
         return *r;
     }
+    let _topology_guard = state.client.lock_topology_edits().await;
     let yaml = match state.client.db().get_topology_yaml().await {
         Ok(y) => y,
         Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -1437,8 +1399,23 @@ async fn get_topology(State(state): State<ApiState>, headers: HeaderMap) -> Resp
     let redacted_spec = redact_topology_spec(spec);
     let redacted_yaml = serde_yaml::to_string(&redacted_spec).unwrap_or_default();
     let nodes = state.client.db().list_nodes().await.unwrap_or_default();
+    let publication_state = match state.client.db().get_latest_config_release().await {
+        Ok(Some(release)) if release.topology_yaml == yaml => {
+            if !release.nodes.is_empty()
+                && redacted_spec.nodes.len() == release.nodes.len()
+                && release.nodes.iter().all(|rn| rn.status == "applied" &&
+                    nodes.iter().any(|n| n.node_tag == rn.node_tag && n.online &&
+                        n.config_seq == release.release_seq && n.config_revision == release.revision &&
+                        n.last_reload_status.as_deref().is_none_or(|s| s == "applied")))
+            { "deployed" } else { "partial" }
+        }
+        Ok(_) => "saved",
+        Err(_) => "unknown",
+    };
     let tel = state.client.cached_telemetry().await;
     Json(serde_json::json!({
+        "draft_revision": topology_draft_revision(&state, &yaml),
+        "publication_state": publication_state,
         "yaml": redacted_yaml,
         "spec": redacted_spec,
         "paths": report.as_ref().map(|r| &r.paths),
@@ -1448,6 +1425,10 @@ async fn get_topology(State(state): State<ApiState>, headers: HeaderMap) -> Resp
         "live_links": tel.links,
     }))
     .into_response()
+}
+
+fn topology_draft_revision(state: &ApiState, yaml: &str) -> String {
+    hash_session_token(&state.cfg.admin.token_secret, &format!("topology-draft:{yaml}"))
 }
 
 #[derive(Deserialize)]
@@ -1460,6 +1441,8 @@ struct TopoReq {
     push: bool,
     #[serde(default)]
     sync_dns: bool,
+    #[serde(default)]
+    expected_revision: Option<String>,
 }
 
 fn reject_yaml_bomb(yaml: &str) -> Result<(), Box<Response>> {
@@ -1728,6 +1711,16 @@ async fn save_topology(
     if let Err(r) = require_active_role(&state) {
         return *r;
     }
+    let _topology_guard = state.client.lock_topology_edits().await;
+    if let Some(expected) = req.expected_revision.as_deref() {
+        let existing = match state.client.db().get_topology_yaml().await {
+            Ok(yaml) => yaml,
+            Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        };
+        if expected != topology_draft_revision(&state, &existing) {
+            return json_err(StatusCode::CONFLICT, "topology changed since it was loaded; reload and merge your edits");
+        }
+    }
     let yaml = match resolve_and_merge_topo_yaml(&state, &req).await {
         Ok(y) => y,
         Err(r) => return *r,
@@ -1754,6 +1747,7 @@ async fn save_topology(
         )
         .await;
 
+    let expected_nodes = compiled.len();
     let mut pushed_count = 0usize;
     let mut push_errors = Vec::new();
     let mut release_seq: Option<u64> = None;
@@ -1794,7 +1788,9 @@ async fn save_topology(
 
     let mut dns_sync_results = None;
     let mut dns_sync_error = None;
-    if req.sync_dns {
+    if req.sync_dns && req.push && (expected_nodes == 0 || pushed_count != expected_nodes || !push_errors.is_empty()) {
+        dns_sync_error = Some("DNS sync skipped: not all nodes acknowledged the new release".into());
+    } else if req.sync_dns {
         match state.client.sync_dns(&actor, None, None).await {
             Ok((_, res)) => dns_sync_results = Some(res),
             Err(e) => dns_sync_error = Some(e.to_string()),
@@ -1804,6 +1800,10 @@ async fn save_topology(
     let redacted = redact_topology_spec(topo);
     let redacted_yaml = serde_yaml::to_string(&redacted).unwrap_or_default();
     Json(serde_json::json!({
+        "draft_revision": topology_draft_revision(&state, &yaml),
+        "publication_state": if !req.push { "saved" }
+            else if expected_nodes > 0 && pushed_count == expected_nodes && push_errors.is_empty() && dns_sync_error.is_none() { "deployed" }
+            else { "partial" },
         "valid": report.valid,
         "warnings": report.warnings,
         "paths": report.paths,
@@ -1874,6 +1874,7 @@ async fn rollback_release(
     if let Err(r) = require_active_role(&state) {
         return *r;
     }
+    let _topology_guard = state.client.lock_topology_edits().await;
     match state.client.rollback_to_release(&actor, &rev).await {
         Ok(dep) => Json(serde_json::json!({
             "ok": true,
@@ -2129,6 +2130,7 @@ async fn sync_dns(
     if let Err(r) = require_active_role(&state) {
         return *r;
     }
+    let _topology_guard = state.client.lock_topology_edits().await;
     let req = body.map(|Json(b)| b).unwrap_or_default();
     match state
         .client
@@ -5241,6 +5243,7 @@ async fn update_storage_retention(
     if let Err(r) = require_active_role(&state) {
         return *r;
     }
+    let _topology_guard = state.client.lock_topology_edits().await;
 
     if let Some(ref c_ret) = req.control_retention {
         if let Err(e) = state.client.db().set_control_retention_config(c_ret).await {
@@ -6140,4 +6143,126 @@ mod tests {
         assert_eq!(raw["items"].as_array().unwrap().len(), 4);
         assert_eq!(raw["items"][0]["backend_collapsed"], false);
     }
+}
+
+#[cfg(test)]
+mod audit_api_tests {
+    use super::*;
+    use exposure_core::crypto::{NodeKeyPair, hash_password};
+
+    fn fixture() -> ApiState {
+        let signing = NodeKeyPair::generate();
+        let config: ControlConfig = serde_json::from_value(serde_json::json!({
+            "control_id": "audit-control",
+            "panel_listen_addr": "127.0.0.1:8090",
+            "sqlite_path": ":memory:",
+            "signing_secret_key": signing.secret_key_b64(),
+            "link_secret_key": signing.secret_key_b64(),
+            "admin": {
+                "username":"admin",
+                "password_hash":hash_password("audit-password-only").unwrap(),
+                "token_secret":generate_random_secret_hex(32)
+            }
+        })).unwrap();
+        let client = ControlClient::new(config.clone(), crate::db::ControlDb::open(":memory:").unwrap()).unwrap();
+        ApiState::new(config, client)
+    }
+
+    #[tokio::test]
+    async fn audit_failed_logins_are_partitioned_by_socket_source() {
+        let state = fixture();
+        let source_a: IpAddr = "127.0.0.2".parse().unwrap();
+        let source_b: IpAddr = "127.0.0.3".parse().unwrap();
+        for _ in 0..LOGIN_MAX_FAILURES {
+            let response = login(State(state.clone()), HeaderMap::new(), Some(Extension(source_a)),
+                Json(LoginReq { username:"admin".into(), password:"wrong".into() })).await;
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        }
+        let blocked = login(State(state.clone()), HeaderMap::new(), Some(Extension(source_a)),
+            Json(LoginReq { username:"admin".into(), password:"audit-password-only".into() })).await;
+        assert_eq!(blocked.status(), StatusCode::TOO_MANY_REQUESTS);
+        let allowed = login(State(state.clone()), HeaderMap::new(), Some(Extension(source_b)),
+            Json(LoginReq { username:"admin".into(), password:"audit-password-only".into() })).await;
+        assert_eq!(allowed.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn audit_forwarded_origin_requires_trusted_proxy_and_exact_port() {
+        let mut state = fixture();
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, HeaderValue::from_static("control.example"));
+        headers.insert("x-forwarded-host", HeaderValue::from_static("other.example"));
+        headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+        headers.insert("x-forwarded-for", HeaderValue::from_static("198.51.100.1"));
+        let peer: IpAddr = "127.0.0.2".parse().unwrap();
+        let uri: Uri = "/api/auth/logout".parse().unwrap();
+        assert_eq!(expected_panel_origin(&state,&headers,&uri,Some(peer)),Some(("http".into(),"control.example".into(),Some(80))));
+        assert_ne!(expected_panel_origin(&state,&headers,&uri,Some(peer)),origin_tuple_from_uri("http://control.example:8080"));
+        assert_eq!(login_source_key(&state,&headers,Some(peer)),peer.to_string());
+        state.cfg.trusted_proxy_ips.push(peer);
+        assert_eq!(expected_panel_origin(&state,&headers,&uri,Some(peer)),origin_tuple_from_uri("https://other.example"));
+        assert_eq!(login_source_key(&state,&headers,Some(peer)),"198.51.100.1");
+    }
+
+    #[test]
+    fn audit_topology_secret_redaction_restores_symmetrically() {
+        let mut spec = TopologySpec::default();
+        spec.defaults.ingress.clearance_secret = "example-secret".into();
+        spec.defaults.ingress.abuseipdb.api_key = "example-api-key".into();
+        let redacted = redact_topology_spec(spec.clone());
+        let encoded = serde_json::to_string(&redacted).unwrap();
+        assert!(!encoded.contains("example-secret"));
+        assert!(!encoded.contains("example-api-key"));
+        assert!(encoded.contains(REDACTED_SECRET));
+        let restored = restore_redacted_secrets(redacted, &spec).unwrap();
+        assert_eq!(serde_json::to_value(restored).unwrap(),serde_json::to_value(spec).unwrap());
+    }
+
+    #[tokio::test]
+    async fn audit_stale_draft_revision_rejected_without_writing() {
+        let state=fixture();
+        state.client.db().set_topology_yaml("{}").await.unwrap();
+        let mut headers=HeaderMap::new();
+        let token=create_admin_session(&state,"admin");
+        headers.insert(header::AUTHORIZATION,HeaderValue::from_str(&format!("Bearer {token}")).unwrap());
+        let response=save_topology(State(state.clone()),headers,Json(TopoReq {
+            yaml:Some("nodes: {}".into()),spec:None,push:false,sync_dns:false,
+            expected_revision:Some("stale".into())
+        })).await;
+        assert_eq!(response.status(),StatusCode::CONFLICT);
+        assert_eq!(state.client.db().get_topology_yaml().await.unwrap(),"{}");
+    }
+
+    #[tokio::test]
+    async fn audit_competing_saves_use_compare_and_swap_and_dns_is_gated() {
+        let state=fixture();
+        state.client.db().set_topology_yaml("{}").await.unwrap();
+        let mut headers=HeaderMap::new();
+        let token=create_admin_session(&state,"admin");
+        headers.insert(header::AUTHORIZATION,HeaderValue::from_str(&format!("Bearer {token}")).unwrap());
+        let expected=topology_draft_revision(&state,"{}");
+        let req = |name: &str| TopoReq {
+            // Two distinct valid drafts without any remote endpoints.
+            yaml: Some(format!("defaults:\n  ingress:\n    server_header: {name}")),
+            spec:None,push:false,sync_dns:false,expected_revision:Some(expected.clone())
+        };
+        let (a,b) = tokio::join!(
+            save_topology(State(state.clone()),headers.clone(),Json(req("first"))),
+            save_topology(State(state.clone()),headers.clone(),Json(req("second")))
+        );
+        let statuses=[a.status(),b.status()];
+        assert!(statuses.contains(&StatusCode::OK), "{statuses:?}");
+        assert!(statuses.contains(&StatusCode::CONFLICT), "{statuses:?}");
+
+        let response=save_topology(State(state.clone()),headers,Json(TopoReq {
+            yaml:Some("{}".into()),spec:None,push:true,sync_dns:true,expected_revision:None
+        })).await;
+        assert_eq!(response.status(),StatusCode::OK);
+        let body=axum::body::to_bytes(response.into_body(), 128*1024).await.unwrap();
+        let value: serde_json::Value=serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["publication_state"],"partial");
+        assert!(value["dns_sync_error"].as_str().unwrap().contains("DNS sync skipped"));
+        assert_eq!(value["dns_sync_results"],serde_json::Value::Null);
+    }
+
 }

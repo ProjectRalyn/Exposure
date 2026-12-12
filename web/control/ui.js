@@ -1,5 +1,6 @@
 // Reusable Non-Destructive DOM, Focus-Guard, Drawer, Modal, Slider & UI Primitives
 import { t } from "./i18n.js";
+import { randomSecretHex } from "./secure-random.js";
 
 export const el = (id) => document.getElementById(id);
 
@@ -24,13 +25,8 @@ export function shellQuote(v) {
 }
 
 export function generateRandomSecretHex(bytes = 32) {
-  const buf = new Uint8Array(bytes);
-  if (globalThis.crypto?.getRandomValues) {
-    globalThis.crypto.getRandomValues(buf);
-  } else {
-    for (let i = 0; i < bytes; i++) buf[i] = Math.floor(Math.random() * 256);
-  }
-  return Array.from(buf, (b) => b.toString(16).padStart(2, "0")).join("");
+  try { return randomSecretHex(bytes); }
+  catch { throw new Error(t("Secure random generation unavailable")); }
 }
 
 export function debounce(fn, wait = 180) {

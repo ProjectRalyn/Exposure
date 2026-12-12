@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -376,6 +376,8 @@ pub struct IngressServer {
     rate_limiter: Arc<RateLimiter>,
     antibot: Arc<AntibotEngine>,
     cache: Arc<EdgeCache>,
+    // Read/write with cfg lock so in-flight old requests cannot address new cache entries.
+    cache_generation: AtomicU64,
     evilpot: Arc<EvilpotManager>,
     auto_ban: Arc<AutoBanManager>,
     abuseipdb: Arc<AbuseIpDbClient>,
@@ -474,6 +476,7 @@ impl IngressServer {
             rate_limiter: Arc::new(RateLimiter::new()),
             antibot: Arc::new(AntibotEngine::new()),
             cache,
+            cache_generation: AtomicU64::new(0),
             evilpot,
             auto_ban,
             abuseipdb,
@@ -530,26 +533,34 @@ impl IngressServer {
             .await
     }
 
+    pub(crate) async fn effective_clearance_secret(&self) -> String {
+        self.cfg.read().await.clearance_secret.clone()
+    }
+
     pub async fn update_config(
         self: &Arc<Self>,
         cfg: IngressConfig,
         ingress_enabled: bool,
     ) -> Result<()> {
+        // Reserve newly added TCP addresses before removing the existing listeners.
+        // A mode change on the same address must be rebound after the old one is closed;
+        // any failure is propagated so Runtime can restore the previous configuration.
+        let desired_listeners = if ingress_enabled { cfg.listeners.clone() } else { Vec::new() };
+        let existing_addrs: HashSet<String> = self.started_listeners.iter()
+            .filter_map(|entry| entry.key().split('|').next().map(ToString::to_string))
+            .collect();
+        let mut prebound = HashMap::new();
+        for listener in &desired_listeners {
+            let key = listener_key(listener);
+            if !self.started_listeners.contains_key(&key) && !existing_addrs.contains(&listener.listen_addr) {
+                prebound.insert(key, TcpListener::bind(&listener.listen_addr).await?);
+            }
+        }
         self.cert_resolver.load_from_files(&cfg.tls_certs)?;
         let prev_secret = self.cfg.read().await.clearance_secret.clone();
         let mut cfg = ensure_strong_clearance_secret(cfg, &self.node_tag, Some(&prev_secret));
         cfg.resolved_pages = cfg.pages.resolve();
-        let any_cache_enabled = ingress_enabled
-            && (cfg.cache.enabled
-                || cfg
-                    .rules
-                    .iter()
-                    .any(|r| r.cache.as_ref().and_then(|c| c.enabled) == Some(true)));
-        self.cache.reconfigure(
-            cfg.cache.max_memory_bytes,
-            cfg.cache.max_entries,
-            !any_cache_enabled,
-        );
+        self.cache.reconfigure(cfg.cache.max_memory_bytes, cfg.cache.max_entries, true);
         let any_evilpot_enabled = ingress_enabled
             && (cfg.waf_sets.values().any(|w| w.mode == WafMode::Evilpot)
                 || cfg.geo_sets.values().any(|gp| {
@@ -591,12 +602,11 @@ impl IngressServer {
         // Fail safe across the config swap: never downgrade fingerprinting to `false` while the
         // previous config (which may still require JA3 for in-flight connections) is active.
         self.tls_signal_needed.store(true, Ordering::Relaxed);
-        let desired_listeners = if ingress_enabled {
-            cfg.listeners.clone()
-        } else {
-            Vec::new()
-        };
-        *self.cfg.write().await = Arc::new(cfg);
+        {
+            let mut current = self.cfg.write().await;
+            self.cache_generation.store(self.cache.rotate_generation(), Ordering::Relaxed);
+            *current = Arc::new(cfg);
+        }
         self.tls_signal_needed
             .store(next_tls_signal, Ordering::Relaxed);
 
@@ -634,8 +644,9 @@ impl IngressServer {
         for l in desired_listeners {
             let key = listener_key(&l);
             if !self.started_listeners.contains_key(&key) {
-                if let Err(e) = self.start_listener(l.clone()).await {
-                    warn!(addr = %l.listen_addr, error = %e, "failed to start newly added ingress listener on hot reload");
+                match prebound.remove(&key) {
+                    Some(socket) => { self.start_listener_bound(l, socket).await?; }
+                    None => { self.start_listener(l).await?; }
                 }
             }
         }
@@ -646,8 +657,16 @@ impl IngressServer {
         self: &Arc<Self>,
         listener_cfg: IngressListener,
     ) -> Result<SocketAddr> {
-        let key = listener_key(&listener_cfg);
         let tcp_listener = TcpListener::bind(&listener_cfg.listen_addr).await?;
+        self.start_listener_bound(listener_cfg, tcp_listener).await
+    }
+
+    async fn start_listener_bound(
+        self: &Arc<Self>,
+        listener_cfg: IngressListener,
+        tcp_listener: TcpListener,
+    ) -> Result<SocketAddr> {
+        let key = listener_key(&listener_cfg);
         let bound = tcp_listener.local_addr()?;
 
         if listener_cfg.l4_tcp {
@@ -708,6 +727,16 @@ impl IngressServer {
             return Ok(bound);
         }
 
+        let tls_acceptor = if listener_cfg.tls {
+            let server_cfg = self.cert_resolver.build_server_config_with_versions(
+                listener_cfg.effective_tls12(),
+                listener_cfg.effective_tls13(),
+            )?;
+            Some(TlsAcceptor::from(server_cfg))
+        } else {
+            None
+        };
+
         let mut alt_svc_hdr: Option<HeaderValue> = None;
         let mut h3_started: Option<(JoinHandle<()>, quinn::Endpoint)> = None;
         if listener_cfg.tls && listener_cfg.http3 && listener_cfg.effective_tls13() {
@@ -765,16 +794,6 @@ impl IngressServer {
             http3 = h3_started.is_some(),
             "ingress L7 listener started"
         );
-
-        let tls_acceptor = if listener_cfg.tls {
-            let server_cfg = self.cert_resolver.build_server_config_with_versions(
-                listener_cfg.effective_tls12(),
-                listener_cfg.effective_tls13(),
-            )?;
-            Some(TlsAcceptor::from(server_cfg))
-        } else {
-            None
-        };
 
         let this = Arc::clone(self);
         let alt_svc_tcp = alt_svc_hdr;
@@ -1323,7 +1342,10 @@ impl IngressServer {
         conn_permits: Option<Arc<ConnPermits>>,
         alt_svc: Option<&HeaderValue>,
     ) -> Response<ProxyBody> {
-        let cfg = Arc::clone(&*self.cfg.read().await);
+        let (cfg, cache_generation) = {
+            let snapshot = self.cfg.read().await;
+            (Arc::clone(&*snapshot), self.cache_generation.load(Ordering::Relaxed))
+        };
         let h3_enabled = alt_svc.is_some() || tls_signal.map(|s| s.alpn_h3).unwrap_or(false);
         let mut resp = self
             .handle_http_request_inner(
@@ -1334,6 +1356,7 @@ impl IngressServer {
                 auth_sni,
                 tls_signal,
                 &cfg,
+                cache_generation,
                 conn_permits,
                 h3_enabled,
             )
@@ -2130,6 +2153,7 @@ impl IngressServer {
         auth_sni: Option<&str>,
         tls_signal: Option<&ClientHelloSignal>,
         cfg: &IngressConfig,
+        cache_generation: u64,
         conn_permits: Option<Arc<ConnPermits>>,
         h3_enabled: bool,
     ) -> Response<ProxyBody> {
@@ -3995,6 +4019,8 @@ impl IngressServer {
         }
         // Evaluate Edge HTTP Cache AFTER Entry Guard (so ACL/RateLimit/PoW/WAF are never bypassed)
         let cache_policy = EffectiveCachePolicy::resolve(&cfg.cache, rule.cache.as_ref());
+        // A stale response can populate only its original generation, never a new route.
+        let cache_namespace = format!("@generation:{cache_generation}|{}", rule.service_tag);
         let orig_method = req.method().clone();
         let orig_req_headers = if cache_policy.enabled {
             Some(req.headers().clone())
@@ -4009,7 +4035,7 @@ impl IngressServer {
             let lookup_headers = orig_req_headers.as_ref().unwrap();
             match self.cache.lookup(
                 &cache_policy,
-                &rule.service_tag,
+                &cache_namespace,
                 scheme_str,
                 &orig_method,
                 &host,

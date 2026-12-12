@@ -539,7 +539,7 @@ impl ControlDb {
         self.run(move |conn| {
             conn.execute(
                 "UPDATE nodes SET config_seq = CASE WHEN ?2 > config_seq THEN ?2 ELSE config_seq END,
-                                  config_revision = CASE WHEN (?2 > config_seq OR (?2 = config_seq AND config_revision = '')) AND ?3 != '' THEN ?3 ELSE config_revision END,
+                                  config_revision = CASE WHEN ?2 >= config_seq AND ?3 != '' THEN ?3 ELSE config_revision END,
                                   last_seen = ?4
                  WHERE node_tag = ?1",
                 params![node_tag, seq_i64, rev, Utc::now().to_rfc3339()],

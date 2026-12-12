@@ -147,6 +147,7 @@ struct StoredItem {
 }
 
 struct CacheState {
+    generation: u64,
     max_memory_bytes: u64,
     max_entries: usize,
     total_bytes: u64,
@@ -160,12 +161,21 @@ struct CacheState {
 impl CacheState {
     fn new(max_memory_bytes: u64, max_entries: usize) -> Self {
         Self {
+            generation: 0,
             max_memory_bytes: max_memory_bytes.max(1024),
             max_entries: max_entries.max(1),
             total_bytes: 0,
             total_entries: 0,
             buckets: HashMap::new(),
             lru_index: BTreeMap::new(),
+        }
+    }
+
+    fn accepts_key(&self, key: &str) -> bool {
+        // Ordinary keys are used by the generic cache API; ingress keys opt into generations.
+        match key.strip_prefix("@generation:") {
+            Some(rest) => rest.split('|').next().and_then(|v| v.parse::<u64>().ok()) == Some(self.generation),
+            None => true,
         }
     }
 
@@ -284,6 +294,14 @@ impl EdgeCache {
         }
     }
 
+    /// Invalidate all entries and atomically reject late writes from the old generation.
+    pub fn rotate_generation(&self) -> u64 {
+        let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
+        st.generation = st.generation.wrapping_add(1);
+        st.clear();
+        st.generation
+    }
+
     pub fn clear(&self) {
         let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
         st.clear();
@@ -357,6 +375,7 @@ impl EdgeCache {
         let now = Instant::now();
         let (matched_entry, expired_to_prune) = {
             let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+            if !st.accepts_key(&base_key) { return CacheLookup::Bypass; }
             let mut found: Option<Arc<CachedEntry>> = None;
             let mut expired = Vec::new();
             if let Some(variants) = st.buckets.get(&base_key) {
@@ -532,7 +551,7 @@ impl EdgeCache {
         });
 
         let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
-        if size_bytes > st.max_memory_bytes {
+        if !st.accepts_key(base_key) || size_bytes > st.max_memory_bytes {
             return false;
         }
 
@@ -678,6 +697,7 @@ impl EdgeCache {
         });
 
         let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
+        if !st.accepts_key(base_key) { return None; }
         let new_seq = self.alloc_seq();
         if let Some(item) = st
             .buckets
@@ -828,6 +848,9 @@ fn parse_cache_control(headers: &HeaderMap) -> CacheControlDirectives {
             }
             if let Some((k, v)) = token.split_once('=') {
                 let kl = k.trim().to_ascii_lowercase();
+                // Qualified private/no-cache directives are also unsafe for this shared cache.
+                if kl == "private" { out.private = true; continue; }
+                if kl == "no-cache" { out.no_cache = true; continue; }
                 let vl = v.trim().trim_matches('"');
                 if let Ok(secs) = vl.parse::<u64>() {
                     match kl.as_str() {
@@ -994,19 +1017,20 @@ fn refresh_freshness_headers(headers: &mut HeaderMap, ttl_secs: u64) {
 }
 
 fn resolve_ttl_secs(policy: &EffectiveCachePolicy, resp_headers: &HeaderMap) -> Option<u64> {
-    if !policy.respect_cache_control {
-        return if policy.override_ttl_secs > 0 {
-            Some(policy.override_ttl_secs.min(MAX_CACHE_TTL_SECS))
-        } else {
-            None
-        };
-    }
+    // Forced lifetime may override freshness, never an explicit privacy prohibition.
     if !resp_headers.contains_key(header::CACHE_CONTROL) && has_pragma_no_cache(resp_headers) {
         return None;
     }
     let cc = parse_cache_control(resp_headers);
     if cc.no_store || cc.private || cc.no_cache {
         return None;
+    }
+    if !policy.respect_cache_control {
+        return if policy.override_ttl_secs > 0 {
+            Some(policy.override_ttl_secs.min(MAX_CACHE_TTL_SECS))
+        } else {
+            None
+        };
     }
     let age = parse_age_secs(resp_headers);
     if let Some(s) = cc.s_maxage {
@@ -1362,6 +1386,37 @@ mod tests {
             &gz_h,
             Bytes::from_static(b"gz"),
         ));
+    }
+
+    #[test]
+    fn audit_generation_switch_discards_and_rejects_late_writes() {
+        let policy = enabled_policy();
+        let cache = EdgeCache::new(policy.max_memory_bytes, policy.max_entries);
+        let req = HeaderMap::new();
+        let mut headers = HeaderMap::new();
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=60"));
+        let old_namespace = "@generation:0|web";
+        let old_key = build_base_cache_key(old_namespace, "https", "example.com", "/", false);
+        assert!(cache.store(&policy, &old_key, &req, StatusCode::OK, &headers, Bytes::from_static(b"old")));
+        assert!(matches!(cache.lookup(&policy, old_namespace, "https", &Method::GET, "example.com", "/", &req), CacheLookup::Hit { .. }));
+        let generation = cache.rotate_generation();
+        assert_eq!(generation, 1);
+        assert!(!cache.store(&policy, &old_key, &req, StatusCode::OK, &headers, Bytes::from_static(b"late")));
+        assert!(matches!(cache.lookup(&policy, old_namespace, "https", &Method::GET, "example.com", "/", &req), CacheLookup::Bypass));
+        assert!(matches!(cache.lookup(&policy, "@generation:1|web", "https", &Method::GET, "example.com", "/", &req), CacheLookup::Miss { .. }));
+        assert_eq!(cache.stats().current_entries, 0);
+    }
+
+    #[test]
+    fn audit_forced_ttl_respects_explicit_privacy_directives() {
+        let mut policy = enabled_policy();
+        policy.respect_cache_control = false;
+        for value in ["private, max-age=60", "no-store", "no-cache"] {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(value));
+            assert!(!EdgeCache::response_headers_cacheable(&policy, StatusCode::OK, &headers), "{value}");
+        }
+        assert!(EdgeCache::response_headers_cacheable(&policy, StatusCode::OK, &HeaderMap::new()));
     }
 
     #[test]

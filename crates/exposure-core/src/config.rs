@@ -141,7 +141,7 @@ pub struct NodeCacheConfig {
     /// Serve stale cached content for up to N seconds if upstream fails with 5xx / timeout (default 300s).
     #[serde(default = "default_cache_stale_if_error_secs")]
     pub stale_if_error_secs: u64,
-    /// Respect upstream Cache-Control/Expires/Pragma headers (default true). When true, responses without explicit freshness headers are NOT cached.
+    /// Respect upstream freshness headers (default true). With false, forced TTL applies, but explicit private/no-store/no-cache remain prohibited.
     #[serde(default = "default_true")]
     pub respect_cache_control: bool,
     /// Ignore URL query string when computing cache keys (default false).
@@ -2208,6 +2208,12 @@ pub struct ControlConfig {
     #[serde(default)]
     pub role: ControlRole,
     pub panel_listen_addr: String,
+    /// Browser-visible origin (e.g. https://control.example.com), especially behind a reverse proxy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub panel_public_origin: Option<String>,
+    /// Socket peers authorized to supply sanitized X-Forwarded-* headers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trusted_proxy_ips: Vec<std::net::IpAddr>,
     /// Optional TLS configuration for the Control Admin Panel & API.
     #[serde(default)]
     pub tls: Option<ControlTlsConfig>,

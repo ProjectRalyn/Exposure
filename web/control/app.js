@@ -45,7 +45,8 @@ const appState = {
   autoRefreshMs: 30000,
   refreshTimer: null,
   heartbeatTimer: null,
-  refreshInFlight: false,
+  refreshInFlight: 0,
+  refreshGeneration: 0,
   heartbeatInFlight: false,
 };
 
@@ -255,14 +256,21 @@ function updateDeployBar() {
   const changes = store.dirty ? store.computeDiff() : [];
   const pill = el("deploy-status-pill");
   if (pill) {
-    const nextCls = `pill ${store.dirty ? "warn" : "ok"}`;
+    const status = store.saving ? "saving" : store.dirty ? "dirty" : store.publicationState;
+    const nextCls = `pill ${status === "deployed" ? "ok" : status === "partial" ? "err" : "warn"}`;
     if (pill.className !== nextCls) pill.className = nextCls;
     patchText(
       pill,
-      store.dirty
-        ? t("{count} pending change(s)", { count: Math.max(1, changes.length) })
-        : t("All changes deployed")
+      status === "saving" ? t("Saving or deploying…")
+        : status === "dirty" ? t("{count} pending change(s)", { count: Math.max(1, changes.length) })
+        : status === "deployed" ? t("All changes deployed")
+        : status === "saved" ? t("Draft saved, deployment pending")
+        : status === "partial" ? t("Deployment incomplete")
+        : t("Deployment status unknown")
     );
+  }
+  for (const id of ["btn-global-save-draft", "btn-global-deploy", "btn-global-deploy-dns", "btn-global-discard"]) {
+    if (el(id)) el(id).disabled = store.saving;
   }
   if (el("btn-global-undo")) el("btn-global-undo").disabled = store.undoStack.length === 0;
   if (el("btn-global-redo")) el("btn-global-redo").disabled = store.redoStack.length === 0;
@@ -403,7 +411,8 @@ function renderActiveTabOnly(reason = "render") {
 
 async function refreshCurrentTab(opts = {}) {
   if (appState.refreshInFlight && opts.background) return;
-  appState.refreshInFlight = true;
+  const generation = ++appState.refreshGeneration;
+  appState.refreshInFlight += 1;
   try {
     const tab = appState.activeTab;
     const ctrl = getViewController(tab);
@@ -417,6 +426,7 @@ async function refreshCurrentTab(opts = {}) {
     }
 
     const res = await ctrl.refresh(opts);
+    if (generation !== appState.refreshGeneration || tab !== appState.activeTab) return;
     if (tab === "overview" && res) {
       patchText(el("control-role-badge"), (res.role || "active").toUpperCase());
       updateBootstrapBadge(res.bootstrap_node);
@@ -429,9 +439,9 @@ async function refreshCurrentTab(opts = {}) {
     }
     updateDeployBar();
   } catch (e) {
-    if (!opts.background) showToast(e.message, true);
+    if (!opts.background && generation === appState.refreshGeneration) showToast(e.message, true);
   } finally {
-    appState.refreshInFlight = false;
+    appState.refreshInFlight -= 1;
   }
 }
 
@@ -487,6 +497,7 @@ async function handlePreflight() {
 }
 
 async function handleDeploy(push, syncDns = false) {
+  if (store.saving) return;
   try {
     const res = await store.deploy({ push, syncDns });
     if (push) {
