@@ -2047,16 +2047,21 @@ pub fn compute_release_revision(
     created_at_ms: i64,
 ) -> (String, String) {
     let mut h = Sha256::new();
-    h.update(b"exposure-release-v1\n");
-    h.update(topology_yaml.as_bytes());
-    h.update(b"\n");
-    h.update(crs_version.as_bytes());
-    h.update(b"\n");
-    h.update(parent_revision.unwrap_or("").as_bytes());
-    h.update(b"\n");
-    h.update(release_seq.to_string().as_bytes());
-    h.update(b"\n");
-    h.update(created_at_ms.to_string().as_bytes());
+    h.update(b"exposure-release-v2");
+    for field in [topology_yaml, crs_version] {
+        h.update((field.len() as u64).to_be_bytes());
+        h.update(field.as_bytes());
+    }
+    match parent_revision {
+        Some(v) => {
+            h.update([1u8]);
+            h.update((v.len() as u64).to_be_bytes());
+            h.update(v.as_bytes());
+        }
+        None => h.update([0u8]),
+    }
+    h.update(release_seq.to_be_bytes());
+    h.update(created_at_ms.to_be_bytes());
     let full = hex::encode(h.finalize());
     let short = full[..8].to_string();
     (short, full)
@@ -2620,6 +2625,7 @@ impl Default for ServiceSpec {
 
 /// High-level topology table edited in Control and compiled into per-node configs.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct TopologySpec {
     #[serde(default)]
     pub defaults: TopologyDefaults,
@@ -2654,6 +2660,7 @@ pub struct TopologySpec {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct TopologyNodeSpec {
     #[serde(default)]
     pub roles: NodeRoles,

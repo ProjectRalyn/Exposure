@@ -76,11 +76,17 @@ impl GeoIpDatabase {
 
         if let Some(csv) = ipv4_csv {
             for line in csv.lines() {
+                if v4.len() + v6.len() >= MAX_GEOIP_BINARY_RANGES {
+                    break;
+                }
                 parse_csv_line_into(line, &mut v4, &mut v6);
             }
         }
         if let Some(csv) = ipv6_csv {
             for line in csv.lines() {
+                if v4.len() + v6.len() >= MAX_GEOIP_BINARY_RANGES {
+                    break;
+                }
                 parse_csv_line_into(line, &mut v4, &mut v6);
             }
         }

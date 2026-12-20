@@ -434,8 +434,13 @@ impl EdgeCache {
         if resp_headers.contains_key(header::SET_COOKIE) {
             return false;
         }
-        // Refuse `Vary: *` (RFC 9111 §4.1)
-        if parse_vary_headers(resp_headers).is_none() {
+        // Refuse `Vary: *` (RFC 9111 §4.1) and any Vary on ingress-managed forwarding
+        // headers. The cache computes Vary signatures before ingress rewrites those headers,
+        // so caching such responses would let a client poison another client's variant.
+        let Some(vary_headers) = parse_vary_headers(resp_headers) else {
+            return false;
+        };
+        if vary_headers.iter().any(|h| is_ingress_managed_header(h)) {
             return false;
         }
         if let Some(cl) = resp_headers
@@ -601,6 +606,10 @@ impl EdgeCache {
     ) -> Option<Arc<CachedEntry>> {
         if not_modified_headers.contains_key(header::SET_COOKIE)
             || parse_vary_headers(not_modified_headers).is_none()
+            || old_entry
+                .vary_headers
+                .iter()
+                .any(|h| is_ingress_managed_header(h))
         {
             let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
             st.remove_entry(base_key, &old_entry.vary_signature);
@@ -609,7 +618,11 @@ impl EdgeCache {
 
         if not_modified_headers.contains_key(header::VARY) {
             let new_vary = parse_vary_headers(not_modified_headers);
-            if new_vary.as_ref() != Some(&old_entry.vary_headers) {
+            if new_vary.as_ref() != Some(&old_entry.vary_headers)
+                || new_vary
+                    .as_ref()
+                    .is_some_and(|v| v.iter().any(|h| is_ingress_managed_header(h)))
+            {
                 return None;
             }
         }
@@ -1082,6 +1095,24 @@ fn request_has_nonidentity_accept_encoding(req_headers: &HeaderMap) -> bool {
         }
     }
     false
+}
+
+/// Headers rewritten or injected by ingress after the cache computes its Vary signature.
+fn is_ingress_managed_header(name: &str) -> bool {
+    matches!(
+        name,
+        "x-forwarded-for"
+            | "x-real-ip"
+            | "x-forwarded-proto"
+            | "x-forwarded-host"
+            | "x-forwarded-port"
+            | "forwarded"
+            | "true-client-ip"
+            | "cf-connecting-ip"
+            | "x-original-url"
+            | "x-rewrite-url"
+            | "x-ray-id"
+    )
 }
 
 /// Returns `None` if `Vary: *` (uncacheable); otherwise returns sorted lowercase Vary header names.
@@ -1877,4 +1908,18 @@ mod tests {
         assert!(can_revalidate_304(&entry, &client_v1, &HeaderMap::new(), false));
         assert!(can_revalidate_304(&entry, &HeaderMap::new(), &HeaderMap::new(), true));
     }
+
+    #[test]
+    fn cache_refuses_vary_on_ingress_managed_headers() {
+        let policy = enabled_policy();
+        let mut headers = HeaderMap::new();
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=60"));
+        headers.insert(header::VARY, HeaderValue::from_static("X-Forwarded-For"));
+        assert!(!EdgeCache::response_headers_cacheable(&policy, StatusCode::OK, &headers));
+        let mut safe = HeaderMap::new();
+        safe.insert(header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=60"));
+        safe.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+        assert!(EdgeCache::response_headers_cacheable(&policy, StatusCode::OK, &safe));
+    }
+
 }

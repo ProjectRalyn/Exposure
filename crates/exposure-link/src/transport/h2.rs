@@ -174,6 +174,17 @@ async fn serve_h2_conn<S>(
             }
 
             let (app_end, bridge_end) = tokio::io::duplex(DUPLEX_BUF);
+            // Admit the stream before spawning body-reading work. If the listener queue is
+            // full, fail fast instead of blocking the HTTP/2 service handler indefinitely.
+            if tx.try_send((Box::pin(app_end) as BoxedStream, peer)).is_err() {
+                let empty_rd = tokio::io::split(tokio::io::duplex(64).0).0;
+                return Ok::<_, std::convert::Infallible>(
+                    Response::builder()
+                        .status(StatusCode::SERVICE_UNAVAILABLE)
+                        .body(reader_to_body(empty_rd))
+                        .unwrap(),
+                );
+            }
             let (bridge_rd, mut bridge_wr) = tokio::io::split(bridge_end);
 
             let mut req_body = req.into_body();
@@ -193,8 +204,6 @@ async fn serve_h2_conn<S>(
                 let _ = bridge_wr.shutdown().await;
             });
 
-            let _ = tx.send((Box::pin(app_end) as BoxedStream, peer)).await;
-
             Ok::<_, std::convert::Infallible>(
                 Response::builder()
                     .status(StatusCode::OK)
@@ -209,6 +218,7 @@ async fn serve_h2_conn<S>(
     server_builder
         .timer(TokioTimer::new())
         .adaptive_window(true)
+        .max_concurrent_streams(64)
         .keep_alive_interval(Some(std::time::Duration::from_secs(20)))
         .keep_alive_timeout(std::time::Duration::from_secs(10));
     if let Err(e) = server_builder.serve_connection(io, svc).await {
@@ -255,6 +265,7 @@ impl Transport for H2Transport {
         let expected_path = Arc::new(ep.path.clone());
 
         let (tx, rx) = mpsc::channel(128);
+        let accept_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(super::MAX_CONCURRENT_ACCEPT_TASKS));
         let accept_task = tokio::spawn(async move {
             loop {
                 if tx.is_closed() {
@@ -262,11 +273,16 @@ impl Transport for H2Transport {
                 }
                 match tcp_listener.accept().await {
                     Ok((tcp, peer)) => {
+                        let Ok(permit) = std::sync::Arc::clone(&accept_sem).try_acquire_owned() else {
+                            tracing::debug!(%peer, "h2 listener accept limit reached; dropping connection");
+                            continue;
+                        };
                         let _ = tcp.set_nodelay(true);
                         let acc = acceptor.clone();
                         let path = expected_path.clone();
                         let tx_c = tx.clone();
                         tokio::spawn(async move {
+                            let _permit = permit;
                             if let Some(a) = acc {
                                 match tokio::time::timeout(CONNECT_TIMEOUT, a.accept(tcp)).await {
                                     Ok(Ok(tls)) => serve_h2_conn(tls, peer, path, tx_c).await,

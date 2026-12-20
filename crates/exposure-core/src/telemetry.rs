@@ -278,8 +278,34 @@ pub fn sanitize_and_redact_query(raw: &str) -> String {
     if trimmed.is_empty() {
         return String::new();
     }
+    fn decode_query_key(raw: &str) -> String {
+        let bytes = raw.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%' && i + 2 < bytes.len() {
+                let hex = |b: u8| -> Option<u8> {
+                    match b {
+                        b'0'..=b'9' => Some(b - b'0'),
+                        b'a'..=b'f' => Some(b - b'a' + 10),
+                        b'A'..=b'F' => Some(b - b'A' + 10),
+                        _ => None,
+                    }
+                };
+                if let (Some(h), Some(l)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                    out.push((h << 4) | l);
+                    i += 3;
+                    continue;
+                }
+            }
+            out.push(if bytes[i] == b'+' { b' ' } else { bytes[i] });
+            i += 1;
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
     let mut parts = Vec::new();
-    for pair in trimmed.split('&').take(64) {
+    for pair in trimmed.split(['&', ';']).take(64) {
         if pair.is_empty() {
             continue;
         }
@@ -288,7 +314,7 @@ pub fn sanitize_and_redact_query(raw: &str) -> String {
             .filter(|c| !c.is_control() || *c == ' ')
             .collect();
         if let Some((k, v)) = clean_pair.split_once('=') {
-            let kl = k.trim().to_ascii_lowercase();
+            let kl = decode_query_key(k.trim()).to_ascii_lowercase();
             let sensitive = SENSITIVE_QUERY_KEYS.iter().any(|s| kl.contains(s));
             if sensitive {
                 parts.push(format!("{}=[REDACTED]", k.trim()));
@@ -706,16 +732,22 @@ impl MinuteSummary {
             self.client_fp_verified = self.client_fp_verified.saturating_add(1);
         }
         if let Some(ref d) = rec.device_type {
-            let e = self.device_counts.entry(d.clone()).or_insert(0);
-            *e = e.saturating_add(1);
+            if self.device_counts.len() < 64 || self.device_counts.contains_key(d) {
+                let e = self.device_counts.entry(d.clone()).or_insert(0);
+                *e = e.saturating_add(1);
+            }
         }
         if let Some(ref b) = rec.browser_family {
-            let e = self.browser_counts.entry(b.clone()).or_insert(0);
-            *e = e.saturating_add(1);
+            if self.browser_counts.len() < 64 || self.browser_counts.contains_key(b) {
+                let e = self.browser_counts.entry(b.clone()).or_insert(0);
+                *e = e.saturating_add(1);
+            }
         }
         if let Some(ref o) = rec.os_family {
-            let e = self.os_counts.entry(o.clone()).or_insert(0);
-            *e = e.saturating_add(1);
+            if self.os_counts.len() < 64 || self.os_counts.contains_key(o) {
+                let e = self.os_counts.entry(o.clone()).or_insert(0);
+                *e = e.saturating_add(1);
+            }
         }
         self.bytes_in = self.bytes_in.saturating_add(rec.bytes_in);
         self.bytes_out = self.bytes_out.saturating_add(rec.bytes_out);
@@ -1295,6 +1327,8 @@ impl FingerprintObservation {
         self.ip_prefix = clean_fp_str(&self.ip_prefix, 64);
         self.fp_hash = clean_fp_str(&self.fp_hash, 32);
         self.fp_source = clean_fp_str(&self.fp_source, 16);
+        self.node_tag = clean_fp_str(&self.node_tag, 64);
+        self.service_tag = clean_fp_str(&self.service_tag, 128);
         self.host = clean_fp_str(&self.host, 128);
         self.user_agent = clean_fp_str(&self.user_agent, 320);
         self.accept_language = clean_fp_str(&self.accept_language, 64);
@@ -1899,4 +1933,13 @@ mod tests {
         assert_eq!(sum.blocked, 1, "evilpot diversion is a mitigation");
         assert_eq!(sum.evilpot_hits, 1);
     }
+
+    #[test]
+    fn query_redaction_handles_semicolon_and_percent_encoded_keys() {
+        let redacted = sanitize_and_redact_query("a=1;token=secret&%74oken=hidden");
+        assert!(!redacted.contains("secret"));
+        assert!(!redacted.contains("hidden"));
+        assert!(redacted.contains("token=[REDACTED]"));
+    }
+
 }

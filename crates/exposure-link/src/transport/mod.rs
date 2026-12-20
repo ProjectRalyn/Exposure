@@ -27,6 +27,8 @@ pub use unix::UnixTransport;
 pub use ws::WsTransport;
 
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Per-listener cap on concurrent pre-auth transport accept/handshake tasks.
+pub(crate) const MAX_CONCURRENT_ACCEPT_TASKS: usize = 256;
 
 pub trait TransportStream: AsyncRead + AsyncWrite + Unpin + Send + 'static {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> TransportStream for T {}

@@ -609,11 +609,22 @@ pub async fn server_hello<S: AsyncRead + AsyncWrite + Unpin>(
             if let Some(ref expected_addr) = peer.expected_client_addr {
                 if !ip_matches_cidrs(remote_addr.ip(), std::slice::from_ref(expected_addr)) {
                     let msg = format!(
-                        "tunnel peer {} connected from unexpected client addr {} (expected {}), keeping connection",
+                        "tunnel peer {} connected from unexpected client addr {} (expected {})",
                         hello.node_tag, remote_addr, expected_addr
                     );
                     warn!("{msg}");
-                    warning = Some(msg);
+                    let ack = build_signed_ack(
+                        keypair,
+                        noise_handshake_hash,
+                        &hello.nonce,
+                        local_tag,
+                        false,
+                        false,
+                        false,
+                        Some(msg.clone()),
+                    );
+                    let _ = write_json_frame(stream, &ack).await;
+                    return Err(ExposureError::Auth(msg));
                 }
             }
         } else {

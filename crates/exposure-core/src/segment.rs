@@ -112,7 +112,7 @@ impl<T: Serialize> SegmentWriter<T> {
         let rand_suffix = crate::crypto::generate_random_secret_hex(8);
         let tmp_path = Path::new(&self.cfg.dir).join(format!(".{filename}.{rand_suffix}.tmp"));
 
-        {
+        let write_res: Result<()> = (|| {
             let mut opts = OpenOptions::new();
             opts.write(true).create_new(true);
             #[cfg(unix)]
@@ -126,9 +126,16 @@ impl<T: Serialize> SegmentWriter<T> {
                 file.write_all(b"\n")?;
             }
             file.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e);
         }
-
-        fs::rename(&tmp_path, &final_path)?;
+        if let Err(e) = fs::rename(&tmp_path, &final_path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e.into());
+        }
         self.buffer.clear();
         self.pending_bytes = 0;
         self.enforce_limits()?;
@@ -217,7 +224,7 @@ pub fn write_json_snapshot_atomic<T: Serialize>(path: &Path, value: &T) -> Resul
     // Random suffix + `create_new` prevents symlink-follow/truncation in a shared directory.
     let rand_suffix = crate::crypto::generate_random_secret_hex(8);
     let tmp_path = path.with_file_name(format!(".{file_name}.{rand_suffix}.tmp"));
-    {
+    let write_res: Result<()> = (|| {
         let mut opts = OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
@@ -228,8 +235,16 @@ pub fn write_json_snapshot_atomic<T: Serialize>(path: &Path, value: &T) -> Resul
         let mut f = opts.open(&tmp_path)?;
         f.write_all(&bytes)?;
         f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
     }
-    fs::rename(&tmp_path, path)?;
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e.into());
+    }
     Ok(())
 }
 

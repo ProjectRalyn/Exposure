@@ -69,6 +69,8 @@ pub struct NodeRuntime {
     connected_control_tag: Arc<RwLock<Option<String>>>,
     /// Monotonic `issued_at` per domain for `CertBundle` anti-rollback protection.
     cert_last_issued_at: Arc<DashMap<String, i64>>,
+    /// Serializes CertBundle validation/persistence so out-of-order bundles cannot race.
+    cert_bundle_lock: Arc<Mutex<()>>,
     /// Unified spent `request_id` cache for Control-signed command replay protection.
     used_control_cmd_ids: Arc<DashMap<String, i64>>,
     /// Bounds concurrent active bootstrap forwards handled on a bootstrap relay node.
@@ -108,6 +110,32 @@ fn load_persisted_certs_from_dir(cert_resolver: &DynamicCertResolver, dir: &Path
             }
         }
     }
+}
+
+fn load_cert_watermarks_from_dir(dir: &Path) -> DashMap<String, i64> {
+    let map = DashMap::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return map;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Some(stem) = fname.strip_suffix(".issued_at") else {
+            continue;
+        };
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        if let Ok(issued_at) = raw.trim().parse::<i64>() {
+            let domain = stem.replace("_wildcard_", "*");
+            if !domain.is_empty() {
+                map.insert(domain, issued_at);
+            }
+        }
+    }
+    map
 }
 
 /// Map an AbuseIPDB report outcome onto the wire response: `(ok, outcome token, operator detail)`.
@@ -195,6 +223,12 @@ impl NodeRuntime {
         if let Some(ref dir_str) = config.ingress.cert_store_dir {
             load_persisted_certs_from_dir(&cert_resolver, Path::new(dir_str));
         }
+        let cert_last_issued_at = config
+            .ingress
+            .cert_store_dir
+            .as_deref()
+            .map(|dir| load_cert_watermarks_from_dir(Path::new(dir)))
+            .unwrap_or_default();
 
         let link_manager = LinkManager::new(
             &config.node_tag,
@@ -277,7 +311,8 @@ impl NodeRuntime {
             last_reload_status: Arc::new(RwLock::new((true, None))),
             passphrase: Arc::new(RwLock::new(passphrase_state)),
             connected_control_tag: Arc::new(RwLock::new(None)),
-            cert_last_issued_at: Arc::new(DashMap::new()),
+            cert_last_issued_at: Arc::new(cert_last_issued_at),
+            cert_bundle_lock: Arc::new(Mutex::new(())),
             used_control_cmd_ids: Arc::new(DashMap::new()),
             bootstrap_fwd_sem: Arc::new(Semaphore::new(16)),
             egress_hc_started: AtomicBool::new(false),
@@ -467,9 +502,20 @@ impl NodeRuntime {
     ) {
         let rt = Arc::clone(self);
         tokio::spawn(async move {
+            // Bound concurrent slow special-frame handlers (preflight probes, SQLite ingest,
+            // config reloads) so an authenticated peer cannot accumulate unbounded tasks.
+            let handler_sem = Arc::new(Semaphore::new(64));
             while let Some(incoming) = rx.recv().await {
+                let Ok(permit) = Arc::clone(&handler_sem).try_acquire_owned() else {
+                    warn!(
+                        node = %rt.node_tag(),
+                        "dropped special frame: concurrent handler limit reached"
+                    );
+                    continue;
+                };
                 let rt2 = Arc::clone(&rt);
                 tokio::spawn(async move {
+                    let _permit = permit;
                     rt2.handle_local_special_frame(incoming).await;
                 });
             }
@@ -479,6 +525,7 @@ impl NodeRuntime {
     async fn handle_local_special_frame(self: &Arc<Self>, incoming: IncomingSpecialFrame) {
         let frame = incoming.frame;
         let reply_kind = incoming.stream_kind;
+        let authenticated_remote_tag = incoming.remote_node_tag.clone();
 
         let reply_payload: Option<SpecialPayload> = match frame.payload.clone() {
             SpecialPayload::PreflightReq(bundle) => {
@@ -549,6 +596,7 @@ impl NodeRuntime {
                         &cfg.roles,
                         &pk,
                         cfg.config_sequence,
+                        &cfg.config_revision,
                         &neighbors,
                     );
                     let signature = self.keypair.sign_b64(&signing);
@@ -577,9 +625,19 @@ impl NodeRuntime {
                 if !incoming.authenticated {
                     None
                 } else if let Some(maint) = self.maintainer.read().await.clone() {
+                    // Attribute telemetry to the authenticated link peer, never to a
+                    // payload-supplied tag that any authenticated node could spoof.
+                    if !from_node.trim().is_empty() && from_node != authenticated_remote_tag {
+                        warn!(
+                            node = %self.node_tag(),
+                            claimed = %from_node,
+                            authenticated = %authenticated_remote_tag,
+                            "LogBatch from_node does not match authenticated peer; using peer tag"
+                        );
+                    }
                     let accepted = maint
                         .ingest_log_batch(
-                            &from_node,
+                            &authenticated_remote_tag,
                             records,
                             minute_summaries,
                             fingerprints,
@@ -815,7 +873,15 @@ impl NodeRuntime {
                     Arc::clone(&self.bootstrap_fwd_sem).try_acquire_owned()
                 {
                     let ctrl_tag = self.connected_control_tag.read().await.clone();
-                    if let Some(ctrl) = ctrl_tag {
+                    let active_ctrl = match ctrl_tag {
+                        Some(ctrl) if self.link_manager.has_active_session_for_node(&ctrl) => Some(ctrl),
+                        Some(_) => {
+                            *self.connected_control_tag.write().await = None;
+                            None
+                        }
+                        None => None,
+                    };
+                    if let Some(ctrl) = active_ctrl {
                         let fwd_frame = SpecialFrame::new(
                             Uuid::new_v4().to_string(),
                             vec![self.node_tag(), ctrl],
@@ -1118,14 +1184,18 @@ impl NodeRuntime {
                     // Direct Control connection already authenticated via local passphrase or trusted link key
                     let cur_pass = self.passphrase.read().await.clone();
                     match (cur_pass, reply_proof.as_deref()) {
-                        (Some(p), Some(rp)) if !p.revoked => verify_bootstrap_reply_proof(
-                            &p.phrase,
-                            &pk,
-                            &link_pk,
-                            &self.node_tag(),
-                            &nonce,
-                            rp,
-                        ),
+                        (Some(p), Some(rp))
+                            if !p.revoked && Utc::now().timestamp() <= p.expires_at =>
+                        {
+                            verify_bootstrap_reply_proof(
+                                &p.phrase,
+                                &pk,
+                                &link_pk,
+                                &self.node_tag(),
+                                &nonce,
+                                rp,
+                            )
+                        }
                         // If Control already matched trusted_control_pubkeys on reconnect, allow only
                         // the already-pinned signing key. When no signing key is pinned yet, fail
                         // closed (the passphrase-proof arm above is the only way to install one).
@@ -1725,7 +1795,7 @@ impl NodeRuntime {
             issued_at,
             expires_at,
             &target_node_tag,
-            peer_tag.as_deref().unwrap_or(""),
+            peer_tag.as_deref(),
         );
         if let Err(err) = self
             .verify_control_signed_cmd(
@@ -2337,8 +2407,14 @@ impl NodeRuntime {
         if new_cfg.control_link_public_key.is_none() {
             new_cfg.control_link_public_key = control_link_pk;
         }
+        let current_secret = self.keypair.secret_key_b64();
         if new_cfg.identity_secret_key.is_empty() {
-            new_cfg.identity_secret_key = self.keypair.secret_key_b64();
+            new_cfg.identity_secret_key = current_secret;
+        } else if new_cfg.identity_secret_key != current_secret {
+            return Err(ExposureError::Config(
+                "identity_secret_key cannot be changed by hot reload; restart the node instead"
+                    .into(),
+            ));
         }
 
         // Commit the top-level snapshot only after live components and disk agree.
@@ -2383,6 +2459,9 @@ impl NodeRuntime {
         maintainer_tag: &str,
         signature: &str,
     ) -> Result<()> {
+        // Serialize validation + anti-rollback watermark + persistence per node so concurrent
+        // CertBundle frames cannot race past the monotonic issued_at check.
+        let _cert_guard = self.cert_bundle_lock.lock().await;
         validate_dns_domain(domain)?;
         if target_node_tag != self.node_tag() {
             return Err(ExposureError::Auth(format!(
@@ -2430,17 +2509,17 @@ impl NodeRuntime {
         );
         verify_signature_b64(&trusted.public_key, &signing, signature)?;
 
-        // Hot-reload into TLS SNI resolver first (validates PEM + keys_match before touching disk)
-        self.cert_resolver
-            .load_from_pem(domain, cert_pem, key_pem)?;
-        self.cert_last_issued_at.insert(norm_domain, issued_at);
+        // Validate PEM/key match in an isolated resolver before mutating live state or disk.
+        let validator = DynamicCertResolver::new();
+        validator.load_from_pem(domain, cert_pem, key_pem)?;
 
-        // Persist to disk with atomic 0600 permissions for private key
+        // Persist to disk with atomic 0600 permissions before publishing to the live resolver.
         if let Some(ref dir_str) = cfg.ingress.cert_store_dir {
             let dir = PathBuf::from(dir_str);
             let safe = domain.replace('*', "_wildcard_");
             let cert_owned = cert_pem.to_string();
             let key_owned = key_pem.to_string();
+            let issued_owned = issued_at.to_string();
             tokio::task::spawn_blocking(move || -> Result<()> {
                 std::fs::create_dir_all(&dir)?;
                 write_secret_file_atomic(
@@ -2451,11 +2530,19 @@ impl NodeRuntime {
                     &dir.join(format!("{safe}.key.pem")),
                     key_owned.as_bytes(),
                 )?;
+                write_secret_file_atomic(
+                    &dir.join(format!("{safe}.issued_at")),
+                    issued_owned.as_bytes(),
+                )?;
                 Ok(())
             })
             .await
             .map_err(|e| ExposureError::Storage(format!("cert persist join: {e}")))??;
         }
+
+        self.cert_resolver
+            .load_from_pem(domain, cert_pem, key_pem)?;
+        self.cert_last_issued_at.insert(norm_domain, issued_at);
         Ok(())
     }
 
@@ -2533,13 +2620,16 @@ impl NodeRuntime {
                     {
                         let ctrl_link_pk =
                             control_link_public_key.unwrap_or_else(|| ctrl_pk.clone());
-                        // Mutual authentication: verify Control proved knowledge of our onboarding passphrase!
-                        if verify_bootstrap_reply_proof(
+                        // Mutual authentication: verify Control proved knowledge of our onboarding passphrase
+                        // and bound the proof to the nonce we generated for this attempt.
+                        if reply_nonce != nonce {
+                            warn!(node = %rt.node_tag(), "active bootstrap rejected BootstrapReply with mismatched nonce");
+                        } else if verify_bootstrap_reply_proof(
                             &pass,
                             &ctrl_pk,
                             &ctrl_link_pk,
                             &rt.node_tag(),
-                            &reply_nonce,
+                            &nonce,
                             &rp,
                         ) {
                             if let Err(e) = rt
@@ -2611,18 +2701,22 @@ impl NodeRuntime {
 
         if is_local_maint {
             if let Some(maint) = local_maint {
-                let _ = maint
+                let accepted = maint
                     .ingest_log_batch(
                         &self_tag,
-                        batch.records,
-                        batch.summaries,
-                        batch.fingerprints,
-                        batch.evilpot_sessions,
-                        batch.evilpot_events,
-                        batch.ban_records,
-                        batch.alerts,
+                        batch.records.clone(),
+                        batch.summaries.clone(),
+                        batch.fingerprints.clone(),
+                        batch.evilpot_sessions.clone(),
+                        batch.evilpot_events.clone(),
+                        batch.ban_records.clone(),
+                        batch.alerts.clone(),
                     )
                     .await;
+                if accepted == 0 {
+                    warn!(node = %self_tag, "local maintainer rejected log batch; requeuing");
+                    self.logger.requeue_batch_for_maintainer(batch).await;
+                }
             }
             return;
         }
@@ -2659,15 +2753,41 @@ impl NodeRuntime {
                     alerts: alert_chunk.clone(),
                 },
             );
+            let sent_total = rec_chunk.len()
+                + sum_chunk.len()
+                + fp_chunk.len()
+                + es_chunk.len()
+                + ee_chunk.len()
+                + ban_chunk.len()
+                + alert_chunk.len();
             let acked = match self
                 .forwarder
                 .send_special_rpc(frame, Duration::from_secs(10))
                 .await
             {
                 Ok(SpecialFrame {
-                    payload: SpecialPayload::LogAck { .. },
+                    payload: SpecialPayload::LogAck { accepted },
                     ..
-                }) => true,
+                }) => {
+                    if accepted == 0 && sent_total > 0 {
+                        warn!(
+                            node = %self_tag,
+                            sent = sent_total,
+                            "maintainer rejected log batch (accepted=0); requeuing"
+                        );
+                        false
+                    } else {
+                        if accepted < sent_total {
+                            warn!(
+                                node = %self_tag,
+                                sent = sent_total,
+                                accepted,
+                                "maintainer accepted partial log batch"
+                            );
+                        }
+                        true
+                    }
+                }
                 Ok(other) => {
                     warn!(reply = ?other.payload, "unexpected reply to LogBatch; requeuing unsent batches");
                     false
