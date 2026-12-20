@@ -187,6 +187,7 @@ struct StartedListener {
 struct H3BodyState {
     received_data: AtomicBool,
     ended: AtomicBool,
+    has_trailers: AtomicBool,
 }
 
 struct H3RecvBody {
@@ -209,20 +210,23 @@ impl Body for H3RecvBody {
     }
 
     fn is_end_stream(&self) -> bool {
-        if self.content_length == Some(0) {
-            return true;
+        if matches!(self.content_length, Some(n) if n > 0) {
+            return false;
         }
-        self.content_length.is_none()
-            && self.state.ended.load(Ordering::Acquire)
+        self.state.ended.load(Ordering::Acquire)
             && !self.state.received_data.load(Ordering::Acquire)
+            && self.rx.is_empty()
     }
 
     fn size_hint(&self) -> hyper::body::SizeHint {
         if let Some(n) = self.content_length {
-            return hyper::body::SizeHint::with_exact(n);
+            if n > 0 {
+                return hyper::body::SizeHint::with_exact(n);
+            }
         }
         if self.state.ended.load(Ordering::Acquire)
             && !self.state.received_data.load(Ordering::Acquire)
+            && !self.state.has_trailers.load(Ordering::Acquire)
         {
             hyper::body::SizeHint::with_exact(0)
         } else {
@@ -236,6 +240,101 @@ impl Drop for H3RecvBody {
         if let Some(tx) = self.stop_tx.take() {
             let _ = tx.send(());
         }
+    }
+}
+
+const H3_EMPTY_BODY_PROBE_TIMEOUT: Duration = Duration::from_millis(50);
+
+enum H3BodyProbe {
+    NotProbed,
+    Data(Bytes),
+    End(Option<HeaderMap>),
+    Unknown,
+}
+
+trait H3BodyProbeSource {
+    fn probe_data<'a>(
+        &'a mut self,
+    ) -> Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = std::result::Result<Option<Bytes>, ()>,
+                > + Send
+                + 'a,
+        >,
+    >;
+
+    fn probe_trailers<'a>(
+        &'a mut self,
+    ) -> Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = std::result::Result<Option<HeaderMap>, ()>,
+                > + Send
+                + 'a,
+        >,
+    >;
+}
+
+fn buf_to_bytes(mut chunk: impl Buf) -> Bytes {
+    let mut buf = BytesMut::with_capacity(chunk.remaining());
+    while chunk.has_remaining() {
+        let s = chunk.chunk();
+        buf.put_slice(s);
+        let n = s.len();
+        chunk.advance(n);
+    }
+    buf.freeze()
+}
+
+impl H3BodyProbeSource for h3::server::RequestStream<h3_quinn::RecvStream, Bytes> {
+    fn probe_data<'a>(
+        &'a mut self,
+    ) -> Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = std::result::Result<Option<Bytes>, ()>,
+                > + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            match self.recv_data().await {
+                Ok(Some(chunk)) => Ok(Some(buf_to_bytes(chunk))),
+                Ok(None) => Ok(None),
+                Err(_) => Err(()),
+            }
+        })
+    }
+
+    fn probe_trailers<'a>(
+        &'a mut self,
+    ) -> Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = std::result::Result<Option<HeaderMap>, ()>,
+                > + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move { self.recv_trailers().await.map_err(|_| ()) })
+    }
+}
+
+/// Await a bounded first-event probe for retry-eligible H3 requests so emptiness is
+/// known synchronously before `MeshRequestRetry::capture` runs (no background-task race).
+async fn probe_h3_body<S: H3BodyProbeSource>(recv: &mut S) -> H3BodyProbe {
+    match tokio::time::timeout(H3_EMPTY_BODY_PROBE_TIMEOUT, async {
+        match recv.probe_data().await {
+            Ok(Some(chunk)) => H3BodyProbe::Data(chunk),
+            Ok(None) => H3BodyProbe::End(recv.probe_trailers().await.ok().flatten()),
+            Err(()) => H3BodyProbe::Unknown,
+        }
+    })
+    .await
+    {
+        Ok(probe) => probe,
+        Err(_) => H3BodyProbe::Unknown,
     }
 }
 
@@ -1224,58 +1323,85 @@ impl IngressServer {
 
         let (mut send_stream, mut recv_stream) = stream.split();
         let content_length = h3_declared_content_length(head_req.headers());
+        let retry_eligible_method = matches!(
+            *head_req.method(),
+            http::Method::GET | http::Method::HEAD | http::Method::OPTIONS
+        );
+        let probe = if retry_eligible_method && content_length.is_none_or(|n| n == 0) {
+            probe_h3_body(&mut recv_stream).await
+        } else {
+            H3BodyProbe::NotProbed
+        };
+        let (initial_chunk, probed_ended, probed_trailers, received_data) = match probe {
+            H3BodyProbe::Data(chunk) => {
+                let has_data = chunk.has_remaining();
+                (Some(chunk), false, None, has_data)
+            }
+            H3BodyProbe::End(trailers) => (None, true, trailers, false),
+            H3BodyProbe::Unknown | H3BodyProbe::NotProbed => (None, false, None, false),
+        };
         let body_state = Arc::new(H3BodyState {
-            received_data: AtomicBool::new(false),
-            ended: AtomicBool::new(false),
+            received_data: AtomicBool::new(received_data),
+            ended: AtomicBool::new(probed_ended),
+            has_trailers: AtomicBool::new(probed_trailers.is_some()),
         });
         let (tx, rx) =
             tokio::sync::mpsc::channel::<std::result::Result<Frame<Bytes>, hyper::Error>>(16);
-        let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
-
-        let recv_state = Arc::clone(&body_state);
-        tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = &mut stop_rx => {
-                        recv_stream.stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
+        let stop_tx = if probed_ended {
+            if let Some(trailers) = probed_trailers {
+                let _ = tx.try_send(Ok(Frame::trailers(trailers)));
+            }
+            drop(tx);
+            None
+        } else {
+            let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+            let recv_state = Arc::clone(&body_state);
+            tokio::spawn(async move {
+                if let Some(chunk) = initial_chunk {
+                    if chunk.has_remaining()
+                        && tx.send(Ok(Frame::data(chunk))).await.is_err()
+                    {
                         return;
                     }
-                    res = recv_stream.recv_data() => {
-                        match res {
-                            Ok(Some(mut chunk)) => {
-                                let mut buf = BytesMut::with_capacity(chunk.remaining());
-                                while chunk.has_remaining() {
-                                    let s = chunk.chunk();
-                                    buf.put_slice(s);
-                                    let n = s.len();
-                                    chunk.advance(n);
-                                }
-                                let bytes = buf.freeze();
-                                if !bytes.is_empty() {
-                                    recv_state.received_data.store(true, Ordering::Release);
-                                    if tx.send(Ok(Frame::data(bytes))).await.is_err() {
-                                        recv_stream.stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
-                                        return;
+                }
+                loop {
+                    tokio::select! {
+                        _ = &mut stop_rx => {
+                            recv_stream.stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
+                            return;
+                        }
+                        res = recv_stream.recv_data() => {
+                            match res {
+                                Ok(Some(chunk)) => {
+                                    let bytes = buf_to_bytes(chunk);
+                                    if !bytes.is_empty() {
+                                        recv_state.received_data.store(true, Ordering::Release);
+                                        if tx.send(Ok(Frame::data(bytes))).await.is_err() {
+                                            recv_stream.stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
+                                            return;
+                                        }
                                     }
                                 }
-                            }
-                            Ok(None) => break,
-                            Err(_) => {
-                                return;
+                                Ok(None) => break,
+                                Err(_) => {
+                                    return;
+                                }
                             }
                         }
                     }
                 }
-            }
-            if let Ok(Some(trailers)) = recv_stream.recv_trailers().await {
-                let _ = tx.send(Ok(Frame::trailers(trailers))).await;
-            }
-            recv_state.ended.store(true, Ordering::Release);
-        });
+                if let Ok(Some(trailers)) = recv_stream.recv_trailers().await {
+                    recv_state.has_trailers.store(true, Ordering::Release);
+                    let _ = tx.send(Ok(Frame::trailers(trailers))).await;
+                }
+                recv_state.ended.store(true, Ordering::Release);
+            });
+            Some(stop_tx)
+        };
 
         let body: ProxyBody = H3RecvBody {
             rx,
-            stop_tx: Some(stop_tx),
+            stop_tx,
             content_length,
             state: body_state,
         }
@@ -4415,7 +4541,8 @@ impl IngressServer {
                                 pooled_mesh_res = Some(Ok(resp.map(|b| b.boxed())))
                             }
                             Ok(Err(e)) => {
-                                self.mesh_h2_pool.remove(&mesh_key);
+                                self.mesh_h2_pool
+                                    .remove_if(&mesh_key, |_, s| s.is_closed());
                                 if let Some(bp) = req_retry.as_ref() {
                                     debug!(
                                         error = %e,
@@ -4441,7 +4568,8 @@ impl IngressServer {
                     }
                     Ok(Err(_)) => {
                         // Broken connection: evict so the next request reconnects.
-                        self.mesh_h2_pool.remove(&mesh_key);
+                        self.mesh_h2_pool
+                            .remove_if(&mesh_key, |_, s| s.is_closed());
                     }
                     Err(_) => {
                         // Temporarily saturated (stream concurrency): keep it for later reuse and
@@ -4483,7 +4611,8 @@ impl IngressServer {
                                 pooled_mesh_res = Some(Ok(resp.map(|b| b.boxed())))
                             }
                             Ok(Err(e)) => {
-                                self.mesh_h2_pool.remove(&mesh_key);
+                                self.mesh_h2_pool
+                                    .remove_if(&mesh_key, |_, s| s.is_closed());
                                 if let Some(bp) = req_retry.as_ref() {
                                     debug!(
                                         error = %e,
@@ -4508,7 +4637,8 @@ impl IngressServer {
                         }
                     }
                     Ok(Err(_)) => {
-                        self.mesh_h2_pool.remove(&mesh_key);
+                        self.mesh_h2_pool
+                            .remove_if(&mesh_key, |_, s| s.is_closed());
                     }
                     Err(_) => {
                         // Still saturated; the leader below will open another connection.
@@ -4761,7 +4891,8 @@ impl IngressServer {
                         {
                             Ok(Ok(resp)) => Ok(resp.map(|b| b.boxed())),
                             Ok(Err(e)) => {
-                                self.mesh_h2_pool.remove(&mesh_key);
+                                self.mesh_h2_pool
+                                    .remove_if(&mesh_key, |_, s| s.is_closed());
                                 Err((StatusCode::BAD_GATEWAY, format!("mesh h2 send: {e}")))
                             }
                             Err(_) => Err((
@@ -5836,7 +5967,7 @@ mod tests {
         // HTTP/3 request bodies must expose an accurate size hint so bodyless H3 GETs
         // are retried just like H1/H2 ones. Emptiness is only proven after the H3 stream
         // has ended without any DATA frames.
-        let make_h3 = |content_length, received_data, ended| {
+        let make_h3 = |content_length, received_data, ended, has_trailers| {
             let (tx, rx) = tokio::sync::mpsc::channel(1);
             let (stop_tx, _stop_rx) = tokio::sync::oneshot::channel();
             drop(tx);
@@ -5852,22 +5983,164 @@ mod tests {
                         state: Arc::new(H3BodyState {
                             received_data: AtomicBool::new(received_data),
                             ended: AtomicBool::new(ended),
+                            has_trailers: AtomicBool::new(has_trailers),
                         }),
                     }
                     .boxed(),
                 )
                 .unwrap()
         };
-        assert!(MeshRequestRetry::capture(&make_h3(None, false, true)).is_some());
-        assert!(MeshRequestRetry::capture(&make_h3(None, true, true)).is_none());
-        assert!(MeshRequestRetry::capture(&make_h3(None, false, false)).is_none());
-        assert!(MeshRequestRetry::capture(&make_h3(Some(0), false, false)).is_some());
-        assert!(MeshRequestRetry::capture(&make_h3(Some(5), false, true)).is_none());
+        assert!(MeshRequestRetry::capture(&make_h3(None, false, true, false)).is_some());
+        assert!(MeshRequestRetry::capture(&make_h3(None, true, true, false)).is_none());
+        assert!(MeshRequestRetry::capture(&make_h3(None, false, false, false)).is_none());
+        assert!(MeshRequestRetry::capture(&make_h3(None, false, true, true)).is_none());
+        assert!(MeshRequestRetry::capture(&make_h3(Some(0), false, true, false)).is_some());
+        assert!(MeshRequestRetry::capture(&make_h3(Some(0), false, false, false)).is_none());
+        assert!(MeshRequestRetry::capture(&make_h3(Some(0), false, true, true)).is_none());
+        assert!(MeshRequestRetry::capture(&make_h3(Some(5), false, true, false)).is_none());
 
         let mut no_cl = HeaderMap::new();
         assert_eq!(h3_declared_content_length(&no_cl), None);
         no_cl.insert(header::CONTENT_LENGTH, HeaderValue::from_static("5"));
         assert_eq!(h3_declared_content_length(&no_cl), Some(5));
+    }
+
+    struct MockH3ProbeSource {
+        data_rx: tokio::sync::mpsc::Receiver<Bytes>,
+        trailers: Option<HeaderMap>,
+    }
+
+    impl H3BodyProbeSource for MockH3ProbeSource {
+        fn probe_data<'a>(
+            &'a mut self,
+        ) -> Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = std::result::Result<Option<Bytes>, ()>,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async move { Ok(self.data_rx.recv().await) })
+        }
+
+        fn probe_trailers<'a>(
+            &'a mut self,
+        ) -> Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = std::result::Result<Option<HeaderMap>, ()>,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            let trailers = self.trailers.take();
+            Box::pin(async move { Ok(trailers) })
+        }
+    }
+
+    fn h3_request_from_probe(probe: H3BodyProbe) -> Request<ProxyBody> {
+        let (initial_chunk, ended, trailers, received_data) = match probe {
+            H3BodyProbe::Data(chunk) => {
+                let has_data = chunk.has_remaining();
+                (Some(chunk), false, None, has_data)
+            }
+            H3BodyProbe::End(trailers) => (None, true, trailers, false),
+            H3BodyProbe::Unknown | H3BodyProbe::NotProbed => (None, false, None, false),
+        };
+        let state = Arc::new(H3BodyState {
+            received_data: AtomicBool::new(received_data),
+            ended: AtomicBool::new(ended),
+            has_trailers: AtomicBool::new(trailers.is_some()),
+        });
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let stop_tx = if ended {
+            if let Some(trailers) = trailers {
+                let _ = tx.try_send(Ok(Frame::trailers(trailers)));
+            }
+            drop(tx);
+            None
+        } else {
+            let (stop_tx, _stop_rx) = tokio::sync::oneshot::channel();
+            if let Some(chunk) = initial_chunk {
+                if chunk.has_remaining() {
+                    let _ = tx.try_send(Ok(Frame::data(chunk)));
+                }
+            }
+            drop(tx);
+            Some(stop_tx)
+        };
+        Request::builder()
+            .method(http::Method::GET)
+            .uri("https://example.test/h3")
+            .version(Version::HTTP_3)
+            .body(
+                H3RecvBody {
+                    rx,
+                    stop_tx,
+                    content_length: None,
+                    state,
+                }
+                .boxed(),
+            )
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn h3_body_probe_settles_emptiness_before_retry_capture() {
+        // Bodyless H3 GET: FIN arrives asynchronously shortly after the receive task would
+        // have been spawned. The probe must await it so capture immediately sees exact(0).
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let mut src = MockH3ProbeSource {
+            data_rx: rx,
+            trailers: None,
+        };
+        let fin_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            drop(tx);
+        });
+        let probe = probe_h3_body(&mut src).await;
+        fin_task.await.unwrap();
+        assert!(matches!(probe, H3BodyProbe::End(None)));
+        let req = h3_request_from_probe(probe);
+        assert!(MeshRequestRetry::capture(&req).is_some());
+
+        // DATA frame means the body is not empty, even with no Content-Length.
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let mut src = MockH3ProbeSource {
+            data_rx: rx,
+            trailers: None,
+        };
+        tx.send(Bytes::from_static(b"x")).await.unwrap();
+        let probe = probe_h3_body(&mut src).await;
+        assert!(matches!(probe, H3BodyProbe::Data(_)));
+        let req = h3_request_from_probe(probe);
+        assert!(MeshRequestRetry::capture(&req).is_none());
+
+        // Stream not yet ended within the bounded probe: unknown, so no risky retry.
+        let (_tx, rx) = tokio::sync::mpsc::channel::<Bytes>(1);
+        let mut src = MockH3ProbeSource {
+            data_rx: rx,
+            trailers: None,
+        };
+        let probe = probe_h3_body(&mut src).await;
+        assert!(matches!(probe, H3BodyProbe::Unknown));
+        let req = h3_request_from_probe(probe);
+        assert!(MeshRequestRetry::capture(&req).is_none());
+
+        // Trailers-only end is not treated as a retryable empty body.
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        drop(tx);
+        let mut trailers = HeaderMap::new();
+        trailers.insert("x-trailer", HeaderValue::from_static("1"));
+        let mut src = MockH3ProbeSource {
+            data_rx: rx,
+            trailers: Some(trailers),
+        };
+        let probe = probe_h3_body(&mut src).await;
+        assert!(matches!(probe, H3BodyProbe::End(Some(_))));
+        let req = h3_request_from_probe(probe);
+        assert!(MeshRequestRetry::capture(&req).is_none());
     }
 
     #[tokio::test]
