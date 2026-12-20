@@ -184,12 +184,17 @@ struct StartedListener {
 }
 
 /// Streaming adapter bridging `h3::server::RequestStream` receive frames into `ProxyBody`.
+struct H3BodyState {
+    received_data: AtomicBool,
+    ended: AtomicBool,
+}
+
 struct H3RecvBody {
     rx: tokio::sync::mpsc::Receiver<std::result::Result<Frame<Bytes>, hyper::Error>>,
     stop_tx: Option<tokio::sync::oneshot::Sender<()>>,
-    /// Known request body length when the H3 headers let us determine it (including the
-    /// common bodyless GET/HEAD/OPTIONS case with no Content-Length).
+    /// Explicit Content-Length from the H3 headers, when present and valid.
     content_length: Option<u64>,
+    state: Arc<H3BodyState>,
 }
 
 impl Body for H3RecvBody {
@@ -204,13 +209,24 @@ impl Body for H3RecvBody {
     }
 
     fn is_end_stream(&self) -> bool {
-        self.content_length == Some(0)
+        if self.content_length == Some(0) {
+            return true;
+        }
+        self.content_length.is_none()
+            && self.state.ended.load(Ordering::Acquire)
+            && !self.state.received_data.load(Ordering::Acquire)
     }
 
     fn size_hint(&self) -> hyper::body::SizeHint {
-        match self.content_length {
-            Some(n) => hyper::body::SizeHint::with_exact(n),
-            None => hyper::body::SizeHint::default(),
+        if let Some(n) = self.content_length {
+            return hyper::body::SizeHint::with_exact(n);
+        }
+        if self.state.ended.load(Ordering::Acquire)
+            && !self.state.received_data.load(Ordering::Acquire)
+        {
+            hyper::body::SizeHint::with_exact(0)
+        } else {
+            hyper::body::SizeHint::default()
         }
     }
 }
@@ -223,18 +239,11 @@ impl Drop for H3RecvBody {
     }
 }
 
-fn h3_known_content_length(method: &http::Method, headers: &HeaderMap) -> Option<u64> {
-    match headers.get(header::CONTENT_LENGTH) {
-        Some(v) => v.to_str().ok().and_then(|s| s.trim().parse::<u64>().ok()),
-        None if matches!(
-            *method,
-            http::Method::GET | http::Method::HEAD | http::Method::OPTIONS
-        ) =>
-        {
-            Some(0)
-        }
-        None => None,
-    }
+fn h3_declared_content_length(headers: &HeaderMap) -> Option<u64> {
+    headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
 }
 
 fn strip_h3_forbidden_response_headers(headers: &mut HeaderMap) {
@@ -1214,11 +1223,16 @@ impl IngressServer {
             };
 
         let (mut send_stream, mut recv_stream) = stream.split();
-        let content_length = h3_known_content_length(head_req.method(), head_req.headers());
+        let content_length = h3_declared_content_length(head_req.headers());
+        let body_state = Arc::new(H3BodyState {
+            received_data: AtomicBool::new(false),
+            ended: AtomicBool::new(false),
+        });
         let (tx, rx) =
             tokio::sync::mpsc::channel::<std::result::Result<Frame<Bytes>, hyper::Error>>(16);
         let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
 
+        let recv_state = Arc::clone(&body_state);
         tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -1237,9 +1251,12 @@ impl IngressServer {
                                     chunk.advance(n);
                                 }
                                 let bytes = buf.freeze();
-                                if !bytes.is_empty() && tx.send(Ok(Frame::data(bytes))).await.is_err() {
-                                    recv_stream.stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
-                                    return;
+                                if !bytes.is_empty() {
+                                    recv_state.received_data.store(true, Ordering::Release);
+                                    if tx.send(Ok(Frame::data(bytes))).await.is_err() {
+                                        recv_stream.stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
+                                        return;
+                                    }
                                 }
                             }
                             Ok(None) => break,
@@ -1253,12 +1270,14 @@ impl IngressServer {
             if let Ok(Some(trailers)) = recv_stream.recv_trailers().await {
                 let _ = tx.send(Ok(Frame::trailers(trailers))).await;
             }
+            recv_state.ended.store(true, Ordering::Release);
         });
 
         let body: ProxyBody = H3RecvBody {
             rx,
             stop_tx: Some(stop_tx),
             content_length,
+            state: body_state,
         }
         .boxed();
         let (mut parts, _) = head_req.into_parts();
@@ -5815,54 +5834,40 @@ mod tests {
         assert!(MeshRequestRetry::capture(&get_with_body).is_none());
 
         // HTTP/3 request bodies must expose an accurate size hint so bodyless H3 GETs
-        // are retried just like H1/H2 ones.
-        let (tx0, rx0) = tokio::sync::mpsc::channel(1);
-        let (stop_tx0, _stop_rx0) = tokio::sync::oneshot::channel();
-        drop(tx0);
-        let h3_empty = Request::builder()
-            .method(http::Method::GET)
-            .uri("https://example.test/h3")
-            .version(Version::HTTP_3)
-            .body(
-                H3RecvBody {
-                    rx: rx0,
-                    stop_tx: Some(stop_tx0),
-                    content_length: Some(0),
-                }
-                .boxed(),
-            )
-            .unwrap();
-        assert!(MeshRequestRetry::capture(&h3_empty).is_some());
-
-        let (tx1, rx1) = tokio::sync::mpsc::channel(1);
-        let (stop_tx1, _stop_rx1) = tokio::sync::oneshot::channel();
-        drop(tx1);
-        let h3_with_body = Request::builder()
-            .method(http::Method::GET)
-            .uri("https://example.test/h3")
-            .version(Version::HTTP_3)
-            .body(
-                H3RecvBody {
-                    rx: rx1,
-                    stop_tx: Some(stop_tx1),
-                    content_length: Some(5),
-                }
-                .boxed(),
-            )
-            .unwrap();
-        assert!(MeshRequestRetry::capture(&h3_with_body).is_none());
+        // are retried just like H1/H2 ones. Emptiness is only proven after the H3 stream
+        // has ended without any DATA frames.
+        let make_h3 = |content_length, received_data, ended| {
+            let (tx, rx) = tokio::sync::mpsc::channel(1);
+            let (stop_tx, _stop_rx) = tokio::sync::oneshot::channel();
+            drop(tx);
+            Request::builder()
+                .method(http::Method::GET)
+                .uri("https://example.test/h3")
+                .version(Version::HTTP_3)
+                .body(
+                    H3RecvBody {
+                        rx,
+                        stop_tx: Some(stop_tx),
+                        content_length,
+                        state: Arc::new(H3BodyState {
+                            received_data: AtomicBool::new(received_data),
+                            ended: AtomicBool::new(ended),
+                        }),
+                    }
+                    .boxed(),
+                )
+                .unwrap()
+        };
+        assert!(MeshRequestRetry::capture(&make_h3(None, false, true)).is_some());
+        assert!(MeshRequestRetry::capture(&make_h3(None, true, true)).is_none());
+        assert!(MeshRequestRetry::capture(&make_h3(None, false, false)).is_none());
+        assert!(MeshRequestRetry::capture(&make_h3(Some(0), false, false)).is_some());
+        assert!(MeshRequestRetry::capture(&make_h3(Some(5), false, true)).is_none());
 
         let mut no_cl = HeaderMap::new();
-        assert_eq!(
-            h3_known_content_length(&http::Method::GET, &no_cl),
-            Some(0)
-        );
-        assert_eq!(h3_known_content_length(&http::Method::POST, &no_cl), None);
+        assert_eq!(h3_declared_content_length(&no_cl), None);
         no_cl.insert(header::CONTENT_LENGTH, HeaderValue::from_static("5"));
-        assert_eq!(
-            h3_known_content_length(&http::Method::GET, &no_cl),
-            Some(5)
-        );
+        assert_eq!(h3_declared_content_length(&no_cl), Some(5));
     }
 
     #[tokio::test]
