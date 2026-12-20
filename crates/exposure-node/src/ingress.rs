@@ -90,6 +90,7 @@ const MAX_CONCURRENT_RESPONSE_BUFFERS: usize = 256;
 /// Global cap on concurrently buffered WAF request body prefixes (default 32 KiB each -> <= 16 MiB).
 const MAX_CONCURRENT_WAF_BODY_BUFFERS: usize = 512;
 const WS_IDLE_TIMEOUT: Duration = Duration::from_secs(3600);
+const L4_IDLE_TIMEOUT: Duration = Duration::from_secs(3600);
 
 fn safe_node_file_stem(node_tag: &str) -> String {
     let safe: String = node_tag
@@ -733,10 +734,21 @@ impl IngressServer {
                 prebound.insert(key, TcpListener::bind(&listener.listen_addr).await?);
             }
         }
-        self.cert_resolver.load_from_files(&cfg.tls_certs)?;
+        let cert_resolver = Arc::clone(&self.cert_resolver);
+        let tls_certs = cfg.tls_certs.clone();
+        tokio::task::spawn_blocking(move || cert_resolver.load_from_files(&tls_certs))
+            .await
+            .map_err(|e| {
+                exposure_core::ExposureError::Config(format!("tls file reload join: {e}"))
+            })??;
         let prev_secret = self.cfg.read().await.clearance_secret.clone();
         let mut cfg = ensure_strong_clearance_secret(cfg, &self.node_tag, Some(&prev_secret));
-        cfg.resolved_pages = cfg.pages.resolve();
+        let pages = cfg.pages.clone();
+        cfg.resolved_pages = tokio::task::spawn_blocking(move || pages.resolve())
+            .await
+            .map_err(|e| {
+                exposure_core::ExposureError::Config(format!("page resolve join: {e}"))
+            })?;
         self.cache.reconfigure(cfg.cache.max_memory_bytes, cfg.cache.max_entries, true);
         let any_evilpot_enabled = ingress_enabled
             && (cfg.waf_sets.values().any(|w| w.mode == WafMode::Evilpot)
@@ -1142,6 +1154,7 @@ impl IngressServer {
 
         let request_id = format!("l4-{}", uuid::Uuid::new_v4().simple());
         let now_ts = Utc::now().timestamp();
+        let client_ip_str = client_ip.to_string();
         let origin_signature = if is_local_mesh_peer(&rule.next_peer, &self.node_tag) {
             None
         } else {
@@ -1150,6 +1163,10 @@ impl IngressServer {
                 &self.node_tag,
                 &request_id,
                 now_ts,
+                Some(client_ip_str.as_str()),
+                listener_cfg.tls_passthrough,
+                sni.as_deref(),
+                ServiceStreamProtocol::RawTcp,
             );
             Some(self.keypair.sign_b64(&origin_signing))
         };
@@ -1160,7 +1177,7 @@ impl IngressServer {
             ttl: self.default_ttl.load(Ordering::Relaxed),
             hop_count: 0,
             request_id,
-            client_ip: Some(client_ip.to_string()),
+            client_ip: Some(client_ip_str),
             is_tls: listener_cfg.tls_passthrough,
             sni,
             protocol: ServiceStreamProtocol::RawTcp,
@@ -1191,7 +1208,12 @@ impl IngressServer {
             }
         };
 
-        let _ = tokio::io::copy_bidirectional(&mut tcp, &mut mesh_stream).await;
+        let _ = crate::forwarder::copy_bidirectional_with_idle_timeout(
+            &mut tcp,
+            &mut mesh_stream,
+            L4_IDLE_TIMEOUT,
+        )
+        .await;
     }
 
     async fn serve_h3_endpoint(
@@ -2390,6 +2412,21 @@ impl IngressServer {
                     .unwrap();
             }
         };
+        // Prevent TLS domain fronting / vhost confusion: when SNI is present, the HTTP Host
+        // must identify the same host that the TLS certificate was selected for.
+        if is_tls {
+            if let Some(sni) = auth_sni {
+                let h = normalize_host(&host);
+                let s = normalize_host(sni);
+                if !h.is_empty() && !s.is_empty() && h != s {
+                    return Response::builder()
+                        .status(StatusCode::MISDIRECTED_REQUEST)
+                        .header(header::CACHE_CONTROL, "no-store")
+                        .body(full_body("421 Misdirected Request"))
+                        .unwrap();
+                }
+            }
+        }
 
         let path = req.uri().path().to_string();
         let query_opt = req.uri().query().map(str::to_string);
@@ -2617,25 +2654,63 @@ impl IngressServer {
         // for exactly the networks we operate. Exemption only suppresses mitigation below.
         if is_cdn_cgi {
             let method = req.method().clone();
-            let headers = req.headers().clone();
+            // Only configured trusted upstream proxies may supply forwarding headers for the
+            // antibot transport-consistency checks; untrusted client values are stripped.
+            let mut headers = req.headers().clone();
+            let trusted_proxy = cfg
+                .trusted_proxy_ips
+                .iter()
+                .any(|ip| canonical_ip(*ip) == client_ip);
+            if !trusted_proxy {
+                for h in [
+                    "x-forwarded-for",
+                    "x-real-ip",
+                    "forwarded",
+                    "true-client-ip",
+                    "cf-connecting-ip",
+                    "x-forwarded-host",
+                    "x-forwarded-port",
+                    "x-original-url",
+                    "x-rewrite-url",
+                    "cf-ray",
+                    "via",
+                ] {
+                    headers.remove(h);
+                }
+            }
             let query_redirect = req
                 .uri()
                 .query()
                 .and_then(|q| extract_query_param(q, "redirect"))
                 .map(|r| sanitize_redirect(&r));
 
-            // Strictly cap body reads BEFORE buffering to prevent pre-auth OOM DoS!
-            let body_bytes = match Limited::new(req.into_body(), MAX_CDN_CGI_BODY_BYTES)
-                .collect()
+            // Only read a body for the two JSON POST endpoints, with a bounded timeout.
+            let needs_body = method == http::Method::POST
+                && matches!(path.as_str(), "/cdn-cgi/verify" | "/cdn-cgi/fp-report");
+            let body_bytes = if needs_body {
+                match tokio::time::timeout(
+                    Duration::from_secs(5),
+                    Limited::new(req.into_body(), MAX_CDN_CGI_BODY_BYTES).collect(),
+                )
                 .await
-            {
-                Ok(c) => c.to_bytes(),
-                Err(_) => {
-                    return Response::builder()
-                        .status(StatusCode::PAYLOAD_TOO_LARGE)
-                        .body(full_body("Payload Too Large"))
-                        .unwrap();
+                {
+                    Ok(Ok(c)) => c.to_bytes(),
+                    Ok(Err(_)) => {
+                        return Response::builder()
+                            .status(StatusCode::PAYLOAD_TOO_LARGE)
+                            .body(full_body("Payload Too Large"))
+                            .unwrap();
+                    }
+                    Err(_) => {
+                        return Response::builder()
+                            .status(StatusCode::REQUEST_TIMEOUT)
+                            .header(header::CACHE_CONTROL, "no-store")
+                            .body(full_body("Request Timeout"))
+                            .unwrap();
+                    }
                 }
+            } else {
+                Bytes::new()
             };
 
             // Resolve the target route's decoupled policies (respects `url_prefix`-scoped rules!)
@@ -2657,18 +2732,7 @@ impl IngressServer {
 
             let matched_rule =
                 match_ingress_rule(&cfg.rules, &host, target_path_only, client_ip, auth_sni)
-                    .or_else(|| match_ingress_rule(&cfg.rules, &host, "/", client_ip, auth_sni))
-                    .or_else(|| {
-                        cfg.rules.iter().find(|r| {
-                            r.r#match
-                                .host
-                                .as_deref()
-                                .map(str::trim)
-                                .filter(|pat| !pat.is_empty())
-                                .map(|pat| exposure_core::routing::host_matches(pat, &host))
-                                .unwrap_or(false)
-                        })
-                    });
+                    .or_else(|| match_ingress_rule(&cfg.rules, &host, "/", client_ip, auth_sni));
             if matched_rule.is_none()
                 && !cfg.rules.is_empty()
                 && !any_rule_matches_host(&cfg.rules, &host)
@@ -4441,9 +4505,7 @@ impl IngressServer {
             }
         }
         if let Ok(hv) = HeaderValue::from_str(&host) {
-            if !req.headers().contains_key(header::HOST) {
-                req.headers_mut().insert(header::HOST, hv);
-            }
+            req.headers_mut().insert(header::HOST, hv);
         }
         if use_h2_mesh {
             *req.version_mut() = Version::HTTP_2;
@@ -4663,6 +4725,12 @@ impl IngressServer {
                 let mut req = req_opt.take().unwrap();
                 let request_id = ray_id.clone();
                 let now_ts = Utc::now().timestamp();
+                let client_ip_str = client_ip.to_string();
+                let stream_protocol = if use_h2_mesh {
+                    ServiceStreamProtocol::H2
+                } else {
+                    ServiceStreamProtocol::Http1
+                };
                 let origin_signature = if is_local_mesh_peer(&rule.next_peer, &self.node_tag) {
                     None
                 } else {
@@ -4671,6 +4739,10 @@ impl IngressServer {
                         &self.node_tag,
                         &request_id,
                         now_ts,
+                        Some(client_ip_str.as_str()),
+                        is_tls,
+                        auth_sni,
+                        stream_protocol,
                     );
                     Some(self.keypair.sign_b64(&origin_signing))
                 };
@@ -4681,14 +4753,10 @@ impl IngressServer {
             ttl: self.default_ttl.load(Ordering::Relaxed),
             hop_count: 0,
             request_id,
-            client_ip: Some(client_ip.to_string()),
+            client_ip: Some(client_ip_str),
             is_tls,
             sni: auth_sni.map(|s| s.to_string()),
-            protocol: if use_h2_mesh {
-                ServiceStreamProtocol::H2
-            } else {
-                ServiceStreamProtocol::Http1
-            },
+            protocol: stream_protocol,
             visited: vec![self.node_tag.clone()],
             timestamp: now_ts,
             origin_signature,
@@ -4946,12 +5014,10 @@ impl IngressServer {
                                             {
                                                 let mut io_in = TokioIo::new(u_in);
                                                 let mut io_out = TokioIo::new(u_out);
-                                                let _ = tokio::time::timeout(
+                                                let _ = crate::forwarder::copy_bidirectional_with_idle_timeout(
+                                                    &mut io_in,
+                                                    &mut io_out,
                                                     WS_IDLE_TIMEOUT,
-                                                    tokio::io::copy_bidirectional(
-                                                        &mut io_in,
-                                                        &mut io_out,
-                                                    ),
                                                 )
                                                 .await;
                                             }
@@ -5623,10 +5689,15 @@ fn extract_and_validate_host<B>(
     if host_iter.next().is_some() {
         return Err("400 Bad Request: Multiple Host headers");
     }
-    let hdr_host = first_host
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let hdr_host = match first_host {
+        Some(v) => {
+            let Some(s) = v.to_str().ok().map(str::trim).filter(|s| !s.is_empty()) else {
+                return Err("400 Bad Request: Invalid Host header");
+            };
+            Some(s)
+        }
+        None => None,
+    };
     let uri_auth = req.uri().authority().map(|a| a.as_str());
 
     if let (Some(h), Some(a)) = (hdr_host, uri_auth) {
@@ -5639,18 +5710,19 @@ fn extract_and_validate_host<B>(
         if nh != na {
             return Err("400 Bad Request: Host and authority mismatch");
         }
+        return Ok(nh);
     }
     if let Some(h) = hdr_host {
-        if parse_valid_host(h).is_none() {
+        let Some(nh) = parse_valid_host(h) else {
             return Err("400 Bad Request: Invalid Host header");
-        }
-        return Ok(h.to_string());
+        };
+        return Ok(nh);
     }
     if let Some(a) = uri_auth {
-        if parse_valid_host(a).is_none() {
+        let Some(na) = parse_valid_host(a) else {
             return Err("400 Bad Request: Invalid authority");
-        }
-        return Ok(a.to_string());
+        };
+        return Ok(na);
     }
     Ok(sni.unwrap_or("").to_string())
 }

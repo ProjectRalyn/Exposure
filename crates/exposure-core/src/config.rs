@@ -1288,6 +1288,9 @@ pub struct IngressConfig {
     /// disables protection for it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exempt_ips: Vec<String>,
+    /// Authoritative upstream proxy IPs allowed to supply forwarding headers (e.g. CDN/reverse proxy).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trusted_proxy_ips: Vec<std::net::IpAddr>,
     /// Free CC0 GeoIP auto-sync and local country/continent database config.
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub geoip: GeoIpConfig,
@@ -1344,6 +1347,7 @@ impl Default for IngressConfig {
             auto_ban: AutoBanConfig::default(),
             abuseipdb: AbuseIpDbConfig::default(),
             exempt_ips: Vec::new(),
+            trusted_proxy_ips: Vec::new(),
             geoip: GeoIpConfig::default(),
             crs: CrsUpdateConfig::default(),
             crs_rules: Vec::new(),
@@ -2014,7 +2018,8 @@ pub struct NodeConfig {
     pub maintainer_hops: Vec<String>,
     #[serde(default)]
     pub trusted_maintainers: Vec<TrustedMaintainer>,
-    /// Trusted origin Ingress public keys for verifying multi-hop `ServiceStreamHeader` signatures on Egress.
+    /// Trusted origin node public keys for verifying multi-hop `ServiceStreamHeader`
+    /// signatures on Egress and end-to-end `LogBatch` origin signatures on Maintainer.
     #[serde(default)]
     pub trusted_origins: Vec<TrustedOrigin>,
     #[serde(default)]
@@ -2047,16 +2052,21 @@ pub fn compute_release_revision(
     created_at_ms: i64,
 ) -> (String, String) {
     let mut h = Sha256::new();
-    h.update(b"exposure-release-v1\n");
-    h.update(topology_yaml.as_bytes());
-    h.update(b"\n");
-    h.update(crs_version.as_bytes());
-    h.update(b"\n");
-    h.update(parent_revision.unwrap_or("").as_bytes());
-    h.update(b"\n");
-    h.update(release_seq.to_string().as_bytes());
-    h.update(b"\n");
-    h.update(created_at_ms.to_string().as_bytes());
+    h.update(b"exposure-release-v2");
+    for field in [topology_yaml, crs_version] {
+        h.update((field.len() as u64).to_be_bytes());
+        h.update(field.as_bytes());
+    }
+    match parent_revision {
+        Some(v) => {
+            h.update([1u8]);
+            h.update((v.len() as u64).to_be_bytes());
+            h.update(v.as_bytes());
+        }
+        None => h.update([0u8]),
+    }
+    h.update(release_seq.to_be_bytes());
+    h.update(created_at_ms.to_be_bytes());
     let full = hex::encode(h.finalize());
     let short = full[..8].to_string();
     (short, full)
@@ -2270,6 +2280,9 @@ pub struct IngressDefaults {
     /// Client IPs / CIDRs fully exempt from edge security (see `IngressConfig::exempt_ips`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exempt_ips: Vec<String>,
+    /// Authoritative upstream proxy IPs allowed to supply forwarding headers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trusted_proxy_ips: Vec<std::net::IpAddr>,
     #[serde(default)]
     pub geoip: GeoIpConfig,
     #[serde(default)]
@@ -2294,6 +2307,7 @@ impl Default for IngressDefaults {
             auto_ban: AutoBanConfig::default(),
             abuseipdb: AbuseIpDbConfig::default(),
             exempt_ips: Vec::new(),
+            trusted_proxy_ips: Vec::new(),
             geoip: GeoIpConfig::default(),
             crs: CrsUpdateConfig::default(),
         }
@@ -2620,6 +2634,7 @@ impl Default for ServiceSpec {
 
 /// High-level topology table edited in Control and compiled into per-node configs.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct TopologySpec {
     #[serde(default)]
     pub defaults: TopologyDefaults,
@@ -2654,6 +2669,7 @@ pub struct TopologySpec {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct TopologyNodeSpec {
     #[serde(default)]
     pub roles: NodeRoles,

@@ -600,14 +600,14 @@ impl MaintainerService {
         evilpot_events: Vec<EvilpotEventInfo>,
         ban_records: Vec<BanRecord>,
         alerts: Vec<AlertRecord>,
-    ) -> usize {
+    ) -> Result<usize> {
         let start = Instant::now();
         let (store_raw_ip, retention) = {
             let c = self.cfg.read().await;
             (c.logger.store_raw_ip, c.logger.retention.clone())
         };
         let db = self.current_db().await;
-        let accepted = match db
+        let res = db
             .ingest_batch(
                 from_node,
                 store_raw_ip,
@@ -620,16 +620,12 @@ impl MaintainerService {
                 ban_records,
                 alerts,
             )
-            .await
-        {
-            Ok(n) => n,
-            Err(e) => {
-                warn!(from = %from_node, error = %e, "maintainer sqlite batch ingest failed");
-                0
-            }
-        };
+            .await;
+        if let Err(e) = &res {
+            warn!(from = %from_node, error = %e, "maintainer sqlite batch ingest failed");
+        }
         *self.last_merge_latency_ms.lock().await = start.elapsed().as_secs_f64() * 1000.0;
-        accepted
+        res
     }
 
     pub async fn flush_segments(&self) -> Result<()> {
@@ -3981,7 +3977,8 @@ mod tests {
                 vec![],
                 vec![],
             )
-            .await;
+            .await
+            .unwrap();
         assert_eq!(
             ingested, 1,
             "expired summary older than stats_retention_days must be dropped"

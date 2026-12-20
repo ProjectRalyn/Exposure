@@ -321,11 +321,16 @@ fn extract_crypto_frames(plaintext: &[u8]) -> Vec<(usize, Vec<u8>)> {
     frames
 }
 
+const MAX_CRYPTO_CHUNKS_PER_ENTRY: usize = 64;
+const MAX_CRYPTO_STORED_BYTES: usize = MAX_CRYPTO_REASSEMBLY_BYTES * 2;
+const MIN_PRUNE_INTERVAL: Duration = Duration::from_secs(1);
+
 #[derive(Debug)]
 struct InitialEntry {
     created_at: Instant,
     meta: QuicInitialMeta,
     chunks: BTreeMap<usize, Vec<u8>>,
+    stored_bytes: usize,
     parsed: Option<ClientHelloSignal>,
 }
 
@@ -352,6 +357,17 @@ impl InitialEntry {
 
     fn try_complete(&mut self) {
         if self.parsed.is_some() {
+            return;
+        }
+        // Cheap rejection: the handshake message must start at offset 0 with ClientHello (0x01).
+        // Avoids re-assembling/copying on every junk or out-of-order fragment.
+        if self
+            .chunks
+            .get(&0)
+            .and_then(|d| d.first())
+            .copied()
+            != Some(0x01)
+        {
             return;
         }
         let contiguous = self.assemble_contiguous_prefix();
@@ -388,6 +404,7 @@ pub struct QuicInitialFpCache {
     /// Shared with `IngressServer`: when no guard/WAF/auto-ban feature consumes fingerprints we
     /// skip Initial decryption entirely in the UDP receive hot path.
     enabled: Arc<AtomicBool>,
+    last_prune: std::sync::Mutex<Option<Instant>>,
 }
 
 impl Default for QuicInitialFpCache {
@@ -395,6 +412,7 @@ impl Default for QuicInitialFpCache {
         Self {
             entries: DashMap::new(),
             enabled: Arc::new(AtomicBool::new(true)),
+            last_prune: std::sync::Mutex::new(None),
         }
     }
 }
@@ -410,6 +428,7 @@ impl QuicInitialFpCache {
         Arc::new(Self {
             entries: DashMap::new(),
             enabled,
+            last_prune: std::sync::Mutex::new(None),
         })
     }
 
@@ -418,8 +437,30 @@ impl QuicInitialFpCache {
             return;
         }
         let now = Instant::now();
+        {
+            let mut last = self
+                .last_prune
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if last.is_some_and(|t| now.duration_since(t) < MIN_PRUNE_INTERVAL) {
+                return;
+            }
+            *last = Some(now);
+        }
         self.entries
             .retain(|_, v| now.duration_since(v.created_at) < INITIAL_CACHE_TTL);
+    }
+
+    /// Extract the visible DCID from a QUIC long-header Initial packet without decrypting.
+    fn peek_dcid(packet: &[u8]) -> Option<&[u8]> {
+        if packet.len() < 7 {
+            return None;
+        }
+        let dcid_len = packet[5] as usize;
+        if dcid_len == 0 || dcid_len > 20 || 6 + dcid_len > packet.len() {
+            return None;
+        }
+        Some(&packet[6..6 + dcid_len])
     }
 
     /// Inspect a single incoming UDP datagram (which may hold multiple coalesced QUIC packets).
@@ -434,6 +475,16 @@ impl QuicInitialFpCache {
         for _ in 0..MAX_COALESCED_PACKETS_PER_DGRAM {
             if cursor + 28 > datagram.len() || (datagram[cursor] & 0xc0) != 0xc0 {
                 break;
+            }
+            // When the cache is full, reject unknown DCIDs before doing expensive Initial
+            // decryption. This keeps a unique-DCID flood off the AES/HKDF path.
+            if let Some(dcid) = Self::peek_dcid(&datagram[cursor..]) {
+                if !self.entries.contains_key(dcid) && self.entries.len() >= MAX_TRACKED_INITIALS {
+                    self.prune_if_needed();
+                    if self.entries.len() >= MAX_TRACKED_INITIALS {
+                        break;
+                    }
+                }
             }
             let Some(pkt) = decrypt_client_initial_packet(&datagram[cursor..]) else {
                 break;
@@ -453,13 +504,21 @@ impl QuicInitialFpCache {
                 created_at: Instant::now(),
                 meta: pkt.meta,
                 chunks: BTreeMap::new(),
+                stored_bytes: 0,
                 parsed: None,
             });
             if entry.parsed.is_some() {
                 continue;
             }
             for (offset, data) in pkt.crypto_frames {
-                entry.chunks.entry(offset).or_insert(data);
+                if entry.chunks.len() >= MAX_CRYPTO_CHUNKS_PER_ENTRY
+                    || entry.stored_bytes.saturating_add(data.len()) > MAX_CRYPTO_STORED_BYTES
+                    || entry.chunks.contains_key(&offset)
+                {
+                    continue;
+                }
+                entry.stored_bytes = entry.stored_bytes.saturating_add(data.len());
+                entry.chunks.insert(offset, data);
             }
             entry.try_complete();
         }

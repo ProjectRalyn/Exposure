@@ -84,6 +84,7 @@ impl Transport for TlsTransport {
         let local_addr = tcp_listener.local_addr()?;
 
         let (tx, rx) = mpsc::channel(128);
+        let accept_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(super::MAX_CONCURRENT_ACCEPT_TASKS));
         let accept_task = tokio::spawn(async move {
             loop {
                 if tx.is_closed() {
@@ -91,10 +92,15 @@ impl Transport for TlsTransport {
                 }
                 match tcp_listener.accept().await {
                     Ok((tcp, peer)) => {
+                        let Ok(permit) = std::sync::Arc::clone(&accept_sem).try_acquire_owned() else {
+                            tracing::debug!(%peer, "tls listener accept limit reached; dropping connection");
+                            continue;
+                        };
                         let _ = tcp.set_nodelay(true);
                         let acc = acceptor.clone();
                         let tx_c = tx.clone();
                         tokio::spawn(async move {
+                            let _permit = permit;
                             match tokio::time::timeout(CONNECT_TIMEOUT, acc.accept(tcp)).await {
                                 Ok(Ok(tls)) => {
                                     if tx_c.send((Box::pin(tls) as BoxedStream, peer)).await.is_err() {

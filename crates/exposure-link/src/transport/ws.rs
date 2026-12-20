@@ -124,16 +124,22 @@ async fn read_ws_frame<R: AsyncRead + Unpin>(rd: &mut R) -> std::io::Result<(u8,
             let mut ext = [0u8; 8];
             rd.read_exact(&mut ext).await?;
             let l = u64::from_be_bytes(ext);
-            if l > 16 * 1024 * 1024 {
+            if l > MAX_WS_FRAME as u64 {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
-                    "websocket frame exceeds 16 MiB limit",
+                    "websocket frame exceeds maximum frame size",
                 ));
             }
             l as usize
         }
         _ => unreachable!(),
     };
+    if len > MAX_WS_FRAME || (opcode & 0x08 != 0 && len > 125) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "websocket frame exceeds maximum allowed length",
+        ));
+    }
     let mask = if masked {
         let mut m = [0u8; 4];
         rd.read_exact(&mut m).await?;
@@ -433,6 +439,7 @@ impl Transport for WsTransport {
         let expected_path = ep.path.clone();
 
         let (tx, rx) = mpsc::channel(128);
+        let accept_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(super::MAX_CONCURRENT_ACCEPT_TASKS));
         let accept_task = tokio::spawn(async move {
             loop {
                 if tx.is_closed() {
@@ -440,11 +447,16 @@ impl Transport for WsTransport {
                 }
                 match tcp_listener.accept().await {
                     Ok((tcp, peer)) => {
+                        let Ok(permit) = std::sync::Arc::clone(&accept_sem).try_acquire_owned() else {
+                            tracing::debug!(%peer, "ws listener accept limit reached; dropping connection");
+                            continue;
+                        };
                         let _ = tcp.set_nodelay(true);
                         let acc = acceptor.clone();
                         let path = expected_path.clone();
                         let tx_c = tx.clone();
                         tokio::spawn(async move {
+                            let _permit = permit;
                             let upgraded = if let Some(a) = acc {
                                 match tokio::time::timeout(CONNECT_TIMEOUT, a.accept(tcp)).await {
                                     Ok(Ok(tls)) => {

@@ -114,7 +114,20 @@ async fn e2e_mesh_h2_guard_control_and_maintainer() {
         default_ttl: 16,
         maintainer_hops: vec![],
         trusted_maintainers: vec![],
-        trusted_origins: vec![],
+        trusted_origins: vec![
+            TrustedOrigin {
+                node_tag: "ingress-a".into(),
+                public_key: kp_ingress.public_key_b64(),
+            },
+            TrustedOrigin {
+                node_tag: "egress-1".into(),
+                public_key: kp_egress.public_key_b64(),
+            },
+            TrustedOrigin {
+                node_tag: "relay-1".into(),
+                public_key: kp_relay.public_key_b64(),
+            },
+        ],
         logger: temp_seg_cfg("maint", &shared_hmac),
         ingress: Default::default(),
         egress: Default::default(),
@@ -909,12 +922,23 @@ async fn e2e_mesh_h2_guard_control_and_maintainer() {
         !fps.is_empty(),
         "expected collected fingerprint observations"
     );
+    let log_signing = exposure_core::protocol::log_batch_signing_bytes(
+        "ingress-a",
+        &recs,
+        &sums,
+        &fps,
+        &[],
+        &[],
+        &[],
+        &[],
+    );
     let log_frame = SpecialFrame::new(
         uuid::Uuid::new_v4().to_string(),
         vec!["ingress-a".into(), "relay-1".into(), "maintainer-1".into()],
         16,
         SpecialPayload::LogBatch {
             from_node: "ingress-a".into(),
+            origin_signature: ingress_rt.keypair().sign_b64(&log_signing),
             records: recs,
             minute_summaries: sums,
             fingerprints: fps,
@@ -929,7 +953,7 @@ async fn e2e_mesh_h2_guard_control_and_maintainer() {
         .send_special_rpc(log_frame, Duration::from_secs(5))
         .await
         .unwrap();
-    assert!(matches!(log_ack.payload, SpecialPayload::LogAck { accepted } if accepted > 0));
+    assert!(matches!(log_ack.payload, SpecialPayload::LogAck { accepted, ok: true } if accepted > 0));
 
     // --- TEST G: Control Bootstrap (separate signing/link keys!), Discovery, Telemetry Pull & Auth ---
     let ctrl_cfg = ControlConfig {
@@ -1780,7 +1804,20 @@ async fn e2e_bandwidth_congestion_degraded_offload_and_control_qos() {
     assert!(ing_rt.link_manager().has_connected_peer("relay-1").await);
     assert!(ing_rt.link_manager().has_connected_peer("relay-2").await);
 
-    // Saturate relay-1 with a valid Low-QoS Service stream carrying a 32 KB HTTP POST body (~8s at 4 KB/s)
+    // Saturate relay-1 with a valid Low-QoS Service stream carrying a 32 KB HTTP POST body (~8s at 4 KB/s).
+    // Multi-hop streams require a valid origin signature at Egress, so sign the header as Ingress would.
+    let hog_request_id = uuid::Uuid::new_v4().to_string();
+    let hog_timestamp = chrono::Utc::now().timestamp();
+    let hog_signing = exposure_core::protocol::ServiceStreamHeader::origin_signing_bytes(
+        "svc-qos",
+        "ing-1",
+        &hog_request_id,
+        hog_timestamp,
+        Some("127.0.0.1"),
+        false,
+        None,
+        exposure_core::protocol::ServiceStreamProtocol::Http1,
+    );
     let mut hog = ing_rt
         .forwarder()
         .open_service_stream_with_fallbacks(
@@ -1791,14 +1828,14 @@ async fn e2e_bandwidth_congestion_degraded_offload_and_control_qos() {
                 origin_node_tag: "ing-1".into(),
                 ttl: 16,
                 hop_count: 0,
-                request_id: uuid::Uuid::new_v4().to_string(),
+                request_id: hog_request_id,
                 client_ip: Some("127.0.0.1".into()),
                 is_tls: false,
                 sni: None,
                 protocol: exposure_core::protocol::ServiceStreamProtocol::Http1,
                 visited: vec!["ing-1".into()],
-                timestamp: chrono::Utc::now().timestamp(),
-                origin_signature: None,
+                timestamp: hog_timestamp,
+                origin_signature: Some(ing_rt.keypair().sign_b64(&hog_signing)),
                 qos: ServiceQos::Low,
             },
         )

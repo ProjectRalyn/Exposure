@@ -278,7 +278,13 @@ async fn main() -> Result<()> {
                     .filter(|s| !s.is_empty())
             });
             let (plain_pass, generated_pass) = match (admin_password_file, admin_pw_opt) {
-                (Some(p), _) => (read_secret_file(&p)?, false),
+                (Some(p), _) => {
+                    let pw = read_secret_file(&p)?;
+                    if pw.trim().len() < 8 {
+                        bail!("admin password file must contain at least 8 characters");
+                    }
+                    (pw, false)
+                }
                 (None, Some(pw)) => {
                     if pw.trim().len() < 8 {
                         bail!("--admin-password must be at least 8 characters");

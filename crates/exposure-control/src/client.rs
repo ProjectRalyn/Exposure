@@ -16,11 +16,12 @@ use exposure_core::crypto::{
 use exposure_core::protocol::{
     DnsLineSyncEntry, DnsManageOp, DnsProviderCapabilities, DnsRemoteRecord, DnsSupportLine,
     DnsSyncDomainResult, DnsSyncRecordSpec, MaintainerQuery, MaintainerTelemetrySnapshot,
-    NodeStatusSnapshot, SpecialFrame, SpecialPayload, StreamKind, abuse_report_req_signing_bytes,
-    ban_req_signing_bytes, dial_enroll_req_signing_bytes, discovery_resp_signing_bytes,
-    dns_manage_req_signing_bytes, dns_sync_req_signing_bytes, geoip_sync_req_signing_bytes,
-    pull_telemetry_req_signing_bytes, query_maintainer_req_signing_bytes, read_json_frame,
-    reconnect_req_signing_bytes, unban_req_signing_bytes, write_json_frame,
+    MAX_SPECIAL_FRAME_BYTES, NodeStatusSnapshot, SpecialFrame, SpecialPayload, StreamKind,
+    abuse_report_req_signing_bytes, ban_req_signing_bytes, dial_enroll_req_signing_bytes,
+    discovery_resp_signing_bytes, dns_manage_req_signing_bytes, dns_sync_req_signing_bytes,
+    geoip_sync_req_signing_bytes, pull_telemetry_req_signing_bytes,
+    query_maintainer_req_signing_bytes, read_json_frame_bounded, reconnect_req_signing_bytes,
+    unban_req_signing_bytes, write_json_frame,
 };
 use exposure_core::routing::canonical_ip;
 use exposure_core::telemetry::{
@@ -49,7 +50,7 @@ const MAX_PERSISTED_FINGERPRINTS: usize = 5_000;
 const MAX_PERSISTED_LOGS: usize = 2_000;
 const MAX_PERSISTED_ALERTS: usize = 500;
 
-const MAX_INCOMING_DISPATCH_TASKS: usize = 128;
+const MAX_INCOMING_DISPATCH_TASKS: usize = 64;
 const INCOMING_FRAME_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_DISCOVERY_DEPTH: usize = 16;
 const MAX_DISCOVERY_NODES: usize = 512;
@@ -106,13 +107,19 @@ pub struct CachedTelemetry {
 /// Control Mesh Client (DESIGN.md §5, §9, §10):
 /// Connects as a special client to one or more tunnel-listening bootstrap Nodes,
 /// orchestrates all Nodes & Maintainers along explicit Hop Tables, and actively pulls telemetry.
+struct PendingReply {
+    tx: oneshot::Sender<SpecialFrame>,
+    expected_hops: Vec<String>,
+    expected_final: String,
+}
+
 pub struct ControlClient {
     cfg: ControlConfig,
     signing_kp: NodeKeyPair,
     link_manager: Arc<LinkManager>,
     db: Arc<ControlDb>,
     active_bootstrap_node: Arc<RwLock<Option<String>>>,
-    pending_replies: Arc<DashMap<String, oneshot::Sender<SpecialFrame>>>,
+    pending_replies: Arc<DashMap<String, PendingReply>>,
     telemetry_cache: Arc<RwLock<Arc<CachedTelemetry>>>,
     cached_topology: Arc<RwLock<Option<(String, Arc<TopologySpec>)>>>,
     cached_crs: Arc<RwLock<Option<Arc<CrsRulesetSnapshot>>>>,
@@ -490,15 +497,39 @@ impl ControlClient {
                     let _permit = permit;
                     let frame: SpecialFrame = match tokio::time::timeout(
                         INCOMING_FRAME_TIMEOUT,
-                        read_json_frame(&mut incoming.stream),
+                        read_json_frame_bounded(&mut incoming.stream, MAX_SPECIAL_FRAME_BYTES),
                     )
                     .await
                     {
                         Ok(Ok(f)) => f,
                         _ => return,
                     };
-                    if let Some((_, waiter)) = this2.pending_replies.remove(&frame.id) {
-                        let _ = waiter.send(frame);
+                    if frame.validate_hops().is_err() {
+                        return;
+                    }
+                    let key = frame.id.clone();
+                    let matches = {
+                        this2
+                            .pending_replies
+                            .get(&key)
+                            .map(|pending| {
+                                frame.hops == pending.expected_hops
+                                    && frame.hop_index.saturating_add(1)
+                                        == pending.expected_hops.len()
+                                    && frame.current_target()
+                                        == Some(this2.cfg.control_id.as_str())
+                                    && frame.hops.first().map(String::as_str)
+                                        == Some(pending.expected_final.as_str())
+                            })
+                            .unwrap_or(false)
+                    };
+                    if matches {
+                        if let Some((_, waiter)) = this2.pending_replies.remove(&key) {
+                            let _ = waiter.tx.send(frame);
+                            return;
+                        }
+                    } else if this2.pending_replies.contains_key(&key) {
+                        warn!(id = %frame.id, "ignored special RPC reply with unexpected hop path");
                         return;
                     }
                     this2.handle_unsolicited_special(frame).await;
@@ -666,12 +697,21 @@ impl ControlClient {
     ) -> Result<SpecialFrame> {
         let id = frame.id.clone();
         let (tx, rx) = oneshot::channel();
-        self.pending_replies.insert(id.clone(), tx);
+        let expected_hops: Vec<String> = frame.hops.iter().rev().cloned().collect();
+        let expected_final = frame.hops.last().cloned().unwrap_or_default();
+        self.pending_replies.insert(
+            id.clone(),
+            PendingReply {
+                tx,
+                expected_hops,
+                expected_final,
+            },
+        );
 
         // Remove the pending waiter even if this future is cancelled/dropped, preventing an
         // unbounded leak of `pending_replies` entries on request cancellation.
         struct PendingGuard {
-            map: Arc<DashMap<String, oneshot::Sender<SpecialFrame>>>,
+            map: Arc<DashMap<String, PendingReply>>,
             id: String,
         }
         impl Drop for PendingGuard {
@@ -1446,6 +1486,7 @@ impl ControlClient {
                         &roles,
                         &public_key,
                         config_sequence,
+                        &config_revision,
                         &neighbors,
                     );
                     if let Err(e) = verify_signature_b64(&public_key, &signing, &signature) {
@@ -2598,7 +2639,7 @@ impl ControlClient {
                     now,
                     expires_at,
                     &tag,
-                    peer.as_deref().unwrap_or(""),
+                    peer.as_deref(),
                 );
                 let control_signature = this.signing_kp.sign_b64(&signing);
                 let frame = SpecialFrame::new(
