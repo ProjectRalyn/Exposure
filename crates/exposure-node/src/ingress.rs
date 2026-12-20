@@ -2438,23 +2438,29 @@ impl IngressServer {
         // for exactly the networks we operate. Exemption only suppresses mitigation below.
         if is_cdn_cgi {
             let method = req.method().clone();
-            // Never trust client-supplied forwarding headers in the antibot consistency checks;
-            // ingress rewrites these before forwarding upstream anyway.
+            // Only configured trusted upstream proxies may supply forwarding headers for the
+            // antibot transport-consistency checks; untrusted client values are stripped.
             let mut headers = req.headers().clone();
-            for h in [
-                "x-forwarded-for",
-                "x-real-ip",
-                "forwarded",
-                "true-client-ip",
-                "cf-connecting-ip",
-                "x-forwarded-host",
-                "x-forwarded-port",
-                "x-original-url",
-                "x-rewrite-url",
-                "cf-ray",
-                "via",
-            ] {
-                headers.remove(h);
+            let trusted_proxy = cfg
+                .trusted_proxy_ips
+                .iter()
+                .any(|ip| canonical_ip(*ip) == client_ip);
+            if !trusted_proxy {
+                for h in [
+                    "x-forwarded-for",
+                    "x-real-ip",
+                    "forwarded",
+                    "true-client-ip",
+                    "cf-connecting-ip",
+                    "x-forwarded-host",
+                    "x-forwarded-port",
+                    "x-original-url",
+                    "x-rewrite-url",
+                    "cf-ray",
+                    "via",
+                ] {
+                    headers.remove(h);
+                }
             }
             let query_redirect = req
                 .uri()

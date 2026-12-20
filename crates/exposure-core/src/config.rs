@@ -1288,6 +1288,9 @@ pub struct IngressConfig {
     /// disables protection for it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exempt_ips: Vec<String>,
+    /// Authoritative upstream proxy IPs allowed to supply forwarding headers (e.g. CDN/reverse proxy).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trusted_proxy_ips: Vec<std::net::IpAddr>,
     /// Free CC0 GeoIP auto-sync and local country/continent database config.
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub geoip: GeoIpConfig,
@@ -1344,6 +1347,7 @@ impl Default for IngressConfig {
             auto_ban: AutoBanConfig::default(),
             abuseipdb: AbuseIpDbConfig::default(),
             exempt_ips: Vec::new(),
+            trusted_proxy_ips: Vec::new(),
             geoip: GeoIpConfig::default(),
             crs: CrsUpdateConfig::default(),
             crs_rules: Vec::new(),
@@ -2275,6 +2279,9 @@ pub struct IngressDefaults {
     /// Client IPs / CIDRs fully exempt from edge security (see `IngressConfig::exempt_ips`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exempt_ips: Vec<String>,
+    /// Authoritative upstream proxy IPs allowed to supply forwarding headers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trusted_proxy_ips: Vec<std::net::IpAddr>,
     #[serde(default)]
     pub geoip: GeoIpConfig,
     #[serde(default)]
@@ -2299,6 +2306,7 @@ impl Default for IngressDefaults {
             auto_ban: AutoBanConfig::default(),
             abuseipdb: AbuseIpDbConfig::default(),
             exempt_ips: Vec::new(),
+            trusted_proxy_ips: Vec::new(),
             geoip: GeoIpConfig::default(),
             crs: CrsUpdateConfig::default(),
         }

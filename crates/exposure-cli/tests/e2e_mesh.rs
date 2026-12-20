@@ -929,7 +929,7 @@ async fn e2e_mesh_h2_guard_control_and_maintainer() {
         .send_special_rpc(log_frame, Duration::from_secs(5))
         .await
         .unwrap();
-    assert!(matches!(log_ack.payload, SpecialPayload::LogAck { accepted } if accepted > 0));
+    assert!(matches!(log_ack.payload, SpecialPayload::LogAck { accepted, ok: true } if accepted > 0));
 
     // --- TEST G: Control Bootstrap (separate signing/link keys!), Discovery, Telemetry Pull & Auth ---
     let ctrl_cfg = ControlConfig {

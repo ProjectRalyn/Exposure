@@ -728,6 +728,9 @@ pub enum SpecialPayload {
     },
     LogAck {
         accepted: usize,
+        /// False only when persistence failed (as opposed to records legitimately filtered).
+        #[serde(default = "default_true")]
+        ok: bool,
     },
     CertBundle {
         domain: String,

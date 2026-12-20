@@ -843,6 +843,9 @@ fn resolve_ingress_config(
     if out.exempt_ips.is_empty() {
         out.exempt_ips = ingress_defs.exempt_ips.clone();
     }
+    if out.trusted_proxy_ips.is_empty() {
+        out.trusted_proxy_ips = ingress_defs.trusted_proxy_ips.clone();
+    }
     out
 }
 

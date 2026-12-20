@@ -129,7 +129,7 @@ fn load_cert_watermarks_from_dir(dir: &Path) -> DashMap<String, i64> {
             continue;
         };
         if let Ok(issued_at) = raw.trim().parse::<i64>() {
-            let domain = stem.replace("_wildcard_", "*");
+            let domain = stem.replace("_wildcard_", "*").to_ascii_lowercase();
             if !domain.is_empty() {
                 map.insert(domain, issued_at);
             }
@@ -526,6 +526,13 @@ impl NodeRuntime {
         let frame = incoming.frame;
         let reply_kind = incoming.stream_kind;
         let authenticated_remote_tag = incoming.remote_node_tag.clone();
+        // The hop table starts at the originating node and every relay enforces prev_hop
+        // authentication while forwarding, so hops[0] identifies the origin across multi-hop paths.
+        let authenticated_origin_tag = frame
+            .hops
+            .first()
+            .cloned()
+            .unwrap_or_else(|| authenticated_remote_tag.clone());
 
         let reply_payload: Option<SpecialPayload> = match frame.payload.clone() {
             SpecialPayload::PreflightReq(bundle) => {
@@ -625,19 +632,19 @@ impl NodeRuntime {
                 if !incoming.authenticated {
                     None
                 } else if let Some(maint) = self.maintainer.read().await.clone() {
-                    // Attribute telemetry to the authenticated link peer, never to a
-                    // payload-supplied tag that any authenticated node could spoof.
-                    if !from_node.trim().is_empty() && from_node != authenticated_remote_tag {
+                    // Attribute telemetry to the origin identified by the authenticated hop path,
+                    // never blindly to a payload-supplied tag.
+                    if !from_node.trim().is_empty() && from_node != authenticated_origin_tag {
                         warn!(
                             node = %self.node_tag(),
                             claimed = %from_node,
-                            authenticated = %authenticated_remote_tag,
-                            "LogBatch from_node does not match authenticated peer; using peer tag"
+                            attributed = %authenticated_origin_tag,
+                            "LogBatch from_node does not match hop-path origin; using origin tag"
                         );
                     }
-                    let accepted = maint
+                    match maint
                         .ingest_log_batch(
-                            &authenticated_remote_tag,
+                            &authenticated_origin_tag,
                             records,
                             minute_summaries,
                             fingerprints,
@@ -646,8 +653,14 @@ impl NodeRuntime {
                             ban_records,
                             alerts,
                         )
-                        .await;
-                    Some(SpecialPayload::LogAck { accepted })
+                        .await
+                    {
+                        Ok(accepted) => Some(SpecialPayload::LogAck { accepted, ok: true }),
+                        Err(e) => {
+                            warn!(node = %self.node_tag(), error = %e, "maintainer log batch ingest failed");
+                            Some(SpecialPayload::LogAck { accepted: 0, ok: false })
+                        }
+                    }
                 } else {
                     Some(SpecialPayload::ErrorReply {
                         message: "node is not running maintainer mode".into(),
@@ -2516,7 +2529,7 @@ impl NodeRuntime {
         // Persist to disk with atomic 0600 permissions before publishing to the live resolver.
         if let Some(ref dir_str) = cfg.ingress.cert_store_dir {
             let dir = PathBuf::from(dir_str);
-            let safe = domain.replace('*', "_wildcard_");
+            let safe = norm_domain.replace('*', "_wildcard_");
             let cert_owned = cert_pem.to_string();
             let key_owned = key_pem.to_string();
             let issued_owned = issued_at.to_string();
@@ -2701,7 +2714,7 @@ impl NodeRuntime {
 
         if is_local_maint {
             if let Some(maint) = local_maint {
-                let accepted = maint
+                let res = maint
                     .ingest_log_batch(
                         &self_tag,
                         batch.records.clone(),
@@ -2713,8 +2726,8 @@ impl NodeRuntime {
                         batch.alerts.clone(),
                     )
                     .await;
-                if accepted == 0 {
-                    warn!(node = %self_tag, "local maintainer rejected log batch; requeuing");
+                if let Err(e) = res {
+                    warn!(node = %self_tag, error = %e, "local maintainer rejected log batch; requeuing");
                     self.logger.requeue_batch_for_maintainer(batch).await;
                 }
             }
@@ -2766,14 +2779,14 @@ impl NodeRuntime {
                 .await
             {
                 Ok(SpecialFrame {
-                    payload: SpecialPayload::LogAck { accepted },
+                    payload: SpecialPayload::LogAck { accepted, ok },
                     ..
                 }) => {
-                    if accepted == 0 && sent_total > 0 {
+                    if !ok {
                         warn!(
                             node = %self_tag,
                             sent = sent_total,
-                            "maintainer rejected log batch (accepted=0); requeuing"
+                            "maintainer failed to persist log batch; requeuing"
                         );
                         false
                     } else {
@@ -2782,7 +2795,7 @@ impl NodeRuntime {
                                 node = %self_tag,
                                 sent = sent_total,
                                 accepted,
-                                "maintainer accepted partial log batch"
+                                "maintainer accepted partial/filtered log batch"
                             );
                         }
                         true
