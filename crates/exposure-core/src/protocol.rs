@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::config::{NodeRoles, SignedConfigBundle};
@@ -713,6 +714,10 @@ pub enum SpecialPayload {
     },
     LogBatch {
         from_node: String,
+        /// End-to-end origin signature over the batch payload, verified by the Maintainer
+        /// against the origin node's pinned identity key (`trusted_origins`).
+        #[serde(default)]
+        origin_signature: String,
         records: Vec<SessionSummary>,
         minute_summaries: Vec<MinuteSummary>,
         #[serde(default)]
@@ -1188,6 +1193,37 @@ pub fn abuse_report_req_signing_bytes(
     out
 }
 
+/// Signing transcript for a node's telemetry batch. The digest covers the complete payload
+/// (including per-record node tags) so the Maintainer can verify origin attribution end-to-end.
+#[allow(clippy::too_many_arguments)]
+pub fn log_batch_signing_bytes(
+    from_node: &str,
+    records: &[SessionSummary],
+    minute_summaries: &[MinuteSummary],
+    fingerprints: &[FingerprintObservation],
+    evilpot_sessions: &[EvilpotSessionInfo],
+    evilpot_events: &[EvilpotEventInfo],
+    ban_records: &[BanRecord],
+    alerts: &[AlertRecord],
+) -> Vec<u8> {
+    let body = serde_json::to_vec(&(
+        records,
+        minute_summaries,
+        fingerprints,
+        evilpot_sessions,
+        evilpot_events,
+        ban_records,
+        alerts,
+    ))
+    .unwrap_or_default();
+    let digest = Sha256::digest(&body);
+    let mut out = Vec::with_capacity(48 + from_node.len());
+    out.extend_from_slice(b"exposure-log-batch-v1:");
+    push_len_prefixed(&mut out, from_node.as_bytes());
+    out.extend_from_slice(&digest);
+    out
+}
+
 pub fn reconnect_req_signing_bytes(
     request_id: &str,
     issued_at: i64,
@@ -1351,6 +1387,84 @@ mod tests {
         assert!(!bad.is_final_hop("a"));
         assert_eq!(bad.next_hop(), None);
         assert!(bad.validate_hops().is_err());
+    }
+
+    #[test]
+    fn log_batch_signing_bytes_survive_wire_roundtrip() {
+        // Sender signs the in-memory batch; Maintainer signs the already deserialized
+        // payload. Serialization must therefore round-trip byte-for-byte (including float
+        // formatting and defaulted fields that are omitted on the wire).
+        let mut rec = SessionSummary::default();
+        rec.node_tag = "ingress-a".into();
+        rec.role = "ingress".into();
+        rec.service_tag = "web".into();
+        rec.status = 200;
+        rec.latency_ms = 0.092287;
+        rec.repeat_count = 0; // omitted on wire, defaults to 1 on read
+        rec.proc_ms = Some(1.0 / 3.0);
+        let sum = MinuteSummary::new(
+            60,
+            "ingress-a",
+            "ingress",
+            "web",
+            12,
+            7,
+            vec![0.5, 1.0, 2.5, 10.0, 100.0],
+        );
+        let fp: FingerprintObservation = serde_json::from_str(
+            r#"{"id":"abc:def","ip_hmac":"abc","fp_hash":"def","node_tag":"ingress-a","service_tag":"web","first_seen_ts":1,"last_seen_ts":2,"request_count":3,"suspicion_score":7,"js_fp":{"webgl_max_tex":4096,"screen":"1920x1080"}}"#,
+        )
+        .unwrap();
+
+        let before = log_batch_signing_bytes(
+            "ingress-a",
+            std::slice::from_ref(&rec),
+            std::slice::from_ref(&sum),
+            std::slice::from_ref(&fp),
+            &[],
+            &[],
+            &[],
+            &[],
+        );
+        let payload = SpecialPayload::LogBatch {
+            from_node: "ingress-a".into(),
+            origin_signature: "sig".into(),
+            records: vec![rec],
+            minute_summaries: vec![sum],
+            fingerprints: vec![fp],
+            evilpot_sessions: vec![],
+            evilpot_events: vec![],
+            ban_records: vec![],
+            alerts: vec![],
+        };
+        let wire = serde_json::to_vec(&payload).unwrap();
+        let back: SpecialPayload = serde_json::from_slice(&wire).unwrap();
+        match back {
+            SpecialPayload::LogBatch {
+                from_node,
+                records,
+                minute_summaries,
+                fingerprints,
+                evilpot_sessions,
+                evilpot_events,
+                ban_records,
+                alerts,
+                ..
+            } => {
+                let after = log_batch_signing_bytes(
+                    &from_node,
+                    &records,
+                    &minute_summaries,
+                    &fingerprints,
+                    &evilpot_sessions,
+                    &evilpot_events,
+                    &ban_records,
+                    &alerts,
+                );
+                assert_eq!(before, after, "LogBatch transcript must be wire-stable");
+            }
+            other => panic!("unexpected payload: {other:?}"),
+        }
     }
 
     #[test]

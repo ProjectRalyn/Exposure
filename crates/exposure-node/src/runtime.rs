@@ -20,7 +20,8 @@ use exposure_core::protocol::{
     PreflightCheckItem, PreflightReport, SpecialFrame, SpecialPayload, StreamKind,
     abuse_report_req_signing_bytes, ban_req_signing_bytes, cert_bundle_signing_bytes,
     dial_enroll_req_signing_bytes, discovery_resp_signing_bytes, dns_manage_req_signing_bytes,
-    dns_sync_req_signing_bytes, geoip_sync_req_signing_bytes, pull_telemetry_req_signing_bytes,
+    dns_sync_req_signing_bytes, geoip_sync_req_signing_bytes, log_batch_signing_bytes,
+    pull_telemetry_req_signing_bytes,
     query_maintainer_req_signing_bytes, reconnect_req_signing_bytes, unban_req_signing_bytes,
 };
 use exposure_core::routing::is_public_routable_ip;
@@ -525,14 +526,6 @@ impl NodeRuntime {
     async fn handle_local_special_frame(self: &Arc<Self>, incoming: IncomingSpecialFrame) {
         let frame = incoming.frame;
         let reply_kind = incoming.stream_kind;
-        let authenticated_remote_tag = incoming.remote_node_tag.clone();
-        // The hop table starts at the originating node and every relay enforces prev_hop
-        // authentication while forwarding, so hops[0] identifies the origin across multi-hop paths.
-        let authenticated_origin_tag = frame
-            .hops
-            .first()
-            .cloned()
-            .unwrap_or_else(|| authenticated_remote_tag.clone());
 
         let reply_payload: Option<SpecialPayload> = match frame.payload.clone() {
             SpecialPayload::PreflightReq(bundle) => {
@@ -621,44 +614,96 @@ impl NodeRuntime {
             }
             SpecialPayload::LogBatch {
                 from_node,
-                records,
-                minute_summaries,
-                fingerprints,
-                evilpot_sessions,
-                evilpot_events,
-                ban_records,
-                alerts,
+                origin_signature,
+                mut records,
+                mut minute_summaries,
+                mut fingerprints,
+                mut evilpot_sessions,
+                mut evilpot_events,
+                mut ban_records,
+                mut alerts,
             } => {
                 if !incoming.authenticated {
                     None
                 } else if let Some(maint) = self.maintainer.read().await.clone() {
-                    // Attribute telemetry to the origin identified by the authenticated hop path,
-                    // never blindly to a payload-supplied tag.
-                    if !from_node.trim().is_empty() && from_node != authenticated_origin_tag {
+                    // `hops[0]` is not authenticated across relays, so verify the origin's
+                    // end-to-end signature against pinned node identities before attributing
+                    // any telemetry (mirrors ServiceStreamHeader origin verification on Egress).
+                    let trusted_pk = {
+                        let cfg = self.config.read().await;
+                        cfg.trusted_origins
+                            .iter()
+                            .find(|o| o.node_tag == from_node)
+                            .map(|o| o.public_key.clone())
+                    };
+                    let signing = log_batch_signing_bytes(
+                        &from_node,
+                        &records,
+                        &minute_summaries,
+                        &fingerprints,
+                        &evilpot_sessions,
+                        &evilpot_events,
+                        &ban_records,
+                        &alerts,
+                    );
+                    let verified = trusted_pk.as_deref().is_some_and(|pk| {
+                        verify_signature_b64(pk, &signing, &origin_signature).is_ok()
+                    });
+                    if !verified {
                         warn!(
                             node = %self.node_tag(),
                             claimed = %from_node,
-                            attributed = %authenticated_origin_tag,
-                            "LogBatch from_node does not match hop-path origin; using origin tag"
+                            remote = %incoming.remote_node_tag,
+                            has_trusted_key = trusted_pk.is_some(),
+                            "rejected LogBatch with missing/invalid origin signature"
                         );
-                    }
-                    match maint
-                        .ingest_log_batch(
-                            &authenticated_origin_tag,
-                            records,
-                            minute_summaries,
-                            fingerprints,
-                            evilpot_sessions,
-                            evilpot_events,
-                            ban_records,
-                            alerts,
-                        )
-                        .await
-                    {
-                        Ok(accepted) => Some(SpecialPayload::LogAck { accepted, ok: true }),
-                        Err(e) => {
-                            warn!(node = %self.node_tag(), error = %e, "maintainer log batch ingest failed");
-                            Some(SpecialPayload::LogAck { accepted: 0, ok: false })
+                        // Permanent rejection: an unsigned batch or one whose origin has no
+                        // pinned key can never verify on retry. Report `ok: true` so the sender
+                        // drops this chunk instead of requeuing it forever and head-of-line
+                        // blocking newer telemetry.
+                        Some(SpecialPayload::LogAck { accepted: 0, ok: true })
+                    } else {
+                        // Attribute every record to the cryptographically verified origin,
+                        // ignoring any payload-supplied node_tag/source fields.
+                        for r in &mut records {
+                            r.node_tag = from_node.clone();
+                        }
+                        for s in &mut minute_summaries {
+                            s.node_tag = from_node.clone();
+                        }
+                        for fp in &mut fingerprints {
+                            fp.node_tag = from_node.clone();
+                        }
+                        for s in &mut evilpot_sessions {
+                            s.node_tag = from_node.clone();
+                        }
+                        for e in &mut evilpot_events {
+                            e.node_tag = from_node.clone();
+                        }
+                        for b in &mut ban_records {
+                            b.node_tag = from_node.clone();
+                        }
+                        for a in &mut alerts {
+                            a.source = from_node.clone();
+                        }
+                        match maint
+                            .ingest_log_batch(
+                                &from_node,
+                                records,
+                                minute_summaries,
+                                fingerprints,
+                                evilpot_sessions,
+                                evilpot_events,
+                                ban_records,
+                                alerts,
+                            )
+                            .await
+                        {
+                            Ok(accepted) => Some(SpecialPayload::LogAck { accepted, ok: true }),
+                            Err(e) => {
+                                warn!(node = %self.node_tag(), error = %e, "maintainer log batch ingest failed");
+                                Some(SpecialPayload::LogAck { accepted: 0, ok: false })
+                            }
                         }
                     }
                 } else {
@@ -2751,12 +2796,24 @@ impl NodeRuntime {
             let ban_chunk: Vec<_> = batch.ban_records.drain(..b_n).collect();
             let alert_chunk: Vec<_> = batch.alerts.drain(..a_n).collect();
 
+            let origin_signing = log_batch_signing_bytes(
+                &self_tag,
+                &rec_chunk,
+                &sum_chunk,
+                &fp_chunk,
+                &es_chunk,
+                &ee_chunk,
+                &ban_chunk,
+                &alert_chunk,
+            );
+            let origin_signature = self.keypair.sign_b64(&origin_signing);
             let frame = SpecialFrame::new(
                 Uuid::new_v4().to_string(),
                 hops.clone(),
                 16,
                 SpecialPayload::LogBatch {
                     from_node: self_tag.clone(),
+                    origin_signature,
                     records: rec_chunk.clone(),
                     minute_summaries: sum_chunk.clone(),
                     fingerprints: fp_chunk.clone(),

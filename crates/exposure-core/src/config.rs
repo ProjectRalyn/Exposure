@@ -2018,7 +2018,8 @@ pub struct NodeConfig {
     pub maintainer_hops: Vec<String>,
     #[serde(default)]
     pub trusted_maintainers: Vec<TrustedMaintainer>,
-    /// Trusted origin Ingress public keys for verifying multi-hop `ServiceStreamHeader` signatures on Egress.
+    /// Trusted origin node public keys for verifying multi-hop `ServiceStreamHeader`
+    /// signatures on Egress and end-to-end `LogBatch` origin signatures on Maintainer.
     #[serde(default)]
     pub trusted_origins: Vec<TrustedOrigin>,
     #[serde(default)]

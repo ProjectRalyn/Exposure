@@ -2820,6 +2820,28 @@ pub fn compile_topology_full(
                 }
             }
         }
+        if spec.roles.maintainer {
+            // Maintainers verify end-to-end LogBatch origin signatures from every reporting
+            // node, so expose all pinned node identities (deterministic topology order).
+            let mut seen_origins: HashSet<String> =
+                trusted_origins.iter().map(|o| o.node_tag.clone()).collect();
+            for tag in topo.nodes.keys() {
+                if tag == node_tag || !seen_origins.insert(tag.clone()) {
+                    continue;
+                }
+                let Some(pk) = node_pubkeys
+                    .get(tag)
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                trusted_origins.push(TrustedOrigin {
+                    node_tag: tag.clone(),
+                    public_key: pk.to_string(),
+                });
+            }
+        }
 
         // Only emit config sections for enabled roles (prevents distributing ingress secrets to non-ingress nodes!)
         let ingress_cfg = resolved_ingress.get(node_tag).cloned().unwrap_or_default();
@@ -3417,6 +3439,19 @@ mod tests {
         let mb = compiled["maint-backup"].maintainer.as_ref().unwrap();
         assert!(mb.dns_providers.is_empty());
         assert!(mb.domains.is_empty());
+
+        // Maintainers trust every pinned node identity (excluding self, in topology order)
+        // so they can verify end-to-end LogBatch origin signatures.
+        let mp_origins: Vec<&str> = compiled["maint-primary"]
+            .trusted_origins
+            .iter()
+            .map(|o| o.node_tag.as_str())
+            .collect();
+        assert_eq!(mp_origins, vec!["ingress-a", "maint-backup"]);
+        assert_eq!(
+            compiled["maint-primary"].trusted_origins[0].public_key,
+            "pk-ing"
+        );
 
         // Invalid external IP fails validation
         let mut bad_ip = topo.clone();

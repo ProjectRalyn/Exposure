@@ -114,7 +114,20 @@ async fn e2e_mesh_h2_guard_control_and_maintainer() {
         default_ttl: 16,
         maintainer_hops: vec![],
         trusted_maintainers: vec![],
-        trusted_origins: vec![],
+        trusted_origins: vec![
+            TrustedOrigin {
+                node_tag: "ingress-a".into(),
+                public_key: kp_ingress.public_key_b64(),
+            },
+            TrustedOrigin {
+                node_tag: "egress-1".into(),
+                public_key: kp_egress.public_key_b64(),
+            },
+            TrustedOrigin {
+                node_tag: "relay-1".into(),
+                public_key: kp_relay.public_key_b64(),
+            },
+        ],
         logger: temp_seg_cfg("maint", &shared_hmac),
         ingress: Default::default(),
         egress: Default::default(),
@@ -909,12 +922,23 @@ async fn e2e_mesh_h2_guard_control_and_maintainer() {
         !fps.is_empty(),
         "expected collected fingerprint observations"
     );
+    let log_signing = exposure_core::protocol::log_batch_signing_bytes(
+        "ingress-a",
+        &recs,
+        &sums,
+        &fps,
+        &[],
+        &[],
+        &[],
+        &[],
+    );
     let log_frame = SpecialFrame::new(
         uuid::Uuid::new_v4().to_string(),
         vec!["ingress-a".into(), "relay-1".into(), "maintainer-1".into()],
         16,
         SpecialPayload::LogBatch {
             from_node: "ingress-a".into(),
+            origin_signature: ingress_rt.keypair().sign_b64(&log_signing),
             records: recs,
             minute_summaries: sums,
             fingerprints: fps,
