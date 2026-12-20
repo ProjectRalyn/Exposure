@@ -4515,11 +4515,7 @@ impl IngressServer {
             }
         }
 
-        let req_retry = if use_h2_mesh && pooled_mesh_res.is_none() {
-            req_opt.as_ref().and_then(MeshRequestRetry::capture)
-        } else {
-            None
-        };
+        let mut req_retry: Option<MeshRequestRetry> = None;
 
         if use_h2_mesh && pooled_mesh_res.is_none() {
             let pooled_sender = self
@@ -4530,6 +4526,10 @@ impl IngressServer {
             if let Some(mut sender) = pooled_sender {
                 match tokio::time::timeout(MESH_PROXY_TIMEOUT, sender.ready()).await {
                     Ok(Ok(())) => {
+                        if req_retry.is_none() {
+                            req_retry =
+                                req_opt.as_ref().and_then(MeshRequestRetry::capture);
+                        }
                         let req = req_opt.take().unwrap();
                         match tokio::time::timeout(
                             MESH_PROXY_TIMEOUT,
@@ -4600,6 +4600,10 @@ impl IngressServer {
                 drop(guard);
                 match tokio::time::timeout(MESH_PROXY_TIMEOUT, sender.ready()).await {
                     Ok(Ok(())) => {
+                        if req_retry.is_none() {
+                            req_retry =
+                                req_opt.as_ref().and_then(MeshRequestRetry::capture);
+                        }
                         let req = req_opt.take().unwrap();
                         match tokio::time::timeout(
                             MESH_PROXY_TIMEOUT,
