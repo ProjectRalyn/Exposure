@@ -1780,7 +1780,20 @@ async fn e2e_bandwidth_congestion_degraded_offload_and_control_qos() {
     assert!(ing_rt.link_manager().has_connected_peer("relay-1").await);
     assert!(ing_rt.link_manager().has_connected_peer("relay-2").await);
 
-    // Saturate relay-1 with a valid Low-QoS Service stream carrying a 32 KB HTTP POST body (~8s at 4 KB/s)
+    // Saturate relay-1 with a valid Low-QoS Service stream carrying a 32 KB HTTP POST body (~8s at 4 KB/s).
+    // Multi-hop streams require a valid origin signature at Egress, so sign the header as Ingress would.
+    let hog_request_id = uuid::Uuid::new_v4().to_string();
+    let hog_timestamp = chrono::Utc::now().timestamp();
+    let hog_signing = exposure_core::protocol::ServiceStreamHeader::origin_signing_bytes(
+        "svc-qos",
+        "ing-1",
+        &hog_request_id,
+        hog_timestamp,
+        Some("127.0.0.1"),
+        false,
+        None,
+        exposure_core::protocol::ServiceStreamProtocol::Http1,
+    );
     let mut hog = ing_rt
         .forwarder()
         .open_service_stream_with_fallbacks(
@@ -1791,14 +1804,14 @@ async fn e2e_bandwidth_congestion_degraded_offload_and_control_qos() {
                 origin_node_tag: "ing-1".into(),
                 ttl: 16,
                 hop_count: 0,
-                request_id: uuid::Uuid::new_v4().to_string(),
+                request_id: hog_request_id,
                 client_ip: Some("127.0.0.1".into()),
                 is_tls: false,
                 sni: None,
                 protocol: exposure_core::protocol::ServiceStreamProtocol::Http1,
                 visited: vec!["ing-1".into()],
-                timestamp: chrono::Utc::now().timestamp(),
-                origin_signature: None,
+                timestamp: hog_timestamp,
+                origin_signature: Some(ing_rt.keypair().sign_b64(&hog_signing)),
                 qos: ServiceQos::Low,
             },
         )
