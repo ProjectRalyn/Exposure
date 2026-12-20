@@ -300,6 +300,47 @@ struct MeshPoolKey {
     shard: u8,
 }
 
+/// Replayable subset of a mesh HTTP request used to retry once when a pooled H2
+/// connection turns out to be stale (e.g. after the underlying Yamux stream died).
+/// Streaming request bodies are intentionally not replayable; the common 502 case
+/// is an empty-body idempotent request.
+#[derive(Debug, Clone)]
+struct MeshRequestRetry {
+    method: http::Method,
+    uri: http::Uri,
+    version: Version,
+    headers: HeaderMap,
+}
+
+impl MeshRequestRetry {
+    fn capture(req: &Request<ProxyBody>) -> Option<Self> {
+        if req.body().size_hint().exact() != Some(0) {
+            return None;
+        }
+        if !matches!(
+            *req.method(),
+            http::Method::GET | http::Method::HEAD | http::Method::OPTIONS
+        ) {
+            return None;
+        }
+        Some(Self {
+            method: req.method().clone(),
+            uri: req.uri().clone(),
+            version: req.version(),
+            headers: req.headers().clone(),
+        })
+    }
+
+    fn rebuild(&self) -> Request<ProxyBody> {
+        let mut req = Request::new(full_body(Bytes::new()));
+        *req.method_mut() = self.method.clone();
+        *req.uri_mut() = self.uri.clone();
+        *req.version_mut() = self.version;
+        *req.headers_mut() = self.headers.clone();
+        req
+    }
+}
+
 const MESH_H2_POOL_SHARDS: u64 = 4;
 static MESH_SHARD_SEQ: AtomicU64 = AtomicU64::new(0);
 static RAY_ID_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -4299,6 +4340,12 @@ impl IngressServer {
             }
         }
 
+        let req_retry = if use_h2_mesh && pooled_mesh_res.is_none() {
+            req_opt.as_ref().and_then(MeshRequestRetry::capture)
+        } else {
+            None
+        };
+
         if use_h2_mesh && pooled_mesh_res.is_none() {
             let pooled_sender = self
                 .mesh_h2_pool
@@ -4309,24 +4356,39 @@ impl IngressServer {
                 match tokio::time::timeout(MESH_PROXY_TIMEOUT, sender.ready()).await {
                     Ok(Ok(())) => {
                         let req = req_opt.take().unwrap();
-                        pooled_mesh_res = Some(
-                            match tokio::time::timeout(
-                                MESH_PROXY_TIMEOUT,
-                                sender.send_request(req),
-                            )
-                            .await
-                            {
-                                Ok(Ok(resp)) => Ok(resp.map(|b| b.boxed())),
-                                Ok(Err(e)) => {
-                                    self.mesh_h2_pool.remove(&mesh_key);
-                                    Err((StatusCode::BAD_GATEWAY, format!("mesh h2 send: {e}")))
+                        match tokio::time::timeout(
+                            MESH_PROXY_TIMEOUT,
+                            sender.send_request(req),
+                        )
+                        .await
+                        {
+                            Ok(Ok(resp)) => {
+                                pooled_mesh_res = Some(Ok(resp.map(|b| b.boxed())))
+                            }
+                            Ok(Err(e)) => {
+                                self.mesh_h2_pool.remove(&mesh_key);
+                                if let Some(bp) = req_retry.as_ref() {
+                                    debug!(
+                                        error = %e,
+                                        peer = %rule.next_peer,
+                                        service = %rule.service_tag,
+                                        "stale pooled mesh H2 connection; retrying on a fresh connection"
+                                    );
+                                    req_opt = Some(bp.rebuild());
+                                } else {
+                                    pooled_mesh_res = Some(Err((
+                                        StatusCode::BAD_GATEWAY,
+                                        format!("mesh h2 send: {e}"),
+                                    )));
                                 }
-                                Err(_) => Err((
+                            }
+                            Err(_) => {
+                                pooled_mesh_res = Some(Err((
                                     StatusCode::GATEWAY_TIMEOUT,
                                     "mesh h2 request timed out".into(),
-                                )),
-                            },
-                        );
+                                )))
+                            }
+                        }
                     }
                     Ok(Err(_)) => {
                         // Broken connection: evict so the next request reconnects.
@@ -4362,24 +4424,39 @@ impl IngressServer {
                 match tokio::time::timeout(MESH_PROXY_TIMEOUT, sender.ready()).await {
                     Ok(Ok(())) => {
                         let req = req_opt.take().unwrap();
-                        pooled_mesh_res = Some(
-                            match tokio::time::timeout(
-                                MESH_PROXY_TIMEOUT,
-                                sender.send_request(req),
-                            )
-                            .await
-                            {
-                                Ok(Ok(resp)) => Ok(resp.map(|b| b.boxed())),
-                                Ok(Err(e)) => {
-                                    self.mesh_h2_pool.remove(&mesh_key);
-                                    Err((StatusCode::BAD_GATEWAY, format!("mesh h2 send: {e}")))
+                        match tokio::time::timeout(
+                            MESH_PROXY_TIMEOUT,
+                            sender.send_request(req),
+                        )
+                        .await
+                        {
+                            Ok(Ok(resp)) => {
+                                pooled_mesh_res = Some(Ok(resp.map(|b| b.boxed())))
+                            }
+                            Ok(Err(e)) => {
+                                self.mesh_h2_pool.remove(&mesh_key);
+                                if let Some(bp) = req_retry.as_ref() {
+                                    debug!(
+                                        error = %e,
+                                        peer = %rule.next_peer,
+                                        service = %rule.service_tag,
+                                        "stale pooled mesh H2 connection; retrying on a fresh connection"
+                                    );
+                                    req_opt = Some(bp.rebuild());
+                                } else {
+                                    pooled_mesh_res = Some(Err((
+                                        StatusCode::BAD_GATEWAY,
+                                        format!("mesh h2 send: {e}"),
+                                    )));
                                 }
-                                Err(_) => Err((
+                            }
+                            Err(_) => {
+                                pooled_mesh_res = Some(Err((
                                     StatusCode::GATEWAY_TIMEOUT,
                                     "mesh h2 request timed out".into(),
-                                )),
-                            },
-                        );
+                                )))
+                            }
+                        }
                     }
                     Ok(Err(_)) => {
                         self.mesh_h2_pool.remove(&mesh_key);
@@ -4620,8 +4697,16 @@ impl IngressServer {
                 .await
                 {
                     Ok(Ok((mut sender, conn))) => {
+                        let pool = Arc::clone(&self.mesh_h2_pool);
+                        let cleanup_key = mesh_key.clone();
                         tokio::spawn(async move {
                             let _ = conn.await;
+                            if let Some(entry) = pool.get(&cleanup_key) {
+                                if entry.value().is_closed() {
+                                    drop(entry);
+                                    pool.remove(&cleanup_key);
+                                }
+                            }
                         });
                         self.mesh_h2_pool.insert(mesh_key.clone(), sender.clone());
                         // Drop single-flight dial guard immediately after publishing the sender
@@ -5673,6 +5758,36 @@ mod tests {
         let s = String::from_utf8(out).unwrap();
         assert!(s.contains("<script>var s = '</body>';</script>"));
         assert!(s.ends_with("<p>ok</p><script src=\"/cdn-cgi/fp.js\"></script></body></html>"));
+    }
+
+    #[test]
+    fn mesh_request_retry_only_captures_empty_idempotent_requests() {
+        let get_req = Request::builder()
+            .method(http::Method::GET)
+            .uri("https://example.test/path?q=1")
+            .header("x-test", "1")
+            .version(Version::HTTP_2)
+            .body(full_body(Bytes::new()))
+            .unwrap();
+        let bp = MeshRequestRetry::capture(&get_req).expect("empty GET should be retryable");
+        let rebuilt = bp.rebuild();
+        assert_eq!(rebuilt.method(), http::Method::GET);
+        assert_eq!(rebuilt.uri(), get_req.uri());
+        assert_eq!(rebuilt.headers().get("x-test").unwrap(), "1");
+
+        let post_req = Request::builder()
+            .method(http::Method::POST)
+            .uri("https://example.test/submit")
+            .body(full_body(Bytes::new()))
+            .unwrap();
+        assert!(MeshRequestRetry::capture(&post_req).is_none());
+
+        let get_with_body = Request::builder()
+            .method(http::Method::GET)
+            .uri("https://example.test/path")
+            .body(full_body(Bytes::from_static(b"payload")))
+            .unwrap();
+        assert!(MeshRequestRetry::capture(&get_with_body).is_none());
     }
 
     #[tokio::test]
