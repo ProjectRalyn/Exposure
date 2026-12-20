@@ -192,7 +192,7 @@ test("problematic requests surface standalone without splitting surrounding heal
   const t0 = 1_700_000_400_000;
   const problematicCases = [
     { status: 500, action: "allow" },
-    { status: 404, action: "allow" },
+    { status: 421, action: "unmatched" },
     { status: 0, action: "allow" },
     { status: 403, action: "waf_block" },
     { status: 200, action: "waf_monitor", waf_rule_id: 942100 },
@@ -212,6 +212,9 @@ test("problematic requests surface standalone without splitting surrounding heal
   const healthyCases = [
     { status: 200, action: "allow" },
     { status: 304, action: "allow" },
+    { status: 400, action: "allow" },
+    { status: 401, action: "allow" },
+    { status: 404, action: "allow" },
     { status: 200, action: "cache_hit", cache_status: "HIT" },
     { status: 200, action: "cache_stale", cache_status: "STALE" },
     { status: 200, action: "challenge_pass", challenged: true, challenge_passed: true },

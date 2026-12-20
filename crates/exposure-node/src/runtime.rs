@@ -20,7 +20,8 @@ use exposure_core::protocol::{
     PreflightCheckItem, PreflightReport, SpecialFrame, SpecialPayload, StreamKind,
     abuse_report_req_signing_bytes, ban_req_signing_bytes, cert_bundle_signing_bytes,
     dial_enroll_req_signing_bytes, discovery_resp_signing_bytes, dns_manage_req_signing_bytes,
-    dns_sync_req_signing_bytes, geoip_sync_req_signing_bytes, pull_telemetry_req_signing_bytes,
+    dns_sync_req_signing_bytes, geoip_sync_req_signing_bytes, log_batch_signing_bytes,
+    pull_telemetry_req_signing_bytes,
     query_maintainer_req_signing_bytes, reconnect_req_signing_bytes, unban_req_signing_bytes,
 };
 use exposure_core::routing::is_public_routable_ip;
@@ -69,6 +70,8 @@ pub struct NodeRuntime {
     connected_control_tag: Arc<RwLock<Option<String>>>,
     /// Monotonic `issued_at` per domain for `CertBundle` anti-rollback protection.
     cert_last_issued_at: Arc<DashMap<String, i64>>,
+    /// Serializes CertBundle validation/persistence so out-of-order bundles cannot race.
+    cert_bundle_lock: Arc<Mutex<()>>,
     /// Unified spent `request_id` cache for Control-signed command replay protection.
     used_control_cmd_ids: Arc<DashMap<String, i64>>,
     /// Bounds concurrent active bootstrap forwards handled on a bootstrap relay node.
@@ -108,6 +111,32 @@ fn load_persisted_certs_from_dir(cert_resolver: &DynamicCertResolver, dir: &Path
             }
         }
     }
+}
+
+fn load_cert_watermarks_from_dir(dir: &Path) -> DashMap<String, i64> {
+    let map = DashMap::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return map;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Some(stem) = fname.strip_suffix(".issued_at") else {
+            continue;
+        };
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        if let Ok(issued_at) = raw.trim().parse::<i64>() {
+            let domain = stem.replace("_wildcard_", "*").to_ascii_lowercase();
+            if !domain.is_empty() {
+                map.insert(domain, issued_at);
+            }
+        }
+    }
+    map
 }
 
 /// Map an AbuseIPDB report outcome onto the wire response: `(ok, outcome token, operator detail)`.
@@ -195,6 +224,12 @@ impl NodeRuntime {
         if let Some(ref dir_str) = config.ingress.cert_store_dir {
             load_persisted_certs_from_dir(&cert_resolver, Path::new(dir_str));
         }
+        let cert_last_issued_at = config
+            .ingress
+            .cert_store_dir
+            .as_deref()
+            .map(|dir| load_cert_watermarks_from_dir(Path::new(dir)))
+            .unwrap_or_default();
 
         let link_manager = LinkManager::new(
             &config.node_tag,
@@ -277,7 +312,8 @@ impl NodeRuntime {
             last_reload_status: Arc::new(RwLock::new((true, None))),
             passphrase: Arc::new(RwLock::new(passphrase_state)),
             connected_control_tag: Arc::new(RwLock::new(None)),
-            cert_last_issued_at: Arc::new(DashMap::new()),
+            cert_last_issued_at: Arc::new(cert_last_issued_at),
+            cert_bundle_lock: Arc::new(Mutex::new(())),
             used_control_cmd_ids: Arc::new(DashMap::new()),
             bootstrap_fwd_sem: Arc::new(Semaphore::new(16)),
             egress_hc_started: AtomicBool::new(false),
@@ -467,9 +503,20 @@ impl NodeRuntime {
     ) {
         let rt = Arc::clone(self);
         tokio::spawn(async move {
+            // Bound concurrent slow special-frame handlers (preflight probes, SQLite ingest,
+            // config reloads) so an authenticated peer cannot accumulate unbounded tasks.
+            let handler_sem = Arc::new(Semaphore::new(64));
             while let Some(incoming) = rx.recv().await {
+                let Ok(permit) = Arc::clone(&handler_sem).try_acquire_owned() else {
+                    warn!(
+                        node = %rt.node_tag(),
+                        "dropped special frame: concurrent handler limit reached"
+                    );
+                    continue;
+                };
                 let rt2 = Arc::clone(&rt);
                 tokio::spawn(async move {
+                    let _permit = permit;
                     rt2.handle_local_special_frame(incoming).await;
                 });
             }
@@ -549,6 +596,7 @@ impl NodeRuntime {
                         &cfg.roles,
                         &pk,
                         cfg.config_sequence,
+                        &cfg.config_revision,
                         &neighbors,
                     );
                     let signature = self.keypair.sign_b64(&signing);
@@ -566,30 +614,98 @@ impl NodeRuntime {
             }
             SpecialPayload::LogBatch {
                 from_node,
-                records,
-                minute_summaries,
-                fingerprints,
-                evilpot_sessions,
-                evilpot_events,
-                ban_records,
-                alerts,
+                origin_signature,
+                mut records,
+                mut minute_summaries,
+                mut fingerprints,
+                mut evilpot_sessions,
+                mut evilpot_events,
+                mut ban_records,
+                mut alerts,
             } => {
                 if !incoming.authenticated {
                     None
                 } else if let Some(maint) = self.maintainer.read().await.clone() {
-                    let accepted = maint
-                        .ingest_log_batch(
-                            &from_node,
-                            records,
-                            minute_summaries,
-                            fingerprints,
-                            evilpot_sessions,
-                            evilpot_events,
-                            ban_records,
-                            alerts,
-                        )
-                        .await;
-                    Some(SpecialPayload::LogAck { accepted })
+                    // `hops[0]` is not authenticated across relays, so verify the origin's
+                    // end-to-end signature against pinned node identities before attributing
+                    // any telemetry (mirrors ServiceStreamHeader origin verification on Egress).
+                    let trusted_pk = {
+                        let cfg = self.config.read().await;
+                        cfg.trusted_origins
+                            .iter()
+                            .find(|o| o.node_tag == from_node)
+                            .map(|o| o.public_key.clone())
+                    };
+                    let signing = log_batch_signing_bytes(
+                        &from_node,
+                        &records,
+                        &minute_summaries,
+                        &fingerprints,
+                        &evilpot_sessions,
+                        &evilpot_events,
+                        &ban_records,
+                        &alerts,
+                    );
+                    let verified = trusted_pk.as_deref().is_some_and(|pk| {
+                        verify_signature_b64(pk, &signing, &origin_signature).is_ok()
+                    });
+                    if !verified {
+                        warn!(
+                            node = %self.node_tag(),
+                            claimed = %from_node,
+                            remote = %incoming.remote_node_tag,
+                            has_trusted_key = trusted_pk.is_some(),
+                            "rejected LogBatch with missing/invalid origin signature"
+                        );
+                        // Permanent rejection: an unsigned batch or one whose origin has no
+                        // pinned key can never verify on retry. Report `ok: true` so the sender
+                        // drops this chunk instead of requeuing it forever and head-of-line
+                        // blocking newer telemetry.
+                        Some(SpecialPayload::LogAck { accepted: 0, ok: true })
+                    } else {
+                        // Attribute every record to the cryptographically verified origin,
+                        // ignoring any payload-supplied node_tag/source fields.
+                        for r in &mut records {
+                            r.node_tag = from_node.clone();
+                        }
+                        for s in &mut minute_summaries {
+                            s.node_tag = from_node.clone();
+                        }
+                        for fp in &mut fingerprints {
+                            fp.node_tag = from_node.clone();
+                        }
+                        for s in &mut evilpot_sessions {
+                            s.node_tag = from_node.clone();
+                        }
+                        for e in &mut evilpot_events {
+                            e.node_tag = from_node.clone();
+                        }
+                        for b in &mut ban_records {
+                            b.node_tag = from_node.clone();
+                        }
+                        for a in &mut alerts {
+                            a.source = from_node.clone();
+                        }
+                        match maint
+                            .ingest_log_batch(
+                                &from_node,
+                                records,
+                                minute_summaries,
+                                fingerprints,
+                                evilpot_sessions,
+                                evilpot_events,
+                                ban_records,
+                                alerts,
+                            )
+                            .await
+                        {
+                            Ok(accepted) => Some(SpecialPayload::LogAck { accepted, ok: true }),
+                            Err(e) => {
+                                warn!(node = %self.node_tag(), error = %e, "maintainer log batch ingest failed");
+                                Some(SpecialPayload::LogAck { accepted: 0, ok: false })
+                            }
+                        }
+                    }
                 } else {
                     Some(SpecialPayload::ErrorReply {
                         message: "node is not running maintainer mode".into(),
@@ -815,7 +931,15 @@ impl NodeRuntime {
                     Arc::clone(&self.bootstrap_fwd_sem).try_acquire_owned()
                 {
                     let ctrl_tag = self.connected_control_tag.read().await.clone();
-                    if let Some(ctrl) = ctrl_tag {
+                    let active_ctrl = match ctrl_tag {
+                        Some(ctrl) if self.link_manager.has_active_session_for_node(&ctrl) => Some(ctrl),
+                        Some(_) => {
+                            *self.connected_control_tag.write().await = None;
+                            None
+                        }
+                        None => None,
+                    };
+                    if let Some(ctrl) = active_ctrl {
                         let fwd_frame = SpecialFrame::new(
                             Uuid::new_v4().to_string(),
                             vec![self.node_tag(), ctrl],
@@ -1118,14 +1242,18 @@ impl NodeRuntime {
                     // Direct Control connection already authenticated via local passphrase or trusted link key
                     let cur_pass = self.passphrase.read().await.clone();
                     match (cur_pass, reply_proof.as_deref()) {
-                        (Some(p), Some(rp)) if !p.revoked => verify_bootstrap_reply_proof(
-                            &p.phrase,
-                            &pk,
-                            &link_pk,
-                            &self.node_tag(),
-                            &nonce,
-                            rp,
-                        ),
+                        (Some(p), Some(rp))
+                            if !p.revoked && Utc::now().timestamp() <= p.expires_at =>
+                        {
+                            verify_bootstrap_reply_proof(
+                                &p.phrase,
+                                &pk,
+                                &link_pk,
+                                &self.node_tag(),
+                                &nonce,
+                                rp,
+                            )
+                        }
                         // If Control already matched trusted_control_pubkeys on reconnect, allow only
                         // the already-pinned signing key. When no signing key is pinned yet, fail
                         // closed (the passphrase-proof arm above is the only way to install one).
@@ -1725,7 +1853,7 @@ impl NodeRuntime {
             issued_at,
             expires_at,
             &target_node_tag,
-            peer_tag.as_deref().unwrap_or(""),
+            peer_tag.as_deref(),
         );
         if let Err(err) = self
             .verify_control_signed_cmd(
@@ -2139,95 +2267,100 @@ impl NodeRuntime {
         })
     }
 
+    async fn rollback_snapshot(&self) -> NodeConfig {
+        let mut cfg = self.config.read().await.clone();
+        cfg.ingress.clearance_secret = self.ingress.effective_clearance_secret().await;
+        cfg.logger.hmac_key = self.logger.effective_hmac_key().await;
+        cfg
+    }
+
     /// Apply a Control-signed config with an automatic 25s link-isolation rollback watchdog.
     pub async fn apply_signed_config_with_watchdog(
         self: &Arc<Self>,
         bundle: SignedConfigBundle,
     ) -> Result<()> {
-        let prev_cfg = self.config.read().await.clone();
+        // Capture the actual predecessor under the same lock used to apply the bundle.
+        let lock = self.config_reload_lock.lock().await;
+        let prev_cfg = self.rollback_snapshot().await;
         let had_peers = !prev_cfg.peers.is_empty();
         let applied_seq = bundle.sequence;
-
-        self.apply_signed_config(bundle).await?;
-
-        let expects_persistent_tunnel = self
-            .config
-            .read()
-            .await
-            .peers
-            .iter()
+        self.apply_signed_config_locked(bundle).await?;
+        let expects_persistent_tunnel = self.config.read().await.peers.iter()
             .any(|p| p.mode == exposure_core::config::LinkMode::Tunnel);
+        drop(lock);
 
         if had_peers && expects_persistent_tunnel {
             let rt = Arc::clone(self);
             tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_secs(25)).await;
-                let cur_seq = rt.config.read().await.config_sequence;
-                if cur_seq != applied_seq {
-                    return;
-                }
-                if !rt.link_manager.has_any_connected_session() {
-                    error!(
-                        node = %rt.node_tag(),
-                        seq = applied_seq,
-                        "node isolated from all peers 25s after config reload; auto-rolling back to previous valid config"
-                    );
-                    if let Err(e) = rt.restore_previous_config(prev_cfg, applied_seq).await {
-                        error!(node = %rt.node_tag(), error = %e, "auto-rollback failed");
-                    }
-                }
+                rt.rollback_if_still_isolated(prev_cfg, applied_seq).await;
             });
         }
         Ok(())
     }
 
-    async fn restore_previous_config(&self, mut prev_cfg: NodeConfig, keep_seq: u64) -> Result<()> {
+    async fn rollback_if_still_isolated(&self, prev_cfg: NodeConfig, applied_seq: u64) {
+        // The sequence and connectivity checks must occur AFTER acquiring the reload lock.
         let _lock = self.config_reload_lock.lock().await;
-        prev_cfg.config_sequence = keep_seq;
-        self.reload_tls_files(&prev_cfg.ingress.tls_certs).await?;
-        self.persist_config_yaml(&prev_cfg).await?;
-        let trusted_ctrl = collect_trusted_control_keys(&prev_cfg);
-        if !trusted_ctrl.is_empty() {
-            self.link_manager
-                .set_trusted_control_pubkeys(trusted_ctrl)
-                .await;
-        }
-        if let Err(e) = self
-            .link_manager
-            .reconcile_listener(prev_cfg.link_listener.as_ref())
-            .await
+        if self.config.read().await.config_sequence != applied_seq
+            || self.link_manager.has_any_connected_session()
         {
-            warn!(node = %self.node_tag(), error = %e, "failed to restore link_listener during rollback");
+            return;
         }
-        self.link_manager
-            .update_peers(prev_cfg.peers.clone(), prev_cfg.probe.clone())
-            .await;
-        self.forwarder
-            .update_config(prev_cfg.roles.clone(), prev_cfg.relay.clone())
-            .await;
-        self.egress
-            .update_config(prev_cfg.egress.clone(), prev_cfg.trusted_origins.clone())
-            .await;
-        self.ingress.update_default_ttl(prev_cfg.default_ttl);
-        self.ingress
-            .update_config(
-                prev_cfg.ingress.clone(),
-                prev_cfg.roles.ingress && !prev_cfg.roles.maintainer,
-            )
-            .await?;
-        self.logger.update_config(prev_cfg.logger.clone()).await?;
-        self.reconcile_maintainer(&prev_cfg).await?;
-        if prev_cfg.roles.egress && !self.egress_hc_started.swap(true, Ordering::AcqRel) {
-            self.egress.spawn_local_health_checks();
+        let current = self.rollback_snapshot().await;
+        let mut previous = prev_cfg;
+        // Preserve the anti-replay high-water mark even though the content is rolled back.
+        previous.config_sequence = applied_seq;
+        let result = self.reconfigure_components(&previous, true).await;
+        let result = match result {
+            Ok(()) => self.persist_config_yaml(&previous).await,
+            Err(e) => Err(e),
+        };
+        match result {
+            Ok(()) => {
+                *self.config.write().await = previous;
+                let msg = "auto-rolled back: node isolated from all peers after config push".to_string();
+                self.logger.emit_alert("error", msg.clone()).await;
+                *self.last_reload_status.write().await = (false, Some(msg));
+            }
+            Err(e) => {
+                let msg = match self.reconfigure_components(&current, true).await {
+                    Ok(()) => format!("auto-rollback failed, current runtime restored: {e}"),
+                    Err(restore) => format!("auto-rollback failed: {e}; current runtime restoration incomplete: {restore}"),
+                };
+                error!(node = %self.node_tag(), error = %e, "auto-rollback failed");
+                self.logger.emit_alert("error", msg.clone()).await;
+                *self.last_reload_status.write().await = (false, Some(msg));
+            }
         }
-        if prev_cfg.roles.ingress && !self.geoip_updater_started.swap(true, Ordering::AcqRel) {
-            Arc::clone(self.ingress.geoip()).spawn_updater();
+    }
+
+    /// Reconcile all live components. On rollback, attempt every step even if one restoration
+    /// fails; a partial restoration is reported explicitly rather than acknowledged as success.
+    async fn reconfigure_components(&self, cfg: &NodeConfig, rollback: bool) -> Result<()> {
+        let mut errors = Vec::new();
+        macro_rules! step {
+            ($operation:expr) => {
+                if let Err(e) = $operation {
+                    if !rollback { return Err(e); }
+                    errors.push(e.to_string());
+                }
+            };
         }
-        *self.config.write().await = prev_cfg;
-        let msg = "auto-rolled back: node isolated from all peers after config push".to_string();
-        self.logger.emit_alert("error", msg.clone()).await;
-        *self.last_reload_status.write().await = (false, Some(msg));
-        Ok(())
+        step!(self.reload_tls_files(&cfg.ingress.tls_certs).await);
+        step!(self.logger.update_config(cfg.logger.clone()).await);
+        step!(self.reconcile_maintainer(cfg).await);
+        self.link_manager.set_trusted_control_pubkeys(collect_trusted_control_keys(cfg)).await;
+        step!(self.link_manager.reconcile_listener(cfg.link_listener.as_ref()).await);
+        self.link_manager.update_peers(cfg.peers.clone(), cfg.probe.clone()).await;
+        self.forwarder.update_config(cfg.roles.clone(), cfg.relay.clone()).await;
+        self.egress.update_config(cfg.egress.clone(), cfg.trusted_origins.clone()).await;
+        self.ingress.update_default_ttl(cfg.default_ttl);
+        step!(self.ingress.update_config(
+            cfg.ingress.clone(), cfg.roles.ingress && !cfg.roles.maintainer
+        ).await);
+        if errors.is_empty() { Ok(()) }
+        else { Err(ExposureError::Config(errors.join("; "))) }
     }
 
     async fn reconcile_maintainer(&self, cfg: &NodeConfig) -> Result<()> {
@@ -2251,7 +2384,11 @@ impl NodeRuntime {
     /// Serialized, validated hot-reload: validates all fallible operations before mutating runtime state.
     pub async fn apply_signed_config(&self, bundle: SignedConfigBundle) -> Result<()> {
         let _lock = self.config_reload_lock.lock().await;
+        self.apply_signed_config_locked(bundle).await
+    }
 
+    async fn apply_signed_config_locked(&self, bundle: SignedConfigBundle) -> Result<()> {
+        let previous = self.rollback_snapshot().await;
         let (control_pk, control_link_pk, current_seq, prev_maint) = {
             let cfg = self.config.read().await;
             (
@@ -2328,71 +2465,32 @@ impl NodeRuntime {
         if new_cfg.control_link_public_key.is_none() {
             new_cfg.control_link_public_key = control_link_pk;
         }
+        let current_secret = self.keypair.secret_key_b64();
         if new_cfg.identity_secret_key.is_empty() {
-            new_cfg.identity_secret_key = self.keypair.secret_key_b64();
+            new_cfg.identity_secret_key = current_secret;
+        } else if new_cfg.identity_secret_key != current_secret {
+            return Err(ExposureError::Config(
+                "identity_secret_key cannot be changed by hot reload; restart the node instead"
+                    .into(),
+            ));
         }
 
-        let (prev_tls_certs, prev_link_listener) = {
-            let cur = self.config.read().await;
-            (cur.ingress.tls_certs.clone(), cur.link_listener.clone())
+        // Commit the top-level snapshot only after live components and disk agree.
+        // Errors from any stage restore the previous runtime configuration. Atomic file
+        // persistence never replaces the old file when it returns an error.
+        let apply = match self.reconfigure_components(&new_cfg, false).await {
+            Ok(()) => self.persist_config_yaml(&new_cfg).await,
+            Err(e) => Err(e),
         };
-
-        // Pre-validate TLS cert files before mutating live components; rollback on any
-        // subsequent fallible update failure, and persist YAML only after all updates succeed.
-        self.reload_tls_files(&new_cfg.ingress.tls_certs).await?;
-
-        // Update logger & maintainer (fallible) before mutating forwarding planes
-        if let Err(e) = self.logger.update_config(new_cfg.logger.clone()).await {
-            let _ = self.reload_tls_files(&prev_tls_certs).await;
-            return Err(e);
+        if let Err(e) = apply {
+            let message = match self.reconfigure_components(&previous, true).await {
+                Ok(()) => format!("configuration apply failed; previous runtime restored: {e}"),
+                Err(restore) => format!("configuration apply failed: {e}; runtime rollback incomplete: {restore}"),
+            };
+            *self.last_reload_status.write().await = (false, Some(message.clone()));
+            self.logger.emit_alert("error", message.clone()).await;
+            return Err(ExposureError::Config(message));
         }
-        if let Err(e) = self.reconcile_maintainer(&new_cfg).await {
-            let _ = self.reload_tls_files(&prev_tls_certs).await;
-            return Err(e);
-        }
-
-        let trusted_ctrl = collect_trusted_control_keys(&new_cfg);
-        if !trusted_ctrl.is_empty() {
-            self.link_manager
-                .set_trusted_control_pubkeys(trusted_ctrl)
-                .await;
-        }
-        if let Err(e) = self
-            .link_manager
-            .reconcile_listener(new_cfg.link_listener.as_ref())
-            .await
-        {
-            let _ = self.reload_tls_files(&prev_tls_certs).await;
-            let _ = self
-                .link_manager
-                .reconcile_listener(prev_link_listener.as_ref())
-                .await;
-            return Err(e);
-        }
-        self.link_manager
-            .update_peers(new_cfg.peers.clone(), new_cfg.probe.clone())
-            .await;
-        self.forwarder
-            .update_config(new_cfg.roles.clone(), new_cfg.relay.clone())
-            .await;
-        self.egress
-            .update_config(new_cfg.egress.clone(), new_cfg.trusted_origins.clone())
-            .await;
-        self.ingress.update_default_ttl(new_cfg.default_ttl);
-        if let Err(e) = self
-            .ingress
-            .update_config(
-                new_cfg.ingress.clone(),
-                new_cfg.roles.ingress && !new_cfg.roles.maintainer,
-            )
-            .await
-        {
-            let _ = self.reload_tls_files(&prev_tls_certs).await;
-            return Err(e);
-        }
-
-        // Persist YAML only after all fallible live component updates have succeeded.
-        self.persist_config_yaml(&new_cfg).await?;
 
         if new_cfg.roles.egress && !self.egress_hc_started.swap(true, Ordering::AcqRel) {
             self.egress.spawn_local_health_checks();
@@ -2419,6 +2517,9 @@ impl NodeRuntime {
         maintainer_tag: &str,
         signature: &str,
     ) -> Result<()> {
+        // Serialize validation + anti-rollback watermark + persistence per node so concurrent
+        // CertBundle frames cannot race past the monotonic issued_at check.
+        let _cert_guard = self.cert_bundle_lock.lock().await;
         validate_dns_domain(domain)?;
         if target_node_tag != self.node_tag() {
             return Err(ExposureError::Auth(format!(
@@ -2466,17 +2567,17 @@ impl NodeRuntime {
         );
         verify_signature_b64(&trusted.public_key, &signing, signature)?;
 
-        // Hot-reload into TLS SNI resolver first (validates PEM + keys_match before touching disk)
-        self.cert_resolver
-            .load_from_pem(domain, cert_pem, key_pem)?;
-        self.cert_last_issued_at.insert(norm_domain, issued_at);
+        // Validate PEM/key match in an isolated resolver before mutating live state or disk.
+        let validator = DynamicCertResolver::new();
+        validator.load_from_pem(domain, cert_pem, key_pem)?;
 
-        // Persist to disk with atomic 0600 permissions for private key
+        // Persist to disk with atomic 0600 permissions before publishing to the live resolver.
         if let Some(ref dir_str) = cfg.ingress.cert_store_dir {
             let dir = PathBuf::from(dir_str);
-            let safe = domain.replace('*', "_wildcard_");
+            let safe = norm_domain.replace('*', "_wildcard_");
             let cert_owned = cert_pem.to_string();
             let key_owned = key_pem.to_string();
+            let issued_owned = issued_at.to_string();
             tokio::task::spawn_blocking(move || -> Result<()> {
                 std::fs::create_dir_all(&dir)?;
                 write_secret_file_atomic(
@@ -2487,11 +2588,19 @@ impl NodeRuntime {
                     &dir.join(format!("{safe}.key.pem")),
                     key_owned.as_bytes(),
                 )?;
+                write_secret_file_atomic(
+                    &dir.join(format!("{safe}.issued_at")),
+                    issued_owned.as_bytes(),
+                )?;
                 Ok(())
             })
             .await
             .map_err(|e| ExposureError::Storage(format!("cert persist join: {e}")))??;
         }
+
+        self.cert_resolver
+            .load_from_pem(domain, cert_pem, key_pem)?;
+        self.cert_last_issued_at.insert(norm_domain, issued_at);
         Ok(())
     }
 
@@ -2569,13 +2678,16 @@ impl NodeRuntime {
                     {
                         let ctrl_link_pk =
                             control_link_public_key.unwrap_or_else(|| ctrl_pk.clone());
-                        // Mutual authentication: verify Control proved knowledge of our onboarding passphrase!
-                        if verify_bootstrap_reply_proof(
+                        // Mutual authentication: verify Control proved knowledge of our onboarding passphrase
+                        // and bound the proof to the nonce we generated for this attempt.
+                        if reply_nonce != nonce {
+                            warn!(node = %rt.node_tag(), "active bootstrap rejected BootstrapReply with mismatched nonce");
+                        } else if verify_bootstrap_reply_proof(
                             &pass,
                             &ctrl_pk,
                             &ctrl_link_pk,
                             &rt.node_tag(),
-                            &reply_nonce,
+                            &nonce,
                             &rp,
                         ) {
                             if let Err(e) = rt
@@ -2647,18 +2759,22 @@ impl NodeRuntime {
 
         if is_local_maint {
             if let Some(maint) = local_maint {
-                let _ = maint
+                let res = maint
                     .ingest_log_batch(
                         &self_tag,
-                        batch.records,
-                        batch.summaries,
-                        batch.fingerprints,
-                        batch.evilpot_sessions,
-                        batch.evilpot_events,
-                        batch.ban_records,
-                        batch.alerts,
+                        batch.records.clone(),
+                        batch.summaries.clone(),
+                        batch.fingerprints.clone(),
+                        batch.evilpot_sessions.clone(),
+                        batch.evilpot_events.clone(),
+                        batch.ban_records.clone(),
+                        batch.alerts.clone(),
                     )
                     .await;
+                if let Err(e) = res {
+                    warn!(node = %self_tag, error = %e, "local maintainer rejected log batch; requeuing");
+                    self.logger.requeue_batch_for_maintainer(batch).await;
+                }
             }
             return;
         }
@@ -2680,12 +2796,24 @@ impl NodeRuntime {
             let ban_chunk: Vec<_> = batch.ban_records.drain(..b_n).collect();
             let alert_chunk: Vec<_> = batch.alerts.drain(..a_n).collect();
 
+            let origin_signing = log_batch_signing_bytes(
+                &self_tag,
+                &rec_chunk,
+                &sum_chunk,
+                &fp_chunk,
+                &es_chunk,
+                &ee_chunk,
+                &ban_chunk,
+                &alert_chunk,
+            );
+            let origin_signature = self.keypair.sign_b64(&origin_signing);
             let frame = SpecialFrame::new(
                 Uuid::new_v4().to_string(),
                 hops.clone(),
                 16,
                 SpecialPayload::LogBatch {
                     from_node: self_tag.clone(),
+                    origin_signature,
                     records: rec_chunk.clone(),
                     minute_summaries: sum_chunk.clone(),
                     fingerprints: fp_chunk.clone(),
@@ -2695,15 +2823,41 @@ impl NodeRuntime {
                     alerts: alert_chunk.clone(),
                 },
             );
+            let sent_total = rec_chunk.len()
+                + sum_chunk.len()
+                + fp_chunk.len()
+                + es_chunk.len()
+                + ee_chunk.len()
+                + ban_chunk.len()
+                + alert_chunk.len();
             let acked = match self
                 .forwarder
                 .send_special_rpc(frame, Duration::from_secs(10))
                 .await
             {
                 Ok(SpecialFrame {
-                    payload: SpecialPayload::LogAck { .. },
+                    payload: SpecialPayload::LogAck { accepted, ok },
                     ..
-                }) => true,
+                }) => {
+                    if !ok {
+                        warn!(
+                            node = %self_tag,
+                            sent = sent_total,
+                            "maintainer failed to persist log batch; requeuing"
+                        );
+                        false
+                    } else {
+                        if accepted < sent_total {
+                            warn!(
+                                node = %self_tag,
+                                sent = sent_total,
+                                accepted,
+                                "maintainer accepted partial/filtered log batch"
+                            );
+                        }
+                        true
+                    }
+                }
                 Ok(other) => {
                     warn!(reply = ?other.payload, "unexpected reply to LogBatch; requeuing unsent batches");
                     false
@@ -2800,5 +2954,105 @@ impl NodeRuntime {
             maint.stop_background_tasks();
             let _ = maint.flush_segments().await;
         }
+    }
+}
+
+#[cfg(test)]
+mod audit_reload_tests {
+    use exposure_core::crypto::generate_random_secret_hex;
+    use super::*;
+
+    fn bundle(control: &NodeKeyPair, config: NodeConfig, sequence: u64) -> SignedConfigBundle {
+        let now = Utc::now().timestamp();
+        let mut bundle = SignedConfigBundle {
+            purpose: ConfigBundlePurpose::Apply,
+            node_tag: config.node_tag.clone(),
+            sequence,
+            min_sequence: 0,
+            config_revision: format!("audit-{sequence}"),
+            issued_at: now,
+            expires_at: now + 60,
+            config,
+            signature: String::new(),
+        };
+        bundle.signature = control.sign_b64(&bundle.canonical_bytes().unwrap());
+        bundle
+    }
+
+    async fn fixture() -> (Arc<NodeRuntime>, NodeKeyPair, PathBuf, SocketAddr) {
+        let control = NodeKeyPair::generate();
+        let key = NodeKeyPair::generate();
+        let dir = std::env::temp_dir().join(format!("exposure-audit-reload-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config: NodeConfig = serde_json::from_value(serde_json::json!({
+            "node_tag": "audit-ingress",
+            "identity_secret_key": key.secret_key_b64(),
+            "control_public_key": control.public_key_b64(),
+            "control_link_public_key": control.public_key_b64(),
+            "roles": { "ingress": true },
+            "logger": { "hmac_key": generate_random_secret_hex(32), "segment": { "dir": dir.join("logs") } },
+            "ingress": {
+                "server_header": "old-config",
+                "listeners": [{"listen_addr":"127.0.0.1:0"}]
+            }
+        })).unwrap();
+        let path = dir.join("config.yaml");
+        write_secret_file_atomic(&path, serde_yaml::to_string(&config).unwrap().as_bytes()).unwrap();
+        let rt = NodeRuntime::new(config, Some(path), None).await.unwrap();
+        let (_, addresses) = rt.start().await.unwrap();
+        (rt, control, dir, addresses[0])
+    }
+
+    async fn response_server(addr: SocketAddr) -> String {
+        let resp = reqwest::Client::builder().no_proxy().build().unwrap()
+            .get(format!("http://{addr}/")).header("host", "test.invalid")
+            .send().await.unwrap();
+        resp.headers().get("server").unwrap().to_str().unwrap().to_string()
+    }
+
+    #[tokio::test]
+    async fn listener_conflict_is_rejected_and_old_listener_survives() {
+        let (rt, control, dir, original_addr) = fixture().await;
+        let occupied = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut candidate = rt.config_snapshot().await;
+        candidate.ingress.listeners[0].listen_addr = occupied.local_addr().unwrap().to_string();
+        candidate.ingress.server_header = "new-config".into();
+        assert!(rt.apply_signed_config(bundle(&control, candidate, 1)).await.is_err());
+        assert_eq!(rt.config_snapshot().await.config_sequence, 0);
+        assert_eq!(response_server(original_addr).await, "old-config");
+        rt.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn persistence_failure_restores_live_behavior_and_sequence() {
+        let (rt, control, dir, addr) = fixture().await;
+        let path = dir.join("config.yaml");
+        std::fs::rename(&path, dir.join("old.yaml")).unwrap();
+        std::fs::create_dir(&path).unwrap(); // atomic file rename to a directory fails deterministically
+        let mut candidate = rt.config_snapshot().await;
+        candidate.ingress.server_header = "new-config".into();
+        assert!(rt.apply_signed_config(bundle(&control, candidate, 1)).await.is_err());
+        assert_eq!(rt.config_snapshot().await.config_sequence, 0);
+        assert_eq!(response_server(addr).await, "old-config");
+        rt.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn stale_watchdog_does_not_rollback_newer_revision() {
+        let (rt, control, dir, addr) = fixture().await;
+        let previous = rt.config_snapshot().await;
+        let mut candidate = previous.clone();
+        candidate.ingress.server_header = "revision-one".into();
+        rt.apply_signed_config(bundle(&control, candidate, 1)).await.unwrap();
+        let mut candidate = rt.config_snapshot().await;
+        candidate.ingress.server_header = "revision-two".into();
+        rt.apply_signed_config(bundle(&control, candidate, 2)).await.unwrap();
+        rt.rollback_if_still_isolated(previous, 1).await;
+        assert_eq!(rt.config_snapshot().await.config_sequence, 2);
+        assert_eq!(response_server(addr).await, "revision-two");
+        rt.shutdown().await;
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

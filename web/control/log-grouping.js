@@ -38,9 +38,9 @@ export function actionPillCls(act, status) {
 export function isProblematicLog(r) {
   const st = Number(r?.status) || 0;
   const act = r?.action || "allow";
-  const cls = actionPillCls(act, st);
+  const cls = actionPillCls(act, st >= 500 ? st : 200);
   if (cls === "err" || cls === "warn") return true;
-  if (st <= 0 || st >= 400) return true;
+  if (st <= 0 || st >= 500) return true;
   if (r?.error || r?.block_reason || r?.waf_rule_id != null || r?.rate_limited) return true;
   if (r?.challenged && !r?.challenge_passed && act !== "challenge_pass") return true;
   return false;

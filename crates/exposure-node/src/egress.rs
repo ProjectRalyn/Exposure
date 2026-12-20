@@ -1067,6 +1067,10 @@ impl EgressHandler {
             &header.origin_node_tag,
             &header.request_id,
             header.timestamp,
+            header.client_ip.as_deref(),
+            header.is_tls,
+            header.sni.as_deref(),
+            header.protocol,
         );
         verify_signature_b64(origin_pk, &signing, sig).map_err(|_| {
             ExposureError::AccessDenied(format!(

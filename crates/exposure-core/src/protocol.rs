@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::config::{NodeRoles, SignedConfigBundle};
@@ -11,6 +12,8 @@ use crate::telemetry::{
 };
 
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+/// SpecialFrame (control/config/telemetry) frames are bounded independently of service payloads.
+pub const MAX_SPECIAL_FRAME_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_HANDSHAKE_FRAME_BYTES: usize = 16 * 1024;
 pub const MAX_HEADER_FRAME_BYTES: usize = 32 * 1024;
 pub const MAX_SPECIAL_HOPS: usize = 32;
@@ -157,18 +160,39 @@ pub struct ServiceStreamHeader {
 }
 
 impl ServiceStreamHeader {
+    /// Transcript binding all origin-controlled immutable header fields. Relay-mutated
+    /// routing fields (`ttl`, `hop_count`, `visited`, `qos`) are intentionally excluded.
+    #[allow(clippy::too_many_arguments)]
     pub fn origin_signing_bytes(
         service_tag: &str,
         origin_node_tag: &str,
         request_id: &str,
         timestamp: i64,
+        client_ip: Option<&str>,
+        is_tls: bool,
+        sni: Option<&str>,
+        protocol: ServiceStreamProtocol,
     ) -> Vec<u8> {
-        let mut out = Vec::with_capacity(128);
-        out.extend_from_slice(b"exposure-svc-origin-v2:");
+        let mut out = Vec::with_capacity(256);
+        out.extend_from_slice(b"exposure-svc-origin-v3:");
         push_len_prefixed(&mut out, service_tag.as_bytes());
         push_len_prefixed(&mut out, origin_node_tag.as_bytes());
         push_len_prefixed(&mut out, request_id.as_bytes());
         out.extend_from_slice(&timestamp.to_be_bytes());
+        match client_ip {
+            Some(v) => { out.push(1); push_len_prefixed(&mut out, v.as_bytes()); }
+            None => out.push(0),
+        }
+        out.push(if is_tls { 1 } else { 0 });
+        match sni {
+            Some(v) => { out.push(1); push_len_prefixed(&mut out, v.as_bytes()); }
+            None => out.push(0),
+        }
+        out.push(match protocol {
+            ServiceStreamProtocol::Http1 => 1,
+            ServiceStreamProtocol::H2 => 2,
+            ServiceStreamProtocol::RawTcp => 3,
+        });
         out
     }
 }
@@ -690,6 +714,10 @@ pub enum SpecialPayload {
     },
     LogBatch {
         from_node: String,
+        /// End-to-end origin signature over the batch payload, verified by the Maintainer
+        /// against the origin node's pinned identity key (`trusted_origins`).
+        #[serde(default)]
+        origin_signature: String,
         records: Vec<SessionSummary>,
         minute_summaries: Vec<MinuteSummary>,
         #[serde(default)]
@@ -705,6 +733,9 @@ pub enum SpecialPayload {
     },
     LogAck {
         accepted: usize,
+        /// False only when persistence failed (as opposed to records legitimately filtered).
+        #[serde(default = "default_true")]
+        ok: bool,
     },
     CertBundle {
         domain: String,
@@ -1009,17 +1040,19 @@ pub fn discovery_resp_signing_bytes(
     roles: &NodeRoles,
     public_key: &str,
     config_sequence: u64,
+    config_revision: &str,
     neighbors: &[DiscoveryNeighbor],
 ) -> Vec<u8> {
     let r_json = serde_json::to_vec(roles).unwrap_or_default();
     let n_json = serde_json::to_vec(neighbors).unwrap_or_default();
     let mut out = Vec::new();
-    out.extend_from_slice(b"exposure-discovery-v2:");
+    out.extend_from_slice(b"exposure-discovery-v3:");
     push_len_prefixed(&mut out, request_id.as_bytes());
     push_len_prefixed(&mut out, node_tag.as_bytes());
     push_len_prefixed(&mut out, &r_json);
     push_len_prefixed(&mut out, public_key.as_bytes());
     out.extend_from_slice(&config_sequence.to_be_bytes());
+    push_len_prefixed(&mut out, config_revision.as_bytes());
     push_len_prefixed(&mut out, &n_json);
     out
 }
@@ -1152,8 +1185,42 @@ pub fn abuse_report_req_signing_bytes(
     push_len_prefixed(&mut out, ip.as_bytes());
     push_len_prefixed(&mut out, reason.as_bytes());
     for field in [host, method, path, user_agent] {
-        push_len_prefixed(&mut out, field.unwrap_or_default().as_bytes());
+        match field {
+            Some(v) => { out.push(1); push_len_prefixed(&mut out, v.as_bytes()); }
+            None => out.push(0),
+        }
     }
+    out
+}
+
+/// Signing transcript for a node's telemetry batch. The digest covers the complete payload
+/// (including per-record node tags) so the Maintainer can verify origin attribution end-to-end.
+#[allow(clippy::too_many_arguments)]
+pub fn log_batch_signing_bytes(
+    from_node: &str,
+    records: &[SessionSummary],
+    minute_summaries: &[MinuteSummary],
+    fingerprints: &[FingerprintObservation],
+    evilpot_sessions: &[EvilpotSessionInfo],
+    evilpot_events: &[EvilpotEventInfo],
+    ban_records: &[BanRecord],
+    alerts: &[AlertRecord],
+) -> Vec<u8> {
+    let body = serde_json::to_vec(&(
+        records,
+        minute_summaries,
+        fingerprints,
+        evilpot_sessions,
+        evilpot_events,
+        ban_records,
+        alerts,
+    ))
+    .unwrap_or_default();
+    let digest = Sha256::digest(&body);
+    let mut out = Vec::with_capacity(48 + from_node.len());
+    out.extend_from_slice(b"exposure-log-batch-v1:");
+    push_len_prefixed(&mut out, from_node.as_bytes());
+    out.extend_from_slice(&digest);
     out
 }
 
@@ -1162,15 +1229,18 @@ pub fn reconnect_req_signing_bytes(
     issued_at: i64,
     expires_at: i64,
     target_node_tag: &str,
-    peer_tag: &str,
+    peer_tag: Option<&str>,
 ) -> Vec<u8> {
-    let mut out = Vec::with_capacity(160 + peer_tag.len());
-    out.extend_from_slice(b"exposure-reconnect-v1:");
+    let mut out = Vec::with_capacity(160);
+    out.extend_from_slice(b"exposure-reconnect-v2:");
     push_len_prefixed(&mut out, request_id.as_bytes());
     out.extend_from_slice(&issued_at.to_be_bytes());
     out.extend_from_slice(&expires_at.to_be_bytes());
     push_len_prefixed(&mut out, target_node_tag.as_bytes());
-    push_len_prefixed(&mut out, peer_tag.as_bytes());
+    match peer_tag {
+        Some(v) => { out.push(1); push_len_prefixed(&mut out, v.as_bytes()); }
+        None => out.push(0),
+    }
     out
 }
 
@@ -1320,16 +1390,94 @@ mod tests {
     }
 
     #[test]
+    fn log_batch_signing_bytes_survive_wire_roundtrip() {
+        // Sender signs the in-memory batch; Maintainer signs the already deserialized
+        // payload. Serialization must therefore round-trip byte-for-byte (including float
+        // formatting and defaulted fields that are omitted on the wire).
+        let mut rec = SessionSummary::default();
+        rec.node_tag = "ingress-a".into();
+        rec.role = "ingress".into();
+        rec.service_tag = "web".into();
+        rec.status = 200;
+        rec.latency_ms = 0.092287;
+        rec.repeat_count = 0; // omitted on wire, defaults to 1 on read
+        rec.proc_ms = Some(1.0 / 3.0);
+        let sum = MinuteSummary::new(
+            60,
+            "ingress-a",
+            "ingress",
+            "web",
+            12,
+            7,
+            vec![0.5, 1.0, 2.5, 10.0, 100.0],
+        );
+        let fp: FingerprintObservation = serde_json::from_str(
+            r#"{"id":"abc:def","ip_hmac":"abc","fp_hash":"def","node_tag":"ingress-a","service_tag":"web","first_seen_ts":1,"last_seen_ts":2,"request_count":3,"suspicion_score":7,"js_fp":{"webgl_max_tex":4096,"screen":"1920x1080"}}"#,
+        )
+        .unwrap();
+
+        let before = log_batch_signing_bytes(
+            "ingress-a",
+            std::slice::from_ref(&rec),
+            std::slice::from_ref(&sum),
+            std::slice::from_ref(&fp),
+            &[],
+            &[],
+            &[],
+            &[],
+        );
+        let payload = SpecialPayload::LogBatch {
+            from_node: "ingress-a".into(),
+            origin_signature: "sig".into(),
+            records: vec![rec],
+            minute_summaries: vec![sum],
+            fingerprints: vec![fp],
+            evilpot_sessions: vec![],
+            evilpot_events: vec![],
+            ban_records: vec![],
+            alerts: vec![],
+        };
+        let wire = serde_json::to_vec(&payload).unwrap();
+        let back: SpecialPayload = serde_json::from_slice(&wire).unwrap();
+        match back {
+            SpecialPayload::LogBatch {
+                from_node,
+                records,
+                minute_summaries,
+                fingerprints,
+                evilpot_sessions,
+                evilpot_events,
+                ban_records,
+                alerts,
+                ..
+            } => {
+                let after = log_batch_signing_bytes(
+                    &from_node,
+                    &records,
+                    &minute_summaries,
+                    &fingerprints,
+                    &evilpot_sessions,
+                    &evilpot_events,
+                    &ban_records,
+                    &alerts,
+                );
+                assert_eq!(before, after, "LogBatch transcript must be wire-stable");
+            }
+            other => panic!("unexpected payload: {other:?}"),
+        }
+    }
+
+    #[test]
     fn reconnect_req_signing_bytes_bind_peer_tag() {
-        let all = reconnect_req_signing_bytes("req-1", 10, 70, "node-a", "");
-        let specific = reconnect_req_signing_bytes("req-1", 10, 70, "node-a", "relay-1");
+        let all = reconnect_req_signing_bytes("req-1", 10, 70, "node-a", None);
+        let specific = reconnect_req_signing_bytes("req-1", 10, 70, "node-a", Some("relay-1"));
         assert_ne!(all, specific, "peer_tag must be bound into the signature");
         assert_ne!(
-            reconnect_req_signing_bytes("req-2", 10, 70, "node-a", "relay-1"),
+            reconnect_req_signing_bytes("req-2", 10, 70, "node-a", Some("relay-1")),
             specific
         );
         assert_ne!(
-            reconnect_req_signing_bytes("req-1", 10, 70, "node-b", "relay-1"),
+            reconnect_req_signing_bytes("req-1", 10, 70, "node-b", Some("relay-1")),
             specific
         );
 
@@ -1349,4 +1497,13 @@ mod tests {
             _ => panic!("wrong payload variant"),
         }
     }
+
+    #[test]
+    fn discovery_signature_binds_config_revision() {
+        let roles = NodeRoles::default();
+        let a = discovery_resp_signing_bytes("r", "n", &roles, "pk", 7, "rev-a", &[]);
+        let b = discovery_resp_signing_bytes("r", "n", &roles, "pk", 7, "rev-b", &[]);
+        assert_ne!(a, b);
+    }
+
 }

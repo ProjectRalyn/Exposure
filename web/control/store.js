@@ -320,14 +320,22 @@ export function defaultNodeCacheConfig() {
 export function normalizeNodeCacheConfig(raw) {
   const b = defaultNodeCacheConfig();
   const s = raw && typeof raw === "object" ? raw : {};
+  const numPos = (v, fb) => {
+    const n = Number(v ?? fb);
+    return Number.isFinite(n) && n > 0 ? n : fb;
+  };
+  const numNonNeg = (v, fb) => {
+    const n = Number(v ?? fb);
+    return Number.isFinite(n) && n >= 0 ? n : fb;
+  };
   return {
     inherit: Boolean(s.inherit ?? b.inherit),
     enabled: Boolean(s.enabled ?? b.enabled),
-    max_memory_bytes: Number(s.max_memory_bytes ?? b.max_memory_bytes) || b.max_memory_bytes,
-    max_object_bytes: Number(s.max_object_bytes ?? b.max_object_bytes) || b.max_object_bytes,
-    max_entries: Number(s.max_entries ?? b.max_entries) || b.max_entries,
-    override_ttl_secs: Number(s.override_ttl_secs ?? b.override_ttl_secs) || b.override_ttl_secs,
-    stale_if_error_secs: Number(s.stale_if_error_secs ?? b.stale_if_error_secs) || 0,
+    max_memory_bytes: numPos(s.max_memory_bytes, b.max_memory_bytes),
+    max_object_bytes: numPos(s.max_object_bytes, b.max_object_bytes),
+    max_entries: numPos(s.max_entries, b.max_entries),
+    override_ttl_secs: numNonNeg(s.override_ttl_secs, b.override_ttl_secs),
+    stale_if_error_secs: numNonNeg(s.stale_if_error_secs, 0),
     respect_cache_control: Boolean(s.respect_cache_control ?? b.respect_cache_control),
     ignore_query_string: Boolean(s.ignore_query_string ?? b.ignore_query_string),
     cacheable_statuses: Array.isArray(s.cacheable_statuses) ? s.cacheable_statuses.map(Number).filter(Boolean) : [],
@@ -412,9 +420,8 @@ export function defaultTopologyDefaults() {
       crs: defaultCrsUpdateConfig(),
       geoip: defaultGeoIpConfig(),
     },
-    guard: {
+    antibot: {
       antibot: "challenge",
-      rate_limit_bucket: null,
       challenge_threshold: 50,
       reject_threshold: 85,
       pow_difficulty: 16,
@@ -427,7 +434,6 @@ export function defaultTopologyDefaults() {
       require_client_fp: false,
       js_fp_beacon: true,
       js_fp_ttl_secs: 3600,
-      waf: defaultWafConfig(),
     },
     egress: {
       protocol: "auto",
@@ -451,25 +457,21 @@ export function defaultTopologyDefaults() {
 }
 
 export function defaultAntibotProfile(defs = null) {
-  const gd = defs || defaultTopologyDefaults().guard;
+  const ab = defs || defaultTopologyDefaults().antibot;
   return {
-    antibot: gd.antibot || "challenge",
-    allow_cidrs: [],
-    deny_cidrs: [],
-    challenge_threshold: gd.challenge_threshold ?? 35,
-    reject_threshold: gd.reject_threshold ?? 80,
-    pow_difficulty: gd.pow_difficulty ?? 18,
-    clearance_ttl_secs: gd.clearance_ttl_secs ?? 3600,
+    antibot: ab.antibot || "challenge",
+    challenge_threshold: ab.challenge_threshold ?? 35,
+    reject_threshold: ab.reject_threshold ?? 80,
+    pow_difficulty: ab.pow_difficulty ?? 18,
+    clearance_ttl_secs: ab.clearance_ttl_secs ?? 3600,
     bind_ua: null,
     bind_ip_prefix: null,
-    api_bypass_headers: [],
     block_bots: null,
     browser_only: null,
     block_headless: null,
     require_client_fp: null,
     js_fp_beacon: null,
     js_fp_ttl_secs: null,
-    geo: null,
   };
 }
 
@@ -477,22 +479,18 @@ export function normalizeAntibotProfile(raw) {
   const src = raw && typeof raw === "object" ? raw : {};
   return {
     antibot: src.antibot || "off",
-    allow_cidrs: Array.isArray(src.allow_cidrs) ? src.allow_cidrs : [],
-    deny_cidrs: Array.isArray(src.deny_cidrs) ? src.deny_cidrs : [],
     challenge_threshold: src.challenge_threshold ?? 35,
     reject_threshold: src.reject_threshold ?? 80,
     pow_difficulty: src.pow_difficulty ?? 18,
     clearance_ttl_secs: src.clearance_ttl_secs ?? 3600,
     bind_ua: normalizeTri(src.bind_ua),
     bind_ip_prefix: normalizeTri(src.bind_ip_prefix),
-    api_bypass_headers: Array.isArray(src.api_bypass_headers) ? src.api_bypass_headers : [],
     block_bots: normalizeTri(src.block_bots),
     browser_only: normalizeTri(src.browser_only),
     block_headless: normalizeTri(src.block_headless),
     require_client_fp: normalizeTri(src.require_client_fp),
     js_fp_beacon: normalizeTri(src.js_fp_beacon),
     js_fp_ttl_secs: src.js_fp_ttl_secs != null && src.js_fp_ttl_secs !== "" ? Number(src.js_fp_ttl_secs) : null,
-    geo: src.geo && typeof src.geo === "object" ? normalizeGeoPolicyConfig(src.geo) : null,
   };
 }
 
@@ -518,6 +516,7 @@ export function normalizeEgressService(svc) {
     timeout_ms: src.timeout_ms ?? 30000,
     intercept_errors: normalizeTri(src.intercept_errors),
     local_health_check: src.local_health_check || null,
+    proxy_protocol_v2: normalizeTri(src.proxy_protocol_v2),
   };
 }
 
@@ -528,7 +527,6 @@ export function defaultServiceSpec(egressNode = "") {
     sni: null,
     source_cidrs: [],
     ingress: { mode: "all", nodes: [], overrides: {} },
-    guard: null,
     bucket: null,
     antibot: null,
     waf: null,
@@ -658,7 +656,6 @@ export function defaultNodeSpec() {
     ingress: {
       listeners: [],
       rules: [],
-      guards: {},
       antibot_sets: {},
       waf_sets: {},
       geo_sets: {},
@@ -758,7 +755,6 @@ export function normalizeNode(n) {
         cache: normalizeRuleCacheConfig(r.cache),
       }))
     : [];
-  out.ingress.guards = {};
   const rawAntibots = sanitizeRecord(out.ingress.antibot_sets);
   out.ingress.antibot_sets = {};
   for (const [k, v] of Object.entries(rawAntibots)) out.ingress.antibot_sets[k] = normalizeAntibotProfile(v);
@@ -824,19 +820,17 @@ export function normalizeDefaults(raw) {
       crs: normalizeCrsUpdateConfig(src.ingress?.crs),
       geoip: normalizeGeoIpConfig(src.ingress?.geoip),
     },
-    guard: {
-      ...base.guard,
-      ...(src.guard || {}),
-      rate_limit_bucket: src.guard?.rate_limit_bucket || null,
-      bind_ua: Boolean(src.guard?.bind_ua ?? base.guard.bind_ua),
-      bind_ip_prefix: Boolean(src.guard?.bind_ip_prefix ?? base.guard.bind_ip_prefix),
-      block_bots: Boolean(src.guard?.block_bots ?? base.guard.block_bots),
-      browser_only: Boolean(src.guard?.browser_only ?? base.guard.browser_only),
-      block_headless: Boolean(src.guard?.block_headless ?? base.guard.block_headless),
-      require_client_fp: Boolean(src.guard?.require_client_fp ?? base.guard.require_client_fp),
-      js_fp_beacon: Boolean(src.guard?.js_fp_beacon ?? base.guard.js_fp_beacon),
-      js_fp_ttl_secs: Number(src.guard?.js_fp_ttl_secs ?? base.guard.js_fp_ttl_secs) || 3600,
-      waf: normalizeWafConfig(src.guard?.waf),
+    antibot: {
+      ...base.antibot,
+      ...(src.antibot || {}),
+      bind_ua: Boolean(src.antibot?.bind_ua ?? base.antibot.bind_ua),
+      bind_ip_prefix: Boolean(src.antibot?.bind_ip_prefix ?? base.antibot.bind_ip_prefix),
+      block_bots: Boolean(src.antibot?.block_bots ?? base.antibot.block_bots),
+      browser_only: Boolean(src.antibot?.browser_only ?? base.antibot.browser_only),
+      block_headless: Boolean(src.antibot?.block_headless ?? base.antibot.block_headless),
+      require_client_fp: Boolean(src.antibot?.require_client_fp ?? base.antibot.require_client_fp),
+      js_fp_beacon: Boolean(src.antibot?.js_fp_beacon ?? base.antibot.js_fp_beacon),
+      js_fp_ttl_secs: Number(src.antibot?.js_fp_ttl_secs ?? base.antibot.js_fp_ttl_secs) || 3600,
     },
     egress: {
       ...base.egress,
@@ -1056,6 +1050,26 @@ export function certCoversHost(certDomain, host) {
   return false;
 }
 
+function rebaseDraft(submitted, current, canonical) {
+  if (JSON.stringify(submitted) === JSON.stringify(current)) return canonical;
+  const object = (v) => v && typeof v === "object" && !Array.isArray(v);
+  if (object(submitted) && object(current) && object(canonical)) {
+    const out = {};
+    for (const k of new Set([...Object.keys(canonical), ...Object.keys(current), ...Object.keys(submitted)])) {
+      if (isReservedKey(k)) continue;
+      if (!Object.hasOwn(current, k)) {
+        if (!Object.hasOwn(submitted, k) && Object.hasOwn(canonical, k)) out[k] = canonical[k];
+        continue;
+      }
+      if (!Object.hasOwn(submitted, k)) out[k] = current[k];
+      else if (Object.hasOwn(canonical, k)) out[k] = rebaseDraft(submitted[k], current[k], canonical[k]);
+      else if (JSON.stringify(submitted[k]) !== JSON.stringify(current[k])) out[k] = current[k];
+    }
+    return out;
+  }
+  return current;
+}
+
 export function createControlStore({ api }) {
   const listeners = new Set();
   const localDrafts = new Set();
@@ -1077,6 +1091,9 @@ export function createControlStore({ api }) {
     undoStack: [],
     redoStack: [],
     dirty: false,
+    saving: false,
+    draftRevision: null,
+    publicationState: "unknown",
     liveRevision: 0,
 
     subscribe(fn) {
@@ -1121,7 +1138,7 @@ export function createControlStore({ api }) {
     },
 
     setFromServer(data, force = false) {
-      if ((store.dirty || localDrafts.size > 0) && !force) {
+      if ((store.dirty || store.saving || localDrafts.size > 0) && !force) {
         // Only update live runtime overlays without clobbering unsaved draft or active local form
         if (Array.isArray(data.live_nodes)) store.liveNodes = data.live_nodes;
         if (Array.isArray(data.live_links)) store.liveLinks = data.live_links;
@@ -1131,6 +1148,8 @@ export function createControlStore({ api }) {
       }
       store.spec = normalizeSpec(data.spec || {});
       store.savedSpec = deepClone(store.spec);
+      if (data.draft_revision !== undefined) store.draftRevision = data.draft_revision;
+      if (data.publication_state !== undefined) store.publicationState = data.publication_state;
       store.yaml = data.yaml || "";
       store.compiledPaths = data.paths || [];
       store.errors = data.errors || [];
@@ -1258,21 +1277,48 @@ export function createControlStore({ api }) {
     },
 
     async deploy({ push = true, syncDns = false } = {}) {
-      const res = await api("/api/topology", {
-        method: "PUT",
-        body: JSON.stringify({ spec: store.spec, push, sync_dns: syncDns }),
-      });
-      store.setFromServer(
-        {
-          yaml: res.yaml,
-          spec: res.spec,
-          paths: res.paths || [],
-          errors: res.push_errors || [],
-          warnings: res.warnings || [],
-        },
-        true
-      );
-      return res;
+      if (store.saving) throw new Error("A save or deployment is already in progress");
+      const submitted = deepClone(store.spec);
+      const revision = store.draftRevision;
+      store.saving = true;
+      store.notify("saving");
+      try {
+        const res = await api("/api/topology", {
+          method: "PUT",
+          body: JSON.stringify({
+            spec: submitted, push, sync_dns: syncDns,
+            ...(revision != null ? { expected_revision: revision } : {}),
+          }),
+        });
+        const canonical = normalizeSpec(res.spec || {});
+        const editedDuringSave = JSON.stringify(store.spec) !== JSON.stringify(submitted);
+        const current = editedDuringSave ? rebaseDraft(submitted, store.spec, canonical) : canonical;
+        const publication = res.publication_state || (!push ? "saved" : (res.push_errors || []).length ? "partial" : "unknown");
+        if (editedDuringSave) {
+          store.spec = current;
+          store.savedSpec = deepClone(canonical);
+          store.yaml = res.yaml || "";
+          store.compiledPaths = res.paths || [];
+          store.errors = res.push_errors || [];
+          store.warnings = res.warnings || [];
+          store.draftRevision = res.draft_revision ?? revision;
+          store.publicationState = publication;
+          store.dirty = JSON.stringify(store.spec) !== JSON.stringify(store.savedSpec);
+          store.loaded = true;
+          store.notify("server");
+        } else {
+          store.setFromServer({
+            yaml: res.yaml, spec: canonical, paths: res.paths || [],
+            errors: res.push_errors || [], warnings: res.warnings || [],
+            draft_revision: res.draft_revision ?? revision,
+            publication_state: publication,
+          }, true);
+        }
+        return res;
+      } finally {
+        store.saving = false;
+        store.notify("saved");
+      }
     },
 
     liveNodeMap() {

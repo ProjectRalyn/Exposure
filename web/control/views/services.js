@@ -129,7 +129,7 @@ export function createServicesView({ store, navigate }) {
                   <th>${esc(t("Service & Hosts"))}</th>
                   <th>${esc(t("Ingress Scope"))}</th>
                   <th>${esc(t("Mesh Route & Egress Backend"))}</th>
-                  <th>${esc(t("Guard & TLS"))}</th>
+                  <th>${esc(t("Security & TLS"))}</th>
                   <th>${esc(t("Actions"))}</th>
                 </tr>
               </thead>
@@ -255,8 +255,7 @@ export function createServicesView({ store, navigate }) {
           tds[4].querySelector("[data-edit-svc]")?.addEventListener("click", () => openServiceDrawer(name));
           tds[4].querySelector("[data-trace-svc]")?.addEventListener("click", () => navigate("topology", { traceService: name }));
           tds[4].querySelector("[data-del-svc]")?.addEventListener("click", () => {
-            draft.path_rules = (draft.path_rules || []).filter((pr) => pr && (pr.url_prefix || "").trim().length > 0);
-      store.mutate((s) => { delete s.services[name]; });
+            store.mutate((s) => { delete s.services[name]; });
             update("mutate");
             showToast(`Deleted service '${name}' from draft`);
           });
@@ -341,7 +340,6 @@ export function createServicesView({ store, navigate }) {
     const ensureOv = (ig) => {
       if (!draft.ingress.overrides[ig]) {
         draft.ingress.overrides[ig] = {
-          guard: null,
           bucket: null,
           antibot: null,
           waf: null,

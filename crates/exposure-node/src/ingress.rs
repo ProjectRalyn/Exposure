@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -13,7 +13,7 @@ use dashmap::DashMap;
 use evilpot::ExploitVerificationStatus;
 use exposure_core::Result;
 use exposure_core::config::{
-    AbuseIpDbAction, AntibotMode, GeoRuleAction, GuardProfile, IngressConfig, IngressListener,
+    AbuseIpDbAction, AntibotMode, AntibotProfile, GeoRuleAction, IngressConfig, IngressListener,
     WafConfig, WafMode,
 };
 use exposure_core::crypto::{
@@ -41,6 +41,10 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::abuseipdb::{AbuseIpDbClient, AbuseReportFacts, ReportOutcome};
+use crate::antibot::{
+    AntibotDecision, AntibotEngine, ClientFingerprint, compute_server_suspicion_score_for_mode,
+    compute_suspicion_score, sanitize_redirect,
+};
 use crate::ban::{AutoBanManager, OffenseContext, OffenseKind};
 use crate::cache::{
     CACHE_STATUS_HEADER, CacheLookup, CachedEntry, EdgeCache, EffectiveCachePolicy,
@@ -54,10 +58,6 @@ use crate::egress::{
 };
 use crate::forwarder::Forwarder;
 use crate::geoip::GeoIpManager;
-use crate::guard::{
-    ClientFingerprint, GuardDecision, GuardEngine, compute_server_suspicion_score_for_mode,
-    compute_suspicion_score, matches_api_bypass, sanitize_redirect,
-};
 use crate::honeypot::{
     EVILPOT_HANDLE_TIMEOUT, EvilpotManager, MAX_EVILPOT_PATH_CHARS, MAX_EVILPOT_QUERY_CHARS,
     PayloadRepeatVerdict, TarpitBanHook, build_attack_signal, clamp_input_slice,
@@ -66,6 +66,7 @@ use crate::honeypot::{
 };
 use crate::logger::{AccessLogMeta, FpServerExtras, NodeLogger};
 use crate::quic_fp::{QuicInitialFpCache, QuicSniffUdpSocket};
+use crate::ratelimit::{RateLimitDecision, RateLimiter};
 use crate::tls::{ClientHelloSignal, DynamicCertResolver, peek_client_hello};
 use crate::waf::{CompiledCrsEngine, WafFinding, WafVerdict, is_path_exempt, should_inspect_body};
 
@@ -89,6 +90,7 @@ const MAX_CONCURRENT_RESPONSE_BUFFERS: usize = 256;
 /// Global cap on concurrently buffered WAF request body prefixes (default 32 KiB each -> <= 16 MiB).
 const MAX_CONCURRENT_WAF_BODY_BUFFERS: usize = 512;
 const WS_IDLE_TIMEOUT: Duration = Duration::from_secs(3600);
+const L4_IDLE_TIMEOUT: Duration = Duration::from_secs(3600);
 
 fn safe_node_file_stem(node_tag: &str) -> String {
     let safe: String = node_tag
@@ -183,9 +185,18 @@ struct StartedListener {
 }
 
 /// Streaming adapter bridging `h3::server::RequestStream` receive frames into `ProxyBody`.
+struct H3BodyState {
+    received_data: AtomicBool,
+    ended: AtomicBool,
+    has_trailers: AtomicBool,
+}
+
 struct H3RecvBody {
     rx: tokio::sync::mpsc::Receiver<std::result::Result<Frame<Bytes>, hyper::Error>>,
     stop_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    /// Explicit Content-Length from the H3 headers, when present and valid.
+    content_length: Option<u64>,
+    state: Arc<H3BodyState>,
 }
 
 impl Body for H3RecvBody {
@@ -198,6 +209,31 @@ impl Body for H3RecvBody {
     ) -> Poll<Option<std::result::Result<Frame<Self::Data>, Self::Error>>> {
         self.rx.poll_recv(cx)
     }
+
+    fn is_end_stream(&self) -> bool {
+        if matches!(self.content_length, Some(n) if n > 0) {
+            return false;
+        }
+        self.state.ended.load(Ordering::Acquire)
+            && !self.state.received_data.load(Ordering::Acquire)
+            && self.rx.is_empty()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        if let Some(n) = self.content_length {
+            if n > 0 {
+                return hyper::body::SizeHint::with_exact(n);
+            }
+        }
+        if self.state.ended.load(Ordering::Acquire)
+            && !self.state.received_data.load(Ordering::Acquire)
+            && !self.state.has_trailers.load(Ordering::Acquire)
+        {
+            hyper::body::SizeHint::with_exact(0)
+        } else {
+            hyper::body::SizeHint::default()
+        }
+    }
 }
 
 impl Drop for H3RecvBody {
@@ -206,6 +242,108 @@ impl Drop for H3RecvBody {
             let _ = tx.send(());
         }
     }
+}
+
+const H3_EMPTY_BODY_PROBE_TIMEOUT: Duration = Duration::from_millis(50);
+
+enum H3BodyProbe {
+    NotProbed,
+    Data(Bytes),
+    End(Option<HeaderMap>),
+    Unknown,
+}
+
+trait H3BodyProbeSource {
+    fn probe_data<'a>(
+        &'a mut self,
+    ) -> Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = std::result::Result<Option<Bytes>, ()>,
+                > + Send
+                + 'a,
+        >,
+    >;
+
+    fn probe_trailers<'a>(
+        &'a mut self,
+    ) -> Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = std::result::Result<Option<HeaderMap>, ()>,
+                > + Send
+                + 'a,
+        >,
+    >;
+}
+
+fn buf_to_bytes(mut chunk: impl Buf) -> Bytes {
+    let mut buf = BytesMut::with_capacity(chunk.remaining());
+    while chunk.has_remaining() {
+        let s = chunk.chunk();
+        buf.put_slice(s);
+        let n = s.len();
+        chunk.advance(n);
+    }
+    buf.freeze()
+}
+
+impl H3BodyProbeSource for h3::server::RequestStream<h3_quinn::RecvStream, Bytes> {
+    fn probe_data<'a>(
+        &'a mut self,
+    ) -> Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = std::result::Result<Option<Bytes>, ()>,
+                > + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            match self.recv_data().await {
+                Ok(Some(chunk)) => Ok(Some(buf_to_bytes(chunk))),
+                Ok(None) => Ok(None),
+                Err(_) => Err(()),
+            }
+        })
+    }
+
+    fn probe_trailers<'a>(
+        &'a mut self,
+    ) -> Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = std::result::Result<Option<HeaderMap>, ()>,
+                > + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move { self.recv_trailers().await.map_err(|_| ()) })
+    }
+}
+
+/// Await a bounded first-event probe for retry-eligible H3 requests so emptiness is
+/// known synchronously before `MeshRequestRetry::capture` runs (no background-task race).
+async fn probe_h3_body<S: H3BodyProbeSource>(recv: &mut S) -> H3BodyProbe {
+    match tokio::time::timeout(H3_EMPTY_BODY_PROBE_TIMEOUT, async {
+        match recv.probe_data().await {
+            Ok(Some(chunk)) => H3BodyProbe::Data(chunk),
+            Ok(None) => H3BodyProbe::End(recv.probe_trailers().await.ok().flatten()),
+            Err(()) => H3BodyProbe::Unknown,
+        }
+    })
+    .await
+    {
+        Ok(probe) => probe,
+        Err(_) => H3BodyProbe::Unknown,
+    }
+}
+
+fn h3_declared_content_length(headers: &HeaderMap) -> Option<u64> {
+    headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
 }
 
 fn strip_h3_forbidden_response_headers(headers: &mut HeaderMap) {
@@ -299,6 +437,47 @@ struct MeshPoolKey {
     shard: u8,
 }
 
+/// Replayable subset of a mesh HTTP request used to retry once when a pooled H2
+/// connection turns out to be stale (e.g. after the underlying Yamux stream died).
+/// Streaming request bodies are intentionally not replayable; the common 502 case
+/// is an empty-body idempotent request.
+#[derive(Debug, Clone)]
+struct MeshRequestRetry {
+    method: http::Method,
+    uri: http::Uri,
+    version: Version,
+    headers: HeaderMap,
+}
+
+impl MeshRequestRetry {
+    fn capture(req: &Request<ProxyBody>) -> Option<Self> {
+        if req.body().size_hint().exact() != Some(0) {
+            return None;
+        }
+        if !matches!(
+            *req.method(),
+            http::Method::GET | http::Method::HEAD | http::Method::OPTIONS
+        ) {
+            return None;
+        }
+        Some(Self {
+            method: req.method().clone(),
+            uri: req.uri().clone(),
+            version: req.version(),
+            headers: req.headers().clone(),
+        })
+    }
+
+    fn rebuild(&self) -> Request<ProxyBody> {
+        let mut req = Request::new(full_body(Bytes::new()));
+        *req.method_mut() = self.method.clone();
+        *req.uri_mut() = self.uri.clone();
+        *req.version_mut() = self.version;
+        *req.headers_mut() = self.headers.clone();
+        req
+    }
+}
+
 const MESH_H2_POOL_SHARDS: u64 = 4;
 static MESH_SHARD_SEQ: AtomicU64 = AtomicU64::new(0);
 static RAY_ID_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -358,14 +537,12 @@ fn listener_key(l: &IngressListener) -> String {
 }
 
 fn needs_client_hello_fp(cfg: &IngressConfig) -> bool {
-    let guards_need = cfg.guards.values().any(|g| {
-        g.antibot != AntibotMode::Off
-            || g.waf.as_ref().map(|w| w.mode != WafMode::Off).unwrap_or(false)
-            || g.geo.as_ref().map(|gp| gp.enabled).unwrap_or(false)
-            || g.rate_limit_bucket.is_some()
-    });
+    let policy_needs = cfg.antibot_sets.values().any(|a| a.antibot != AntibotMode::Off)
+        || cfg.waf_sets.values().any(|w| w.mode != WafMode::Off)
+        || cfg.geo_sets.values().any(|g| g.enabled)
+        || !cfg.rate_limit_buckets.is_empty();
     let autoban_fp = cfg.auto_ban.enabled && cfg.auto_ban.ban_fingerprints;
-    guards_need || autoban_fp
+    policy_needs || autoban_fp
 }
 
 pub struct IngressServer {
@@ -374,8 +551,11 @@ pub struct IngressServer {
     cfg: Arc<RwLock<Arc<IngressConfig>>>,
     default_ttl: AtomicU8,
     forwarder: Arc<Forwarder>,
-    guard: Arc<GuardEngine>,
+    rate_limiter: Arc<RateLimiter>,
+    antibot: Arc<AntibotEngine>,
     cache: Arc<EdgeCache>,
+    // Read/write with cfg lock so in-flight old requests cannot address new cache entries.
+    cache_generation: AtomicU64,
     evilpot: Arc<EvilpotManager>,
     auto_ban: Arc<AutoBanManager>,
     abuseipdb: Arc<AbuseIpDbClient>,
@@ -471,8 +651,10 @@ impl IngressServer {
             cfg: Arc::new(RwLock::new(Arc::new(cfg))),
             default_ttl: AtomicU8::new(default_ttl),
             forwarder,
-            guard: Arc::new(GuardEngine::new()),
+            rate_limiter: Arc::new(RateLimiter::new()),
+            antibot: Arc::new(AntibotEngine::new()),
             cache,
+            cache_generation: AtomicU64::new(0),
             evilpot,
             auto_ban,
             abuseipdb,
@@ -529,44 +711,56 @@ impl IngressServer {
             .await
     }
 
+    pub(crate) async fn effective_clearance_secret(&self) -> String {
+        self.cfg.read().await.clearance_secret.clone()
+    }
+
     pub async fn update_config(
         self: &Arc<Self>,
         cfg: IngressConfig,
         ingress_enabled: bool,
     ) -> Result<()> {
-        self.cert_resolver.load_from_files(&cfg.tls_certs)?;
+        // Reserve newly added TCP addresses before removing the existing listeners.
+        // A mode change on the same address must be rebound after the old one is closed;
+        // any failure is propagated so Runtime can restore the previous configuration.
+        let desired_listeners = if ingress_enabled { cfg.listeners.clone() } else { Vec::new() };
+        let existing_addrs: HashSet<String> = self.started_listeners.iter()
+            .filter_map(|entry| entry.key().split('|').next().map(ToString::to_string))
+            .collect();
+        let mut prebound = HashMap::new();
+        for listener in &desired_listeners {
+            let key = listener_key(listener);
+            if !self.started_listeners.contains_key(&key) && !existing_addrs.contains(&listener.listen_addr) {
+                prebound.insert(key, TcpListener::bind(&listener.listen_addr).await?);
+            }
+        }
+        let cert_resolver = Arc::clone(&self.cert_resolver);
+        let tls_certs = cfg.tls_certs.clone();
+        tokio::task::spawn_blocking(move || cert_resolver.load_from_files(&tls_certs))
+            .await
+            .map_err(|e| {
+                exposure_core::ExposureError::Config(format!("tls file reload join: {e}"))
+            })??;
         let prev_secret = self.cfg.read().await.clearance_secret.clone();
         let mut cfg = ensure_strong_clearance_secret(cfg, &self.node_tag, Some(&prev_secret));
-        cfg.resolved_pages = cfg.pages.resolve();
-        let any_cache_enabled = ingress_enabled
-            && (cfg.cache.enabled
-                || cfg
-                    .rules
-                    .iter()
-                    .any(|r| r.cache.as_ref().and_then(|c| c.enabled) == Some(true)));
-        self.cache.reconfigure(
-            cfg.cache.max_memory_bytes,
-            cfg.cache.max_entries,
-            !any_cache_enabled,
-        );
+        let pages = cfg.pages.clone();
+        cfg.resolved_pages = tokio::task::spawn_blocking(move || pages.resolve())
+            .await
+            .map_err(|e| {
+                exposure_core::ExposureError::Config(format!("page resolve join: {e}"))
+            })?;
+        self.cache.reconfigure(cfg.cache.max_memory_bytes, cfg.cache.max_entries, true);
         let any_evilpot_enabled = ingress_enabled
-            && (cfg.guards.values().any(|g| {
-                g.waf
-                    .as_ref()
-                    .map(|w| w.mode == WafMode::Evilpot)
-                    .unwrap_or(false)
-                    || g.geo
-                        .as_ref()
-                        .map(|gp| {
-                            gp.enabled
-                                && (gp.deny_action == GeoRuleAction::Evilpot
-                                    || gp.default_action == GeoRuleAction::Evilpot
-                                    || gp.unknown_action == GeoRuleAction::Evilpot
-                                    || gp.rules.iter().any(|r| r.action == GeoRuleAction::Evilpot))
-                        })
-                        .unwrap_or(false)
-            }) || (cfg.abuseipdb.enabled
-                && cfg.abuseipdb.high_risk_action == AbuseIpDbAction::Evilpot));
+            && (cfg.waf_sets.values().any(|w| w.mode == WafMode::Evilpot)
+                || cfg.geo_sets.values().any(|gp| {
+                    gp.enabled
+                        && (gp.deny_action == GeoRuleAction::Evilpot
+                            || gp.default_action == GeoRuleAction::Evilpot
+                            || gp.unknown_action == GeoRuleAction::Evilpot
+                            || gp.rules.iter().any(|r| r.action == GeoRuleAction::Evilpot))
+                })
+                || (cfg.abuseipdb.enabled
+                    && cfg.abuseipdb.high_risk_action == AbuseIpDbAction::Evilpot));
         self.evilpot
             .reconfigure(&cfg.evilpot, &cfg.server_header, any_evilpot_enabled)
             .await;
@@ -597,12 +791,11 @@ impl IngressServer {
         // Fail safe across the config swap: never downgrade fingerprinting to `false` while the
         // previous config (which may still require JA3 for in-flight connections) is active.
         self.tls_signal_needed.store(true, Ordering::Relaxed);
-        let desired_listeners = if ingress_enabled {
-            cfg.listeners.clone()
-        } else {
-            Vec::new()
-        };
-        *self.cfg.write().await = Arc::new(cfg);
+        {
+            let mut current = self.cfg.write().await;
+            self.cache_generation.store(self.cache.rotate_generation(), Ordering::Relaxed);
+            *current = Arc::new(cfg);
+        }
         self.tls_signal_needed
             .store(next_tls_signal, Ordering::Relaxed);
 
@@ -640,8 +833,9 @@ impl IngressServer {
         for l in desired_listeners {
             let key = listener_key(&l);
             if !self.started_listeners.contains_key(&key) {
-                if let Err(e) = self.start_listener(l.clone()).await {
-                    warn!(addr = %l.listen_addr, error = %e, "failed to start newly added ingress listener on hot reload");
+                match prebound.remove(&key) {
+                    Some(socket) => { self.start_listener_bound(l, socket).await?; }
+                    None => { self.start_listener(l).await?; }
                 }
             }
         }
@@ -652,8 +846,16 @@ impl IngressServer {
         self: &Arc<Self>,
         listener_cfg: IngressListener,
     ) -> Result<SocketAddr> {
-        let key = listener_key(&listener_cfg);
         let tcp_listener = TcpListener::bind(&listener_cfg.listen_addr).await?;
+        self.start_listener_bound(listener_cfg, tcp_listener).await
+    }
+
+    async fn start_listener_bound(
+        self: &Arc<Self>,
+        listener_cfg: IngressListener,
+        tcp_listener: TcpListener,
+    ) -> Result<SocketAddr> {
+        let key = listener_key(&listener_cfg);
         let bound = tcp_listener.local_addr()?;
 
         if listener_cfg.l4_tcp {
@@ -714,6 +916,16 @@ impl IngressServer {
             return Ok(bound);
         }
 
+        let tls_acceptor = if listener_cfg.tls {
+            let server_cfg = self.cert_resolver.build_server_config_with_versions(
+                listener_cfg.effective_tls12(),
+                listener_cfg.effective_tls13(),
+            )?;
+            Some(TlsAcceptor::from(server_cfg))
+        } else {
+            None
+        };
+
         let mut alt_svc_hdr: Option<HeaderValue> = None;
         let mut h3_started: Option<(JoinHandle<()>, quinn::Endpoint)> = None;
         if listener_cfg.tls && listener_cfg.http3 && listener_cfg.effective_tls13() {
@@ -771,16 +983,6 @@ impl IngressServer {
             http3 = h3_started.is_some(),
             "ingress L7 listener started"
         );
-
-        let tls_acceptor = if listener_cfg.tls {
-            let server_cfg = self.cert_resolver.build_server_config_with_versions(
-                listener_cfg.effective_tls12(),
-                listener_cfg.effective_tls13(),
-            )?;
-            Some(TlsAcceptor::from(server_cfg))
-        } else {
-            None
-        };
 
         let this = Arc::clone(self);
         let alt_svc_tcp = alt_svc_hdr;
@@ -952,6 +1154,7 @@ impl IngressServer {
 
         let request_id = format!("l4-{}", uuid::Uuid::new_v4().simple());
         let now_ts = Utc::now().timestamp();
+        let client_ip_str = client_ip.to_string();
         let origin_signature = if is_local_mesh_peer(&rule.next_peer, &self.node_tag) {
             None
         } else {
@@ -960,6 +1163,10 @@ impl IngressServer {
                 &self.node_tag,
                 &request_id,
                 now_ts,
+                Some(client_ip_str.as_str()),
+                listener_cfg.tls_passthrough,
+                sni.as_deref(),
+                ServiceStreamProtocol::RawTcp,
             );
             Some(self.keypair.sign_b64(&origin_signing))
         };
@@ -970,7 +1177,7 @@ impl IngressServer {
             ttl: self.default_ttl.load(Ordering::Relaxed),
             hop_count: 0,
             request_id,
-            client_ip: Some(client_ip.to_string()),
+            client_ip: Some(client_ip_str),
             is_tls: listener_cfg.tls_passthrough,
             sni,
             protocol: ServiceStreamProtocol::RawTcp,
@@ -1001,7 +1208,12 @@ impl IngressServer {
             }
         };
 
-        let _ = tokio::io::copy_bidirectional(&mut tcp, &mut mesh_stream).await;
+        let _ = crate::forwarder::copy_bidirectional_with_idle_timeout(
+            &mut tcp,
+            &mut mesh_stream,
+            L4_IDLE_TIMEOUT,
+        )
+        .await;
     }
 
     async fn serve_h3_endpoint(
@@ -1132,49 +1344,88 @@ impl IngressServer {
             };
 
         let (mut send_stream, mut recv_stream) = stream.split();
+        let content_length = h3_declared_content_length(head_req.headers());
+        let retry_eligible_method = matches!(
+            *head_req.method(),
+            http::Method::GET | http::Method::HEAD | http::Method::OPTIONS
+        );
+        let probe = if retry_eligible_method && content_length.is_none_or(|n| n == 0) {
+            probe_h3_body(&mut recv_stream).await
+        } else {
+            H3BodyProbe::NotProbed
+        };
+        let (initial_chunk, probed_ended, probed_trailers, received_data) = match probe {
+            H3BodyProbe::Data(chunk) => {
+                let has_data = chunk.has_remaining();
+                (Some(chunk), false, None, has_data)
+            }
+            H3BodyProbe::End(trailers) => (None, true, trailers, false),
+            H3BodyProbe::Unknown | H3BodyProbe::NotProbed => (None, false, None, false),
+        };
+        let body_state = Arc::new(H3BodyState {
+            received_data: AtomicBool::new(received_data),
+            ended: AtomicBool::new(probed_ended),
+            has_trailers: AtomicBool::new(probed_trailers.is_some()),
+        });
         let (tx, rx) =
             tokio::sync::mpsc::channel::<std::result::Result<Frame<Bytes>, hyper::Error>>(16);
-        let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
-
-        tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = &mut stop_rx => {
-                        recv_stream.stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
+        let stop_tx = if probed_ended {
+            if let Some(trailers) = probed_trailers {
+                let _ = tx.try_send(Ok(Frame::trailers(trailers)));
+            }
+            drop(tx);
+            None
+        } else {
+            let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+            let recv_state = Arc::clone(&body_state);
+            tokio::spawn(async move {
+                if let Some(chunk) = initial_chunk {
+                    if chunk.has_remaining()
+                        && tx.send(Ok(Frame::data(chunk))).await.is_err()
+                    {
                         return;
                     }
-                    res = recv_stream.recv_data() => {
-                        match res {
-                            Ok(Some(mut chunk)) => {
-                                let mut buf = BytesMut::with_capacity(chunk.remaining());
-                                while chunk.has_remaining() {
-                                    let s = chunk.chunk();
-                                    buf.put_slice(s);
-                                    let n = s.len();
-                                    chunk.advance(n);
+                }
+                loop {
+                    tokio::select! {
+                        _ = &mut stop_rx => {
+                            recv_stream.stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
+                            return;
+                        }
+                        res = recv_stream.recv_data() => {
+                            match res {
+                                Ok(Some(chunk)) => {
+                                    let bytes = buf_to_bytes(chunk);
+                                    if !bytes.is_empty() {
+                                        recv_state.received_data.store(true, Ordering::Release);
+                                        if tx.send(Ok(Frame::data(bytes))).await.is_err() {
+                                            recv_stream.stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
+                                            return;
+                                        }
+                                    }
                                 }
-                                let bytes = buf.freeze();
-                                if !bytes.is_empty() && tx.send(Ok(Frame::data(bytes))).await.is_err() {
-                                    recv_stream.stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
+                                Ok(None) => break,
+                                Err(_) => {
                                     return;
                                 }
-                            }
-                            Ok(None) => break,
-                            Err(_) => {
-                                return;
                             }
                         }
                     }
                 }
-            }
-            if let Ok(Some(trailers)) = recv_stream.recv_trailers().await {
-                let _ = tx.send(Ok(Frame::trailers(trailers))).await;
-            }
-        });
+                if let Ok(Some(trailers)) = recv_stream.recv_trailers().await {
+                    recv_state.has_trailers.store(true, Ordering::Release);
+                    let _ = tx.send(Ok(Frame::trailers(trailers))).await;
+                }
+                recv_state.ended.store(true, Ordering::Release);
+            });
+            Some(stop_tx)
+        };
 
         let body: ProxyBody = H3RecvBody {
             rx,
-            stop_tx: Some(stop_tx),
+            stop_tx,
+            content_length,
+            state: body_state,
         }
         .boxed();
         let (mut parts, _) = head_req.into_parts();
@@ -1329,7 +1580,10 @@ impl IngressServer {
         conn_permits: Option<Arc<ConnPermits>>,
         alt_svc: Option<&HeaderValue>,
     ) -> Response<ProxyBody> {
-        let cfg = Arc::clone(&*self.cfg.read().await);
+        let (cfg, cache_generation) = {
+            let snapshot = self.cfg.read().await;
+            (Arc::clone(&*snapshot), self.cache_generation.load(Ordering::Relaxed))
+        };
         let h3_enabled = alt_svc.is_some() || tls_signal.map(|s| s.alpn_h3).unwrap_or(false);
         let mut resp = self
             .handle_http_request_inner(
@@ -1340,6 +1594,7 @@ impl IngressServer {
                 auth_sni,
                 tls_signal,
                 &cfg,
+                cache_generation,
                 conn_permits,
                 h3_enabled,
             )
@@ -2136,6 +2391,7 @@ impl IngressServer {
         auth_sni: Option<&str>,
         tls_signal: Option<&ClientHelloSignal>,
         cfg: &IngressConfig,
+        cache_generation: u64,
         conn_permits: Option<Arc<ConnPermits>>,
         h3_enabled: bool,
     ) -> Response<ProxyBody> {
@@ -2156,6 +2412,21 @@ impl IngressServer {
                     .unwrap();
             }
         };
+        // Prevent TLS domain fronting / vhost confusion: when SNI is present, the HTTP Host
+        // must identify the same host that the TLS certificate was selected for.
+        if is_tls {
+            if let Some(sni) = auth_sni {
+                let h = normalize_host(&host);
+                let s = normalize_host(sni);
+                if !h.is_empty() && !s.is_empty() && h != s {
+                    return Response::builder()
+                        .status(StatusCode::MISDIRECTED_REQUEST)
+                        .header(header::CACHE_CONTROL, "no-store")
+                        .body(full_body("421 Misdirected Request"))
+                        .unwrap();
+                }
+            }
+        }
 
         let path = req.uri().path().to_string();
         let query_opt = req.uri().query().map(str::to_string);
@@ -2210,41 +2481,32 @@ impl IngressServer {
         let is_cdn_cgi = path == "/cdn-cgi" || path.starts_with("/cdn-cgi/");
 
         // Resolve matched route early (pure in-memory O(rules)) so we can check AutoBan
-        // BEFORE spending AbuseIPDB API quota, WAF CPU, or Evilpot slots, while still honoring
-        // explicit `api_bypass_headers` and `allow_cidrs` on the target route.
+        // BEFORE spending AbuseIPDB API quota, WAF CPU, or Evilpot slots.
         let pre_matched_rule = if is_cdn_cgi {
             None
         } else {
             match_ingress_rule(&cfg.rules, &host, &path, client_ip, auth_sni).cloned()
         };
-        let pre_profile = pre_matched_rule
+        let pre_antibot = pre_matched_rule
             .as_ref()
-            .and_then(|r| r.guard.as_ref())
-            .filter(|g| !g.trim().is_empty())
-            .and_then(|g| cfg.guards.get(g));
-        let pre_verified_fp = self.guard.verified_fp_info(
-            pre_profile,
+            .and_then(|r| r.antibot.as_deref())
+            .map(str::trim)
+            .filter(|a| !a.is_empty())
+            .and_then(|a| cfg.antibot_sets.get(a));
+        let pre_verified_fp = self.antibot.verified_fp_info(
+            pre_antibot,
             &cfg.clearance_secret,
             &host,
             client_ip,
             req.headers(),
         );
         let req_js_fp_hash = pre_verified_fp.as_ref().map(|(h, _, _)| h.clone());
-        let is_api_bypassed = pre_profile
-            .map(|p| matches_api_bypass(p, req.headers()))
-            .unwrap_or(false);
-        let is_allowlisted_cidr = pre_profile
-            .map(|p| {
-                !p.allow_cidrs.is_empty()
-                    && exposure_core::routing::ip_matches_cidrs(client_ip, &p.allow_cidrs)
-            })
-            .unwrap_or(false);
 
         #[cfg(feature = "bench-timing")]
         { bench_timer.data.route_us = bench_timer.step_us(); }
         // Zero-cost early rejection for confirmed-banned IPs, JS fingerprints, and attacker-exclusive
         // composite TLS+UA fingerprints (catches keep-alive connections and rotating-IP attackers).
-        if !is_api_bypassed && !is_allowlisted_cidr && !is_exempt {
+        if !is_exempt {
             if let Some(ban_hit) =
                 self.auto_ban
                     .check_request(client_ip, tls_ja3, &ua_str, req_js_fp_hash.as_deref())
@@ -2392,28 +2654,66 @@ impl IngressServer {
         // for exactly the networks we operate. Exemption only suppresses mitigation below.
         if is_cdn_cgi {
             let method = req.method().clone();
-            let headers = req.headers().clone();
+            // Only configured trusted upstream proxies may supply forwarding headers for the
+            // antibot transport-consistency checks; untrusted client values are stripped.
+            let mut headers = req.headers().clone();
+            let trusted_proxy = cfg
+                .trusted_proxy_ips
+                .iter()
+                .any(|ip| canonical_ip(*ip) == client_ip);
+            if !trusted_proxy {
+                for h in [
+                    "x-forwarded-for",
+                    "x-real-ip",
+                    "forwarded",
+                    "true-client-ip",
+                    "cf-connecting-ip",
+                    "x-forwarded-host",
+                    "x-forwarded-port",
+                    "x-original-url",
+                    "x-rewrite-url",
+                    "cf-ray",
+                    "via",
+                ] {
+                    headers.remove(h);
+                }
+            }
             let query_redirect = req
                 .uri()
                 .query()
                 .and_then(|q| extract_query_param(q, "redirect"))
                 .map(|r| sanitize_redirect(&r));
 
-            // Strictly cap body reads BEFORE buffering to prevent pre-auth OOM DoS!
-            let body_bytes = match Limited::new(req.into_body(), MAX_CDN_CGI_BODY_BYTES)
-                .collect()
+            // Only read a body for the two JSON POST endpoints, with a bounded timeout.
+            let needs_body = method == http::Method::POST
+                && matches!(path.as_str(), "/cdn-cgi/verify" | "/cdn-cgi/fp-report");
+            let body_bytes = if needs_body {
+                match tokio::time::timeout(
+                    Duration::from_secs(5),
+                    Limited::new(req.into_body(), MAX_CDN_CGI_BODY_BYTES).collect(),
+                )
                 .await
-            {
-                Ok(c) => c.to_bytes(),
-                Err(_) => {
-                    return Response::builder()
-                        .status(StatusCode::PAYLOAD_TOO_LARGE)
-                        .body(full_body("Payload Too Large"))
-                        .unwrap();
+                {
+                    Ok(Ok(c)) => c.to_bytes(),
+                    Ok(Err(_)) => {
+                        return Response::builder()
+                            .status(StatusCode::PAYLOAD_TOO_LARGE)
+                            .body(full_body("Payload Too Large"))
+                            .unwrap();
+                    }
+                    Err(_) => {
+                        return Response::builder()
+                            .status(StatusCode::REQUEST_TIMEOUT)
+                            .header(header::CACHE_CONTROL, "no-store")
+                            .body(full_body("Request Timeout"))
+                            .unwrap();
+                    }
                 }
+            } else {
+                Bytes::new()
             };
 
-            // Resolve the target route's GuardProfile (respects `url_prefix`-scoped guards!)
+            // Resolve the target route's decoupled policies (respects `url_prefix`-scoped rules!)
             let body_redirect = if method == http::Method::POST && path == "/cdn-cgi/verify" {
                 serde_json::from_slice::<serde_json::Value>(&body_bytes)
                     .ok()
@@ -2432,18 +2732,7 @@ impl IngressServer {
 
             let matched_rule =
                 match_ingress_rule(&cfg.rules, &host, target_path_only, client_ip, auth_sni)
-                    .or_else(|| match_ingress_rule(&cfg.rules, &host, "/", client_ip, auth_sni))
-                    .or_else(|| {
-                        cfg.rules.iter().find(|r| {
-                            r.r#match
-                                .host
-                                .as_deref()
-                                .map(str::trim)
-                                .filter(|pat| !pat.is_empty())
-                                .map(|pat| exposure_core::routing::host_matches(pat, &host))
-                                .unwrap_or(false)
-                        })
-                    });
+                    .or_else(|| match_ingress_rule(&cfg.rules, &host, "/", client_ip, auth_sni));
             if matched_rule.is_none()
                 && !cfg.rules.is_empty()
                 && !any_rule_matches_host(&cfg.rules, &host)
@@ -2453,72 +2742,56 @@ impl IngressServer {
                     .body(full_body("421 Misdirected Request"))
                     .unwrap();
             }
-            let guard_profile = matched_rule
-                .and_then(|r| r.guard.as_ref())
-                .and_then(|g| cfg.guards.get(g));
-            let is_cdn_cgi_bypassed = guard_profile
-                .map(|p| matches_api_bypass(p, &headers))
-                .unwrap_or(false);
+            let cdn_antibot = matched_rule
+                .and_then(|r| r.antibot.as_deref())
+                .map(str::trim)
+                .filter(|k| !k.is_empty())
+                .and_then(|k| cfg.antibot_sets.get(k));
+            let cdn_geo = matched_rule
+                .and_then(|r| r.geo.as_deref())
+                .map(str::trim)
+                .filter(|k| !k.is_empty())
+                .and_then(|k| cfg.geo_sets.get(k));
+            let cdn_bucket = matched_rule
+                .and_then(|r| r.bucket.as_deref())
+                .map(str::trim)
+                .filter(|k| !k.is_empty())
+                .and_then(|k| cfg.rate_limit_buckets.get(k).map(|b| (k, b)));
 
-            // Enforce CIDR & Geo block policy on `/cdn-cgi/*`, and block PoW endpoints once the route bucket enters degraded mode.
+            // Enforce Geo block policy on `/cdn-cgi/*`, and block PoW endpoints once the route bucket enters degraded mode.
             // Exempt clients are only ever served the built-in assets/PoW payloads here — never blocked, geo-fenced or throttled.
-            if let Some(profile) = guard_profile.filter(|_| !is_exempt) {
-                match self.guard.evaluate_access_cidrs(profile, client_ip) {
-                    GuardDecision::Allow => {}
-                    GuardDecision::RateLimited {
-                        retry_after_secs,
-                        show_error_page,
-                    } => {
+            if !is_exempt {
+                if let Some(gp) = cdn_geo.filter(|gp| gp.enabled) {
+                    if let GeoDecision::Block { .. } = evaluate_geo_policy(
+                        gp,
+                        local_geo.as_ref(),
+                        !is_public_routable_ip(client_ip),
+                    ) {
+                        return Response::builder()
+                            .status(StatusCode::FORBIDDEN)
+                            .header(header::CACHE_CONTROL, "no-store")
+                            .header(RAY_ID_HEADER, &ray_id)
+                            .body(full_body("Access Denied by Region Policy"))
+                            .unwrap();
+                    }
+                }
+                if let Some((bname, bdef)) = cdn_bucket {
+                    if let Some(retry_after_secs) =
+                        self.rate_limiter.is_bucket_degraded(bname, bdef, client_ip)
+                    {
                         return build_rate_limit_response(
                             retry_after_secs,
-                            show_error_page,
+                            false,
                             false,
                             &ray_id,
                             cfg.resolved_pages.error.as_deref(),
                             accept_encoding(&headers),
                         );
                     }
-                    GuardDecision::Reject { status, .. } => {
-                        return Response::builder()
-                            .status(status)
-                            .header(RAY_ID_HEADER, &ray_id)
-                            .body(full_body("Access Denied"))
-                            .unwrap();
-                    }
-                    GuardDecision::ChallengeRedirect { .. } => {}
-                }
-                if !is_cdn_cgi_bypassed {
-                    if let Some(gp) = profile.geo.as_ref().filter(|gp| gp.enabled) {
-                        if let GeoDecision::Block { .. } = evaluate_geo_policy(
-                            gp,
-                            local_geo.as_ref(),
-                            !is_public_routable_ip(client_ip),
-                        ) {
-                            return Response::builder()
-                                .status(StatusCode::FORBIDDEN)
-                                .header(header::CACHE_CONTROL, "no-store")
-                                .header(RAY_ID_HEADER, &ray_id)
-                                .body(full_body("Access Denied by Region Policy"))
-                                .unwrap();
-                        }
-                    }
-                }
-                if let Some(retry_after_secs) =
-                    self.guard
-                        .is_bucket_degraded(profile, &cfg.rate_limit_buckets, client_ip)
-                {
-                    return build_rate_limit_response(
-                        retry_after_secs,
-                        false,
-                        false,
-                        &ray_id,
-                        cfg.resolved_pages.error.as_deref(),
-                        accept_encoding(&headers),
-                    );
                 }
             }
 
-            let (g_resp, verified_fp_sub) = self.guard.handle_cdn_cgi_with_pages(
+            let (g_resp, verified_fp_sub) = self.antibot.handle_cdn_cgi_with_pages(
                 &method,
                 &path,
                 &body_bytes,
@@ -2528,7 +2801,7 @@ impl IngressServer {
                 is_tls,
                 h3_enabled,
                 tls_signal,
-                guard_profile,
+                cdn_antibot,
                 &cfg.clearance_secret,
                 cfg.effective_js_fp_ttl_secs(),
                 Some(&cfg.resolved_pages),
@@ -2537,7 +2810,7 @@ impl IngressServer {
 
             let passed = path == "/cdn-cgi/verify" && g_resp.status == StatusCode::OK;
             let verify_rejected = path == "/cdn-cgi/verify" && g_resp.record_verify_offense;
-            let cfp_cls = crate::guard::classify_client(&headers);
+            let cfp_cls = crate::antibot::classify_client(&headers);
             let score = compute_suspicion_score(&headers, tls_signal);
 
             if verify_rejected && !is_exempt {
@@ -2671,7 +2944,7 @@ impl IngressServer {
         let rule = match pre_matched_rule {
             Some(r) => r,
             None => {
-                let cfp = crate::guard::classify_client(req.headers());
+                let cfp = crate::antibot::classify_client(req.headers());
                 let susp = compute_server_suspicion_score_for_mode(
                     req.headers(),
                     tls_signal,
@@ -2765,92 +3038,133 @@ impl IngressServer {
             }
         };
 
-        let client_fp = crate::guard::classify_client(req.headers());
+        let client_fp = crate::antibot::classify_client(req.headers());
         let fallback_fp_hash = short_sha256_hex(&format!("ua|{ua_str}|{al_str}"));
 
-        // Resolve attached Guard profile (fail closed on undefined guard name!)
-        let active_profile = if let Some(ref guard_name) = rule.guard {
-            if !guard_name.trim().is_empty() {
-                match cfg.guards.get(guard_name) {
-                    Some(p) => Some(p),
-                    None => {
-                        warn!(
-                            node = %self.node_tag,
-                            service = %rule.service_tag,
-                            guard = %guard_name,
-                            ray_id = %ray_id,
-                            "ingress rule references undefined guard profile; failing closed"
-                        );
-                        self.logger
-                            .record_access_log(
-                                "ingress",
-                                &rule.service_tag,
-                                &client_ip.to_string(),
-                                503,
-                                start.elapsed().as_secs_f64() * 1000.0,
-                                0,
-                                0,
-                                false,
-                                false,
-                                false,
-                                Some(format!("undefined guard profile: {guard_name}")),
-                                Some(client_fp.device_type.to_string()),
-                                Some(client_fp.browser_family.to_string()),
-                                Some(client_fp.os_family.to_string()),
-                                false,
-                                AccessLogMeta {
-                                    ray_id: Some(&ray_id),
-                                    method: Some(&method_str),
-                                    host: Some(&host),
-                                    path: Some(&path),
-                                    query: query_opt.as_deref(),
-                                    protocol: Some(protocol_str),
-                                    scheme: Some(scheme_str),
-                                    user_agent: Some(&ua_str),
-                                    referer: referer_opt.as_deref(),
-                                    action: Some("config_error"),
-                                    cache_status: None,
-                                    tls_ja3,
-                                    waf_rule_id: None,
-                                    waf_category: None,
-                                    suspicion_score: None,
-                                    client_country: local_country.as_deref(),
-                                    ..Default::default()
-                                },
-                            )
-                            .await;
-                        return build_ingress_5xx_response(
-                            StatusCode::SERVICE_UNAVAILABLE,
-                            &ray_id,
-                            rule.effective_intercept_errors(),
-                            cfg.resolved_pages.error.as_deref(),
-                            &accept_enc,
-                        );
-                    }
+        // Helper closure to fail closed (503) if any rule references an undefined policy set.
+        let mut config_error: Option<String> = None;
+        let active_bucket = rule
+            .bucket
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|name| match cfg.rate_limit_buckets.get(name) {
+                Some(b) => Some((name, b)),
+                None => {
+                    config_error.get_or_insert_with(|| format!("undefined bucket: {name}"));
+                    None
                 }
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+            });
+        let active_antibot = rule
+            .antibot
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|name| match cfg.antibot_sets.get(name) {
+                Some(a) => Some(a),
+                None => {
+                    config_error.get_or_insert_with(|| format!("undefined antibot set: {name}"));
+                    None
+                }
+            });
+        let active_waf = rule
+            .waf
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|name| match cfg.waf_sets.get(name) {
+                Some(w) => Some(w),
+                None => {
+                    config_error.get_or_insert_with(|| format!("undefined waf set: {name}"));
+                    None
+                }
+            });
+        let active_geo = rule
+            .geo
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|name| match cfg.geo_sets.get(name) {
+                Some(g) => Some(g),
+                None => {
+                    config_error.get_or_insert_with(|| format!("undefined geo set: {name}"));
+                    None
+                }
+            });
+
+        if let Some(err_msg) = config_error {
+            warn!(
+                node = %self.node_tag,
+                service = %rule.service_tag,
+                error = %err_msg,
+                ray_id = %ray_id,
+                "ingress rule references undefined security policy; failing closed"
+            );
+            self.logger
+                .record_access_log(
+                    "ingress",
+                    &rule.service_tag,
+                    &client_ip.to_string(),
+                    503,
+                    start.elapsed().as_secs_f64() * 1000.0,
+                    0,
+                    0,
+                    false,
+                    false,
+                    false,
+                    Some(err_msg),
+                    Some(client_fp.device_type.to_string()),
+                    Some(client_fp.browser_family.to_string()),
+                    Some(client_fp.os_family.to_string()),
+                    false,
+                    AccessLogMeta {
+                        ray_id: Some(&ray_id),
+                        method: Some(&method_str),
+                        host: Some(&host),
+                        path: Some(&path),
+                        query: query_opt.as_deref(),
+                        protocol: Some(protocol_str),
+                        scheme: Some(scheme_str),
+                        user_agent: Some(&ua_str),
+                        referer: referer_opt.as_deref(),
+                        action: Some("config_error"),
+                        cache_status: None,
+                        tls_ja3,
+                        waf_rule_id: None,
+                        waf_category: None,
+                        suspicion_score: None,
+                        client_country: local_country.as_deref(),
+                        ..Default::default()
+                    },
+                )
+                .await;
+            return build_ingress_5xx_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &ray_id,
+                rule.effective_intercept_errors(),
+                cfg.resolved_pages.error.as_deref(),
+                &accept_enc,
+            );
+        }
 
         let mut suspicion_score = compute_server_suspicion_score_for_mode(
             req.headers(),
             tls_signal,
             abuse_score,
-            active_profile
-                .map(|p| p.effective_browser_only())
+            active_antibot
+                .map(|a| a.effective_browser_only())
                 .unwrap_or(false),
         );
         let mut geo_score_boost: i16 = 0;
-        let geo_eval = active_profile.and_then(|profile| {
-            if is_api_bypassed || is_exempt {
+        let geo_eval = active_geo.filter(|gp| gp.enabled).and_then(|gp| {
+            if is_exempt {
                 return None;
             }
-            profile.geo.as_ref().filter(|gp| gp.enabled).map(|gp| {
-                evaluate_geo_policy(gp, local_geo.as_ref(), !is_public_routable_ip(client_ip))
-            })
+            Some(evaluate_geo_policy(
+                gp,
+                local_geo.as_ref(),
+                !is_public_routable_ip(client_ip),
+            ))
         });
         if let Some(ref gd) = geo_eval {
             let b = match gd {
@@ -2882,16 +3196,11 @@ impl IngressServer {
             client_country: local_country.as_deref(),
         };
 
-        // Phase A: Fast O(1) CIDR allow/deny + Token-Bucket Rate Limiting (stops volumetric floods
-        // and denied CIDRs BEFORE WAF body buffering or honeypot slot allocation).
-        if let Some(profile) = active_profile.filter(|_| !is_exempt) {
-            match self.guard.evaluate_access_and_rate_limit(
-                profile,
-                &cfg.rate_limit_buckets,
-                client_ip,
-            ) {
-                GuardDecision::Allow => {}
-                GuardDecision::RateLimited {
+        // Phase A: Token-Bucket Rate Limiting (stops volumetric floods BEFORE Geo, WAF body buffering, or Antibot).
+        if let Some((bucket_name, bucket_def)) = active_bucket.filter(|_| !is_exempt) {
+            match self.rate_limiter.check(bucket_name, bucket_def, client_ip) {
+                RateLimitDecision::Allow => {}
+                RateLimitDecision::RateLimited {
                     retry_after_secs,
                     show_error_page,
                 } => {
@@ -2949,64 +3258,11 @@ impl IngressServer {
                         &accept_enc,
                     );
                 }
-                GuardDecision::Reject { status, reason } => {
-                    self.logger
-                        .record_access_log(
-                            "ingress",
-                            &rule.service_tag,
-                            &client_ip.to_string(),
-                            status.as_u16(),
-                            start.elapsed().as_secs_f64() * 1000.0,
-                            0,
-                            0,
-                            false,
-                            false,
-                            false,
-                            Some(reason),
-                            Some(client_fp.device_type.to_string()),
-                            Some(client_fp.browser_family.to_string()),
-                            Some(client_fp.os_family.to_string()),
-                            false,
-                            log_ctx.meta("guard_reject", None, None, None),
-                        )
-                        .await;
-                    self.logger
-                        .record_fingerprint_with_extras(
-                            &rule.service_tag,
-                            &host,
-                            &client_ip.to_string(),
-                            &fallback_fp_hash,
-                            false,
-                            "none",
-                            &ua_str,
-                            &al_str,
-                            client_fp.device_type,
-                            client_fp.browser_family,
-                            client_fp.os_family,
-                            client_fp.is_bot,
-                            false,
-                            suspicion_score,
-                            tls_signal.map(|s| s.cipher_count as u16).unwrap_or(0),
-                            tls_signal.map(|s| s.has_alpn).unwrap_or(false),
-                            fp_extras.clone(),
-                            None,
-                            1,
-                            1,
-                            0,
-                        )
-                        .await;
-                    return Response::builder()
-                        .status(status)
-                        .header(RAY_ID_HEADER, &ray_id)
-                        .body(full_body("Access Denied"))
-                        .unwrap();
-                }
-                GuardDecision::ChallengeRedirect { .. } => {}
             }
         }
 
         // Phase A.5: Local Zero-Network GeoIP Region-Targeting Enforcement
-        if let (Some(profile), Some(gd)) = (active_profile, geo_eval) {
+        if let Some(gd) = geo_eval {
             match gd {
                 GeoDecision::Allow { .. } => {}
                 GeoDecision::Monitor { reason, .. } => {
@@ -3080,8 +3336,10 @@ impl IngressServer {
                         .unwrap();
                 }
                 GeoDecision::Challenge { reason, .. } => {
-                    if !self.guard.has_valid_clearance(
-                        profile,
+                    let default_antibot = AntibotProfile::default();
+                    let eff_antibot = active_antibot.unwrap_or(&default_antibot);
+                    if !self.antibot.has_valid_clearance(
+                        eff_antibot,
                         &cfg.clearance_secret,
                         &host,
                         client_ip,
@@ -3137,7 +3395,7 @@ impl IngressServer {
                         if is_nav {
                             let location = format!(
                                 "/cdn-cgi/?redirect={}",
-                                crate::guard::url_encode(&path_and_query)
+                                crate::antibot::url_encode(&path_and_query)
                             );
                             return Response::builder()
                                 .status(StatusCode::FOUND)
@@ -3206,13 +3464,11 @@ impl IngressServer {
         let mut waf_monitor_hit: Option<(Option<u32>, &'static str)> = None;
 
         // Phase B: Attack Identification -> Evilpot Time-Wasting -> Behavior Confirmation -> Auto-Ban!
-        // Runs BEFORE Guard Antibot Challenge/Reject so attack payloads & offensive scanners (including
+        // Runs BEFORE Antibot Challenge/Reject so attack payloads & offensive scanners (including
         // non-browser tools like sqlmap/curl/python) are diverted into Evilpot to waste attacker time,
         // verify exploit intent, and auto-ban IP + fingerprints instead of getting an instant 403.
-        if let Some(profile) = active_profile {
-            if let Some(waf_cfg) = profile.effective_waf() {
-                if !is_api_bypassed && !is_exempt {
-                    // 1. O(1) Canary Replay check (0-ns skip before any trap has fired)
+        if let Some(waf_cfg) = active_waf.filter(|w| !is_exempt && w.mode != WafMode::Off) {
+            // 1. O(1) Canary Replay check (0-ns skip before any trap has fired)
                     if let Some(canary_resp) = self
                         .try_handle_evilpot_canary(
                             waf_cfg,
@@ -3565,14 +3821,12 @@ impl IngressServer {
                                 .await;
                         }
                     }
-                }
-            }
         }
 
-        // Phase C: Entry Guard Antibot / Suspicion Scoring (non-browser-safe unless `browser_only: true`).
-        if let Some(profile) = active_profile.filter(|_| !is_exempt) {
-            match self.guard.evaluate_antibot_only_with_boost(
-                profile,
+        // Phase C: Antibot / Suspicion Scoring (non-browser-safe unless `browser_only: true`).
+        if let Some(ab_profile) = active_antibot.filter(|_| !is_exempt) {
+            match self.antibot.evaluate_with_boost(
+                ab_profile,
                 &cfg.clearance_secret,
                 client_ip,
                 &host,
@@ -3582,8 +3836,8 @@ impl IngressServer {
                 abuse_score,
                 geo_score_boost,
             ) {
-                GuardDecision::Allow | GuardDecision::RateLimited { .. } => {}
-                GuardDecision::Reject { status, reason } => {
+                AntibotDecision::Allow => {}
+                AntibotDecision::Reject { status, reason } => {
                     if reason.contains("headless") {
                         self.record_offense_and_maybe_alert(
                             &rule.service_tag,
@@ -3652,7 +3906,7 @@ impl IngressServer {
                         .body(full_body("Access Denied"))
                         .unwrap();
                 }
-                GuardDecision::ChallengeRedirect { location } => {
+                AntibotDecision::ChallengeRedirect { location } => {
                     if !is_browser_navigation(req.method(), req.headers()) {
                         self.logger
                             .record_access_log(
@@ -3765,7 +4019,7 @@ impl IngressServer {
 
         // Phase D: Enforce AbuseIPDB automatic high-risk IP mitigation (before Edge Cache & upstream)
         if let Some(ab_score) = abuse_score {
-            if !is_api_bypassed
+            if !is_exempt
                 && cfg.abuseipdb.enabled
                 && cfg.abuseipdb.high_risk_action != AbuseIpDbAction::Off
             {
@@ -3798,9 +4052,9 @@ impl IngressServer {
                             }
                         }
                         AbuseIpDbAction::Challenge => {
-                            let default_guard = GuardProfile::default();
-                            let eff_profile = active_profile.unwrap_or(&default_guard);
-                            if !self.guard.has_valid_clearance(
+                            let default_antibot = AntibotProfile::default();
+                            let eff_profile = active_antibot.unwrap_or(&default_antibot);
+                            if !self.antibot.has_valid_clearance(
                                 eff_profile,
                                 &cfg.clearance_secret,
                                 &host,
@@ -3880,7 +4134,7 @@ impl IngressServer {
                                 }
                                 let location = format!(
                                     "/cdn-cgi/?redirect={}",
-                                    crate::guard::url_encode(&path_and_query)
+                                    crate::antibot::url_encode(&path_and_query)
                                 );
                                 return Response::builder()
                                     .status(StatusCode::FOUND)
@@ -4015,18 +4269,18 @@ impl IngressServer {
         };
 
         // Decide BEFORE upstream forwarding whether this single HTML navigation needs passive JS FP beacon injection
-        let fp_inject_token = if self.guard.should_inject_fp_beacon(
+        let fp_inject_token = if self.antibot.should_inject_fp_beacon(
             req.method(),
             is_upgrade,
             client_ip,
             &host,
             req.headers(),
             &cfg.clearance_secret,
-            active_profile,
+            active_antibot,
             cfg.effective_js_fp_beacon(),
             rule.js_fp_beacon,
         ) {
-            Some(self.guard.mint_fp_token(
+            Some(self.antibot.mint_fp_token(
                 &cfg.clearance_secret,
                 &host,
                 client_ip,
@@ -4045,6 +4299,8 @@ impl IngressServer {
         }
         // Evaluate Edge HTTP Cache AFTER Entry Guard (so ACL/RateLimit/PoW/WAF are never bypassed)
         let cache_policy = EffectiveCachePolicy::resolve(&cfg.cache, rule.cache.as_ref());
+        // A stale response can populate only its original generation, never a new route.
+        let cache_namespace = format!("@generation:{cache_generation}|{}", rule.service_tag);
         let orig_method = req.method().clone();
         let orig_req_headers = if cache_policy.enabled {
             Some(req.headers().clone())
@@ -4059,7 +4315,7 @@ impl IngressServer {
             let lookup_headers = orig_req_headers.as_ref().unwrap();
             match self.cache.lookup(
                 &cache_policy,
-                &rule.service_tag,
+                &cache_namespace,
                 scheme_str,
                 &orig_method,
                 &host,
@@ -4249,9 +4505,7 @@ impl IngressServer {
             }
         }
         if let Ok(hv) = HeaderValue::from_str(&host) {
-            if !req.headers().contains_key(header::HOST) {
-                req.headers_mut().insert(header::HOST, hv);
-            }
+            req.headers_mut().insert(header::HOST, hv);
         }
         if use_h2_mesh {
             *req.version_mut() = Version::HTTP_2;
@@ -4323,6 +4577,8 @@ impl IngressServer {
             }
         }
 
+        let mut req_retry: Option<MeshRequestRetry> = None;
+
         if use_h2_mesh && pooled_mesh_res.is_none() {
             let pooled_sender = self
                 .mesh_h2_pool
@@ -4332,29 +4588,50 @@ impl IngressServer {
             if let Some(mut sender) = pooled_sender {
                 match tokio::time::timeout(MESH_PROXY_TIMEOUT, sender.ready()).await {
                     Ok(Ok(())) => {
+                        if req_retry.is_none() {
+                            req_retry =
+                                req_opt.as_ref().and_then(MeshRequestRetry::capture);
+                        }
                         let req = req_opt.take().unwrap();
-                        pooled_mesh_res = Some(
-                            match tokio::time::timeout(
-                                MESH_PROXY_TIMEOUT,
-                                sender.send_request(req),
-                            )
-                            .await
-                            {
-                                Ok(Ok(resp)) => Ok(resp.map(|b| b.boxed())),
-                                Ok(Err(e)) => {
-                                    self.mesh_h2_pool.remove(&mesh_key);
-                                    Err((StatusCode::BAD_GATEWAY, format!("mesh h2 send: {e}")))
+                        match tokio::time::timeout(
+                            MESH_PROXY_TIMEOUT,
+                            sender.send_request(req),
+                        )
+                        .await
+                        {
+                            Ok(Ok(resp)) => {
+                                pooled_mesh_res = Some(Ok(resp.map(|b| b.boxed())))
+                            }
+                            Ok(Err(e)) => {
+                                self.mesh_h2_pool
+                                    .remove_if(&mesh_key, |_, s| s.is_closed());
+                                if let Some(bp) = req_retry.as_ref() {
+                                    debug!(
+                                        error = %e,
+                                        peer = %rule.next_peer,
+                                        service = %rule.service_tag,
+                                        "stale pooled mesh H2 connection; retrying on a fresh connection"
+                                    );
+                                    req_opt = Some(bp.rebuild());
+                                } else {
+                                    pooled_mesh_res = Some(Err((
+                                        StatusCode::BAD_GATEWAY,
+                                        format!("mesh h2 send: {e}"),
+                                    )));
                                 }
-                                Err(_) => Err((
+                            }
+                            Err(_) => {
+                                pooled_mesh_res = Some(Err((
                                     StatusCode::GATEWAY_TIMEOUT,
                                     "mesh h2 request timed out".into(),
-                                )),
-                            },
-                        );
+                                )))
+                            }
+                        }
                     }
                     Ok(Err(_)) => {
                         // Broken connection: evict so the next request reconnects.
-                        self.mesh_h2_pool.remove(&mesh_key);
+                        self.mesh_h2_pool
+                            .remove_if(&mesh_key, |_, s| s.is_closed());
                     }
                     Err(_) => {
                         // Temporarily saturated (stream concurrency): keep it for later reuse and
@@ -4385,28 +4662,49 @@ impl IngressServer {
                 drop(guard);
                 match tokio::time::timeout(MESH_PROXY_TIMEOUT, sender.ready()).await {
                     Ok(Ok(())) => {
+                        if req_retry.is_none() {
+                            req_retry =
+                                req_opt.as_ref().and_then(MeshRequestRetry::capture);
+                        }
                         let req = req_opt.take().unwrap();
-                        pooled_mesh_res = Some(
-                            match tokio::time::timeout(
-                                MESH_PROXY_TIMEOUT,
-                                sender.send_request(req),
-                            )
-                            .await
-                            {
-                                Ok(Ok(resp)) => Ok(resp.map(|b| b.boxed())),
-                                Ok(Err(e)) => {
-                                    self.mesh_h2_pool.remove(&mesh_key);
-                                    Err((StatusCode::BAD_GATEWAY, format!("mesh h2 send: {e}")))
+                        match tokio::time::timeout(
+                            MESH_PROXY_TIMEOUT,
+                            sender.send_request(req),
+                        )
+                        .await
+                        {
+                            Ok(Ok(resp)) => {
+                                pooled_mesh_res = Some(Ok(resp.map(|b| b.boxed())))
+                            }
+                            Ok(Err(e)) => {
+                                self.mesh_h2_pool
+                                    .remove_if(&mesh_key, |_, s| s.is_closed());
+                                if let Some(bp) = req_retry.as_ref() {
+                                    debug!(
+                                        error = %e,
+                                        peer = %rule.next_peer,
+                                        service = %rule.service_tag,
+                                        "stale pooled mesh H2 connection; retrying on a fresh connection"
+                                    );
+                                    req_opt = Some(bp.rebuild());
+                                } else {
+                                    pooled_mesh_res = Some(Err((
+                                        StatusCode::BAD_GATEWAY,
+                                        format!("mesh h2 send: {e}"),
+                                    )));
                                 }
-                                Err(_) => Err((
+                            }
+                            Err(_) => {
+                                pooled_mesh_res = Some(Err((
                                     StatusCode::GATEWAY_TIMEOUT,
                                     "mesh h2 request timed out".into(),
-                                )),
-                            },
-                        );
+                                )))
+                            }
+                        }
                     }
                     Ok(Err(_)) => {
-                        self.mesh_h2_pool.remove(&mesh_key);
+                        self.mesh_h2_pool
+                            .remove_if(&mesh_key, |_, s| s.is_closed());
                     }
                     Err(_) => {
                         // Still saturated; the leader below will open another connection.
@@ -4427,6 +4725,12 @@ impl IngressServer {
                 let mut req = req_opt.take().unwrap();
                 let request_id = ray_id.clone();
                 let now_ts = Utc::now().timestamp();
+                let client_ip_str = client_ip.to_string();
+                let stream_protocol = if use_h2_mesh {
+                    ServiceStreamProtocol::H2
+                } else {
+                    ServiceStreamProtocol::Http1
+                };
                 let origin_signature = if is_local_mesh_peer(&rule.next_peer, &self.node_tag) {
                     None
                 } else {
@@ -4435,6 +4739,10 @@ impl IngressServer {
                         &self.node_tag,
                         &request_id,
                         now_ts,
+                        Some(client_ip_str.as_str()),
+                        is_tls,
+                        auth_sni,
+                        stream_protocol,
                     );
                     Some(self.keypair.sign_b64(&origin_signing))
                 };
@@ -4445,14 +4753,10 @@ impl IngressServer {
             ttl: self.default_ttl.load(Ordering::Relaxed),
             hop_count: 0,
             request_id,
-            client_ip: Some(client_ip.to_string()),
+            client_ip: Some(client_ip_str),
             is_tls,
             sni: auth_sni.map(|s| s.to_string()),
-            protocol: if use_h2_mesh {
-                ServiceStreamProtocol::H2
-            } else {
-                ServiceStreamProtocol::Http1
-            },
+            protocol: stream_protocol,
             visited: vec![self.node_tag.clone()],
             timestamp: now_ts,
             origin_signature,
@@ -4644,8 +4948,11 @@ impl IngressServer {
                 .await
                 {
                     Ok(Ok((mut sender, conn))) => {
+                        let pool = Arc::clone(&self.mesh_h2_pool);
+                        let cleanup_key = mesh_key.clone();
                         tokio::spawn(async move {
                             let _ = conn.await;
+                            pool.remove_if(&cleanup_key, |_, sender| sender.is_closed());
                         });
                         self.mesh_h2_pool.insert(mesh_key.clone(), sender.clone());
                         // Drop single-flight dial guard immediately after publishing the sender
@@ -4656,7 +4963,8 @@ impl IngressServer {
                         {
                             Ok(Ok(resp)) => Ok(resp.map(|b| b.boxed())),
                             Ok(Err(e)) => {
-                                self.mesh_h2_pool.remove(&mesh_key);
+                                self.mesh_h2_pool
+                                    .remove_if(&mesh_key, |_, s| s.is_closed());
                                 Err((StatusCode::BAD_GATEWAY, format!("mesh h2 send: {e}")))
                             }
                             Err(_) => Err((
@@ -4706,12 +5014,10 @@ impl IngressServer {
                                             {
                                                 let mut io_in = TokioIo::new(u_in);
                                                 let mut io_out = TokioIo::new(u_out);
-                                                let _ = tokio::time::timeout(
+                                                let _ = crate::forwarder::copy_bidirectional_with_idle_timeout(
+                                                    &mut io_in,
+                                                    &mut io_out,
                                                     WS_IDLE_TIMEOUT,
-                                                    tokio::io::copy_bidirectional(
-                                                        &mut io_in,
-                                                        &mut io_out,
-                                                    ),
                                                 )
                                                 .await;
                                             }
@@ -5383,10 +5689,15 @@ fn extract_and_validate_host<B>(
     if host_iter.next().is_some() {
         return Err("400 Bad Request: Multiple Host headers");
     }
-    let hdr_host = first_host
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let hdr_host = match first_host {
+        Some(v) => {
+            let Some(s) = v.to_str().ok().map(str::trim).filter(|s| !s.is_empty()) else {
+                return Err("400 Bad Request: Invalid Host header");
+            };
+            Some(s)
+        }
+        None => None,
+    };
     let uri_auth = req.uri().authority().map(|a| a.as_str());
 
     if let (Some(h), Some(a)) = (hdr_host, uri_auth) {
@@ -5399,18 +5710,19 @@ fn extract_and_validate_host<B>(
         if nh != na {
             return Err("400 Bad Request: Host and authority mismatch");
         }
+        return Ok(nh);
     }
     if let Some(h) = hdr_host {
-        if parse_valid_host(h).is_none() {
+        let Some(nh) = parse_valid_host(h) else {
             return Err("400 Bad Request: Invalid Host header");
-        }
-        return Ok(h.to_string());
+        };
+        return Ok(nh);
     }
     if let Some(a) = uri_auth {
-        if parse_valid_host(a).is_none() {
+        let Some(na) = parse_valid_host(a) else {
             return Err("400 Bad Request: Invalid authority");
-        }
-        return Ok(a.to_string());
+        };
+        return Ok(na);
     }
     Ok(sni.unwrap_or("").to_string())
 }
@@ -5699,6 +6011,214 @@ mod tests {
         assert!(s.ends_with("<p>ok</p><script src=\"/cdn-cgi/fp.js\"></script></body></html>"));
     }
 
+    #[test]
+    fn mesh_request_retry_only_captures_empty_idempotent_requests() {
+        let get_req = Request::builder()
+            .method(http::Method::GET)
+            .uri("https://example.test/path?q=1")
+            .header("x-test", "1")
+            .version(Version::HTTP_2)
+            .body(full_body(Bytes::new()))
+            .unwrap();
+        let bp = MeshRequestRetry::capture(&get_req).expect("empty GET should be retryable");
+        let rebuilt = bp.rebuild();
+        assert_eq!(rebuilt.method(), http::Method::GET);
+        assert_eq!(rebuilt.uri(), get_req.uri());
+        assert_eq!(rebuilt.headers().get("x-test").unwrap(), "1");
+
+        let post_req = Request::builder()
+            .method(http::Method::POST)
+            .uri("https://example.test/submit")
+            .body(full_body(Bytes::new()))
+            .unwrap();
+        assert!(MeshRequestRetry::capture(&post_req).is_none());
+
+        let get_with_body = Request::builder()
+            .method(http::Method::GET)
+            .uri("https://example.test/path")
+            .body(full_body(Bytes::from_static(b"payload")))
+            .unwrap();
+        assert!(MeshRequestRetry::capture(&get_with_body).is_none());
+
+        // HTTP/3 request bodies must expose an accurate size hint so bodyless H3 GETs
+        // are retried just like H1/H2 ones. Emptiness is only proven after the H3 stream
+        // has ended without any DATA frames.
+        let make_h3 = |content_length, received_data, ended, has_trailers| {
+            let (tx, rx) = tokio::sync::mpsc::channel(1);
+            let (stop_tx, _stop_rx) = tokio::sync::oneshot::channel();
+            drop(tx);
+            Request::builder()
+                .method(http::Method::GET)
+                .uri("https://example.test/h3")
+                .version(Version::HTTP_3)
+                .body(
+                    H3RecvBody {
+                        rx,
+                        stop_tx: Some(stop_tx),
+                        content_length,
+                        state: Arc::new(H3BodyState {
+                            received_data: AtomicBool::new(received_data),
+                            ended: AtomicBool::new(ended),
+                            has_trailers: AtomicBool::new(has_trailers),
+                        }),
+                    }
+                    .boxed(),
+                )
+                .unwrap()
+        };
+        assert!(MeshRequestRetry::capture(&make_h3(None, false, true, false)).is_some());
+        assert!(MeshRequestRetry::capture(&make_h3(None, true, true, false)).is_none());
+        assert!(MeshRequestRetry::capture(&make_h3(None, false, false, false)).is_none());
+        assert!(MeshRequestRetry::capture(&make_h3(None, false, true, true)).is_none());
+        assert!(MeshRequestRetry::capture(&make_h3(Some(0), false, true, false)).is_some());
+        assert!(MeshRequestRetry::capture(&make_h3(Some(0), false, false, false)).is_none());
+        assert!(MeshRequestRetry::capture(&make_h3(Some(0), false, true, true)).is_none());
+        assert!(MeshRequestRetry::capture(&make_h3(Some(5), false, true, false)).is_none());
+
+        let mut no_cl = HeaderMap::new();
+        assert_eq!(h3_declared_content_length(&no_cl), None);
+        no_cl.insert(header::CONTENT_LENGTH, HeaderValue::from_static("5"));
+        assert_eq!(h3_declared_content_length(&no_cl), Some(5));
+    }
+
+    struct MockH3ProbeSource {
+        data_rx: tokio::sync::mpsc::Receiver<Bytes>,
+        trailers: Option<HeaderMap>,
+    }
+
+    impl H3BodyProbeSource for MockH3ProbeSource {
+        fn probe_data<'a>(
+            &'a mut self,
+        ) -> Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = std::result::Result<Option<Bytes>, ()>,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async move { Ok(self.data_rx.recv().await) })
+        }
+
+        fn probe_trailers<'a>(
+            &'a mut self,
+        ) -> Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = std::result::Result<Option<HeaderMap>, ()>,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            let trailers = self.trailers.take();
+            Box::pin(async move { Ok(trailers) })
+        }
+    }
+
+    fn h3_request_from_probe(probe: H3BodyProbe) -> Request<ProxyBody> {
+        let (initial_chunk, ended, trailers, received_data) = match probe {
+            H3BodyProbe::Data(chunk) => {
+                let has_data = chunk.has_remaining();
+                (Some(chunk), false, None, has_data)
+            }
+            H3BodyProbe::End(trailers) => (None, true, trailers, false),
+            H3BodyProbe::Unknown | H3BodyProbe::NotProbed => (None, false, None, false),
+        };
+        let state = Arc::new(H3BodyState {
+            received_data: AtomicBool::new(received_data),
+            ended: AtomicBool::new(ended),
+            has_trailers: AtomicBool::new(trailers.is_some()),
+        });
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let stop_tx = if ended {
+            if let Some(trailers) = trailers {
+                let _ = tx.try_send(Ok(Frame::trailers(trailers)));
+            }
+            drop(tx);
+            None
+        } else {
+            let (stop_tx, _stop_rx) = tokio::sync::oneshot::channel();
+            if let Some(chunk) = initial_chunk {
+                if chunk.has_remaining() {
+                    let _ = tx.try_send(Ok(Frame::data(chunk)));
+                }
+            }
+            drop(tx);
+            Some(stop_tx)
+        };
+        Request::builder()
+            .method(http::Method::GET)
+            .uri("https://example.test/h3")
+            .version(Version::HTTP_3)
+            .body(
+                H3RecvBody {
+                    rx,
+                    stop_tx,
+                    content_length: None,
+                    state,
+                }
+                .boxed(),
+            )
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn h3_body_probe_settles_emptiness_before_retry_capture() {
+        // Bodyless H3 GET: FIN arrives asynchronously shortly after the receive task would
+        // have been spawned. The probe must await it so capture immediately sees exact(0).
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let mut src = MockH3ProbeSource {
+            data_rx: rx,
+            trailers: None,
+        };
+        let fin_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            drop(tx);
+        });
+        let probe = probe_h3_body(&mut src).await;
+        fin_task.await.unwrap();
+        assert!(matches!(probe, H3BodyProbe::End(None)));
+        let req = h3_request_from_probe(probe);
+        assert!(MeshRequestRetry::capture(&req).is_some());
+
+        // DATA frame means the body is not empty, even with no Content-Length.
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let mut src = MockH3ProbeSource {
+            data_rx: rx,
+            trailers: None,
+        };
+        tx.send(Bytes::from_static(b"x")).await.unwrap();
+        let probe = probe_h3_body(&mut src).await;
+        assert!(matches!(probe, H3BodyProbe::Data(_)));
+        let req = h3_request_from_probe(probe);
+        assert!(MeshRequestRetry::capture(&req).is_none());
+
+        // Stream not yet ended within the bounded probe: unknown, so no risky retry.
+        let (_tx, rx) = tokio::sync::mpsc::channel::<Bytes>(1);
+        let mut src = MockH3ProbeSource {
+            data_rx: rx,
+            trailers: None,
+        };
+        let probe = probe_h3_body(&mut src).await;
+        assert!(matches!(probe, H3BodyProbe::Unknown));
+        let req = h3_request_from_probe(probe);
+        assert!(MeshRequestRetry::capture(&req).is_none());
+
+        // Trailers-only end is not treated as a retryable empty body.
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        drop(tx);
+        let mut trailers = HeaderMap::new();
+        trailers.insert("x-trailer", HeaderValue::from_static("1"));
+        let mut src = MockH3ProbeSource {
+            data_rx: rx,
+            trailers: Some(trailers),
+        };
+        let probe = probe_h3_body(&mut src).await;
+        assert!(matches!(probe, H3BodyProbe::End(Some(_))));
+        let req = h3_request_from_probe(probe);
+        assert!(MeshRequestRetry::capture(&req).is_none());
+    }
+
     #[tokio::test]
     async fn rate_limit_response_degrades_after_initial_error_pages() {
         let html_resp = build_rate_limit_response(5, true, true, "ray1", None, "");
@@ -5833,7 +6353,7 @@ mod tests {
     #[tokio::test]
     async fn exempt_client_gets_local_cdn_cgi_assets_and_is_never_challenged() {
         use exposure_core::config::{
-            AntibotMode, EgressConfig, GuardProfile, IngressRule, LoggerConfig, NodeRoles,
+            AntibotMode, AntibotProfile, EgressConfig, IngressRule, LoggerConfig, NodeRoles,
             RelayConfig, RuleMatch, SegmentConfig,
         };
         use exposure_link::LinkManager;
@@ -5875,10 +6395,10 @@ mod tests {
             Arc::clone(&logger),
         );
 
-        let mut guards = BTreeMap::new();
-        guards.insert(
-            "always-guard".to_string(),
-            GuardProfile {
+        let mut antibot_sets = BTreeMap::new();
+        antibot_sets.insert(
+            "always-antibot".to_string(),
+            AntibotProfile {
                 antibot: AntibotMode::Always,
                 ..Default::default()
             },
@@ -5892,13 +6412,13 @@ mod tests {
                 },
                 service_tag: "svc-web".into(),
                 next_peer: "missing-peer".into(),
-                guard: Some("always-guard".into()),
+                antibot: Some("always-antibot".into()),
                 js_fp_beacon: Some(false),
                 intercept_errors: Some(false),
                 cache: None,
                 ..Default::default()
             }],
-            guards,
+            antibot_sets,
             // Test client is 127.0.0.1: exempting it must not strip edge-owned `/cdn-cgi/*` serving.
             exempt_ips: vec!["127.0.0.1".into()],
             ..Default::default()
@@ -5977,8 +6497,8 @@ mod tests {
     #[tokio::test]
     async fn live_ingress_waf_evilpot_diverts_verifies_canary_and_caps_cc_flood() {
         use exposure_core::config::{
-            EgressConfig, GuardProfile, IngressRule, LoggerConfig, NodeRoles, RelayConfig,
-            RuleMatch, SegmentConfig, WafConfig,
+            EgressConfig, IngressRule, LoggerConfig, NodeRoles, RelayConfig, RuleMatch,
+            SegmentConfig, WafConfig,
         };
         use exposure_link::LinkManager;
         use std::collections::BTreeMap;
@@ -6022,14 +6542,11 @@ mod tests {
             Arc::clone(&logger),
         );
 
-        let mut guards = BTreeMap::new();
-        guards.insert(
-            "ep-guard".to_string(),
-            GuardProfile {
-                waf: Some(WafConfig {
-                    mode: WafMode::Evilpot,
-                    ..Default::default()
-                }),
+        let mut waf_sets = BTreeMap::new();
+        waf_sets.insert(
+            "ep-waf".to_string(),
+            WafConfig {
+                mode: WafMode::Evilpot,
                 ..Default::default()
             },
         );
@@ -6047,13 +6564,13 @@ SecRule REQUEST_URI|ARGS "@rx (?i)(?:union\s+select|or\s+1=1|<script)" "id:94210
                 },
                 service_tag: "svc-web".into(),
                 next_peer: "missing-peer".into(),
-                guard: Some("ep-guard".into()),
+                waf: Some("ep-waf".into()),
                 intercept_errors: Some(false),
                 js_fp_beacon: Some(false),
                 cache: None,
                 ..Default::default()
             }],
-            guards,
+            waf_sets,
             server_header: "exposure-custom-sentinel".into(),
             ..Default::default()
         };
@@ -6163,7 +6680,7 @@ SecRule REQUEST_URI|ARGS "@rx (?i)(?:union\s+select|or\s+1=1|<script)" "id:94210
     #[tokio::test]
     async fn live_ingress_evilpot_closes_rule_gaps_and_preserves_xss_session_chain() {
         use exposure_core::config::{
-            AntibotMode, EgressConfig, GuardProfile, IngressRule, LoggerConfig, NodeRoles,
+            AntibotMode, AntibotProfile, EgressConfig, IngressRule, LoggerConfig, NodeRoles,
             RelayConfig, RuleMatch, SegmentConfig, WafConfig,
         };
         use exposure_link::LinkManager;
@@ -6208,20 +6725,31 @@ SecRule REQUEST_URI|ARGS "@rx (?i)(?:union\s+select|or\s+1=1|<script)" "id:94210
             Arc::clone(&logger),
         );
 
-        let mut guards = BTreeMap::new();
-        guards.insert(
-            "ep-challenge-guard".to_string(),
-            GuardProfile {
+        let mut antibot_sets = BTreeMap::new();
+        antibot_sets.insert(
+            "ep-challenge".to_string(),
+            AntibotProfile {
                 antibot: AntibotMode::Challenge,
                 challenge_threshold: 50,
-                waf: Some(WafConfig {
-                    mode: WafMode::Evilpot,
-                    ..Default::default()
-                }),
+                ..Default::default()
+            },
+        );
+        let mut waf_sets = BTreeMap::new();
+        waf_sets.insert(
+            "ep-waf".to_string(),
+            WafConfig {
+                mode: WafMode::Evilpot,
                 ..Default::default()
             },
         );
         let cfg = IngressConfig {
+            crs_rules: exposure_core::crs::parse_crs_conf(
+                "REQUEST-930-942-TEST.conf",
+                r#"SecRule REQUEST_URI|ARGS "@rx (?i)(?:\.\./|/etc/passwd)" "id:930100,phase:2,block,msg:'Path Traversal',tag:'attack-lfi',severity:'CRITICAL'"
+SecRule REQUEST_URI|ARGS "@rx (?i)(?:;|\|)\s*(?:id|ls|echo)\b" "id:932100,phase:2,block,msg:'OS Command Injection',tag:'attack-rce',severity:'CRITICAL'"
+SecRule REQUEST_URI|ARGS "@rx (?i)<script" "id:941100,phase:2,block,msg:'XSS',tag:'attack-xss',severity:'CRITICAL'"
+SecRule REQUEST_URI|ARGS "@rx (?i)(?:union\s+select|or\s+1=1)" "id:942100,phase:2,block,msg:'SQLi',tag:'attack-sqli',severity:'CRITICAL'""#,
+            ).0,
             rules: vec![IngressRule {
                 name: Some("main".into()),
                 r#match: RuleMatch {
@@ -6230,13 +6758,15 @@ SecRule REQUEST_URI|ARGS "@rx (?i)(?:union\s+select|or\s+1=1|<script)" "id:94210
                 },
                 service_tag: "svc-web".into(),
                 next_peer: "missing-peer".into(),
-                guard: Some("ep-challenge-guard".into()),
+                antibot: Some("ep-challenge".into()),
+                waf: Some("ep-waf".into()),
                 intercept_errors: Some(false),
                 js_fp_beacon: Some(false),
                 cache: None,
                 ..Default::default()
             }],
-            guards,
+            antibot_sets,
+            waf_sets,
             server_header: "nginx".into(),
             // Disable auto-ban in this multi-payload rule-coverage test so one loopback client
             // can exercise all 6 sequential SQLi/CMDi/XSS/canary traps in a row. The whole point
@@ -6363,7 +6893,7 @@ SecRule REQUEST_URI|ARGS "@rx (?i)(?:union\s+select|or\s+1=1|<script)" "id:94210
     #[tokio::test]
     async fn abuseipdb_proactively_queries_on_any_request_and_records_in_fingerprints() {
         use exposure_core::config::{
-            AbuseIpDbConfig, AntibotMode, EgressConfig, GuardProfile, IngressRule, LoggerConfig,
+            AbuseIpDbConfig, AntibotMode, AntibotProfile, EgressConfig, IngressRule, LoggerConfig,
             NodeRoles, RelayConfig, RuleMatch, SegmentConfig, WafConfig,
         };
         use exposure_link::LinkManager;
@@ -6447,16 +6977,20 @@ SecRule REQUEST_URI|ARGS "@rx (?i)(?:union\s+select|or\s+1=1|<script)" "id:94210
             format!("http://{abuse_addr}/api/v2/check"),
         );
 
-        let mut guards = BTreeMap::new();
-        guards.insert(
-            "bot-guard".to_string(),
-            GuardProfile {
+        let mut antibot_sets = BTreeMap::new();
+        antibot_sets.insert(
+            "bot-ab".to_string(),
+            AntibotProfile {
                 antibot: AntibotMode::Challenge,
                 block_bots: Some(true),
-                waf: Some(WafConfig {
-                    mode: WafMode::Evilpot,
-                    ..Default::default()
-                }),
+                ..Default::default()
+            },
+        );
+        let mut waf_sets = BTreeMap::new();
+        waf_sets.insert(
+            "ep-waf".to_string(),
+            WafConfig {
+                mode: WafMode::Evilpot,
                 ..Default::default()
             },
         );
@@ -6470,13 +7004,15 @@ SecRule REQUEST_URI|ARGS "@rx (?i)(?:union\s+select|or\s+1=1|<script)" "id:94210
                 },
                 service_tag: "svc-api".into(),
                 next_peer: "missing-peer".into(),
-                guard: Some("bot-guard".into()),
+                antibot: Some("bot-ab".into()),
+                waf: Some("ep-waf".into()),
                 intercept_errors: Some(false),
                 js_fp_beacon: Some(false),
                 cache: None,
                 ..Default::default()
             }],
-            guards,
+            antibot_sets,
+            waf_sets,
             abuseipdb: abuse_cfg,
             ..Default::default()
         };
@@ -6562,7 +7098,7 @@ SecRule REQUEST_URI|ARGS "@rx (?i)(?:union\s+select|or\s+1=1|<script)" "id:94210
     async fn non_browser_clients_pass_while_attacks_tarpit_confirm_and_autoban_ip_and_fingerprint()
     {
         use exposure_core::config::{
-            AntibotMode, AutoBanConfig, EgressConfig, GuardProfile, IngressRule, LoggerConfig,
+            AntibotMode, AntibotProfile, AutoBanConfig, EgressConfig, IngressRule, LoggerConfig,
             NodeRoles, RelayConfig, RuleMatch, SegmentConfig, WafConfig,
         };
         use exposure_link::LinkManager;
@@ -6608,20 +7144,28 @@ SecRule REQUEST_URI|ARGS "@rx (?i)(?:union\s+select|or\s+1=1|<script)" "id:94210
             Arc::clone(&logger),
         );
 
-        let mut guards = BTreeMap::new();
-        guards.insert(
-            "api-and-web".to_string(),
-            GuardProfile {
+        let mut antibot_sets = BTreeMap::new();
+        antibot_sets.insert(
+            "api-antibot".to_string(),
+            AntibotProfile {
                 antibot: AntibotMode::Challenge,
                 // browser_only defaults to false: non-browser API/CLI clients MUST NOT be blindly blocked!
-                waf: Some(WafConfig {
-                    mode: WafMode::Evilpot,
-                    ..Default::default()
-                }),
+                ..Default::default()
+            },
+        );
+        let mut waf_sets = BTreeMap::new();
+        waf_sets.insert(
+            "api-waf".to_string(),
+            WafConfig {
+                mode: WafMode::Evilpot,
                 ..Default::default()
             },
         );
         let cfg = IngressConfig {
+            crs_rules: exposure_core::crs::parse_crs_conf(
+                "REQUEST-930-APPLICATION-ATTACK-LFI.conf",
+                r#"SecRule REQUEST_URI|ARGS "@rx (?i)(?:\.\./|/etc/passwd)" "id:930100,phase:2,block,msg:'Path Traversal',tag:'attack-lfi',severity:'CRITICAL'""#,
+            ).0,
             rules: vec![IngressRule {
                 name: Some("api".into()),
                 r#match: RuleMatch {
@@ -6630,13 +7174,15 @@ SecRule REQUEST_URI|ARGS "@rx (?i)(?:union\s+select|or\s+1=1|<script)" "id:94210
                 },
                 service_tag: "svc-api".into(),
                 next_peer: "missing-peer".into(),
-                guard: Some("api-and-web".into()),
+                antibot: Some("api-antibot".into()),
+                waf: Some("api-waf".into()),
                 intercept_errors: Some(false),
                 js_fp_beacon: Some(false),
                 cache: None,
                 ..Default::default()
             }],
-            guards,
+            antibot_sets,
+            waf_sets,
             auto_ban: AutoBanConfig {
                 inherit: true,
                 enabled: true,
@@ -6830,7 +7376,7 @@ SecRule REQUEST_URI|ARGS "@rx (?i)(?:union\s+select|or\s+1=1|<script)" "id:94210
     #[tokio::test]
     async fn ingress_access_logs_record_urls_redacted_query_and_security_actions() {
         use exposure_core::config::{
-            AntibotMode, EgressConfig, GuardProfile, IngressRule, LoggerConfig, NodeRoles,
+            AntibotMode, AntibotProfile, EgressConfig, IngressRule, LoggerConfig, NodeRoles,
             RelayConfig, RuleMatch, SegmentConfig, WafConfig,
         };
         use exposure_link::LinkManager;
@@ -6876,15 +7422,19 @@ SecRule REQUEST_URI|ARGS "@rx (?i)(?:union\s+select|or\s+1=1|<script)" "id:94210
             Arc::clone(&logger),
         );
 
-        let mut guards = BTreeMap::new();
-        guards.insert(
-            "api-guard".to_string(),
-            GuardProfile {
+        let mut antibot_sets = BTreeMap::new();
+        antibot_sets.insert(
+            "api-antibot".to_string(),
+            AntibotProfile {
                 antibot: AntibotMode::Challenge,
-                waf: Some(WafConfig {
-                    mode: WafMode::Evilpot,
-                    ..Default::default()
-                }),
+                ..Default::default()
+            },
+        );
+        let mut waf_sets = BTreeMap::new();
+        waf_sets.insert(
+            "api-waf".to_string(),
+            WafConfig {
+                mode: WafMode::Evilpot,
                 ..Default::default()
             },
         );
@@ -6897,13 +7447,15 @@ SecRule REQUEST_URI|ARGS "@rx (?i)(?:union\s+select|or\s+1=1|<script)" "id:94210
                 },
                 service_tag: "svc-api".into(),
                 next_peer: "missing-peer".into(),
-                guard: Some("api-guard".into()),
+                antibot: Some("api-antibot".into()),
+                waf: Some("api-waf".into()),
                 intercept_errors: Some(false),
                 js_fp_beacon: Some(false),
                 cache: None,
                 ..Default::default()
             }],
-            guards,
+            antibot_sets,
+            waf_sets,
             ..Default::default()
         };
 
@@ -7008,8 +7560,8 @@ SecRule REQUEST_URI|ARGS "@rx (?i)(?:union\s+select|or\s+1=1|<script)" "id:94210
     #[tokio::test]
     async fn ingress_local_geoip_enforces_region_block_challenge_evilpot_and_logs_country() {
         use exposure_core::config::{
-            AutoBanConfig, EgressConfig, GeoPolicyConfig, GeoRule, GeoRuleAction, GuardProfile,
-            IngressRule, LoggerConfig, NodeRoles, RelayConfig, RuleMatch, SegmentConfig,
+            AutoBanConfig, EgressConfig, GeoPolicyConfig, GeoRule, GeoRuleAction, IngressRule,
+            LoggerConfig, NodeRoles, RelayConfig, RuleMatch, SegmentConfig,
         };
         use exposure_core::geoip::GeoIpDatabase;
         use exposure_link::LinkManager;
@@ -7053,36 +7605,33 @@ SecRule REQUEST_URI|ARGS "@rx (?i)(?:union\s+select|or\s+1=1|<script)" "id:94210
             Arc::clone(&logger),
         );
 
-        let mut guards = BTreeMap::new();
-        guards.insert(
-            "geo-guard".to_string(),
-            GuardProfile {
-                geo: Some(GeoPolicyConfig {
-                    enabled: true,
-                    deny_regions: vec!["AU".into()],
-                    deny_action: GeoRuleAction::Block,
-                    rules: vec![
-                        GeoRule {
-                            regions: vec!["US".into()],
-                            action: GeoRuleAction::Challenge,
-                            suspicion_boost: 0,
-                            note: Some("verify-us".into()),
-                        },
-                        GeoRule {
-                            regions: vec!["CH".into()],
-                            action: GeoRuleAction::Evilpot,
-                            suspicion_boost: 0,
-                            note: Some("trap-ch".into()),
-                        },
-                        GeoRule {
-                            regions: vec!["CN".into()],
-                            action: GeoRuleAction::Allow,
-                            suspicion_boost: 0,
-                            note: None,
-                        },
-                    ],
-                    ..Default::default()
-                }),
+        let mut geo_sets = BTreeMap::new();
+        geo_sets.insert(
+            "geo-policy".to_string(),
+            GeoPolicyConfig {
+                enabled: true,
+                deny_regions: vec!["AU".into()],
+                deny_action: GeoRuleAction::Block,
+                rules: vec![
+                    GeoRule {
+                        regions: vec!["US".into()],
+                        action: GeoRuleAction::Challenge,
+                        suspicion_boost: 0,
+                        note: Some("verify-us".into()),
+                    },
+                    GeoRule {
+                        regions: vec!["CH".into()],
+                        action: GeoRuleAction::Evilpot,
+                        suspicion_boost: 0,
+                        note: Some("trap-ch".into()),
+                    },
+                    GeoRule {
+                        regions: vec!["CN".into()],
+                        action: GeoRuleAction::Allow,
+                        suspicion_boost: 0,
+                        note: None,
+                    },
+                ],
                 ..Default::default()
             },
         );
@@ -7096,12 +7645,12 @@ SecRule REQUEST_URI|ARGS "@rx (?i)(?:union\s+select|or\s+1=1|<script)" "id:94210
                 },
                 service_tag: "svc-geo".into(),
                 next_peer: "missing-peer".into(),
-                guard: Some("geo-guard".into()),
+                geo: Some("geo-policy".into()),
                 intercept_errors: Some(false),
                 js_fp_beacon: Some(false),
                 ..Default::default()
             }],
-            guards,
+            geo_sets,
             auto_ban: AutoBanConfig {
                 inherit: true,
                 enabled: false,
@@ -7215,9 +7764,8 @@ SecRule REQUEST_URI|ARGS "@rx (?i)(?:union\s+select|or\s+1=1|<script)" "id:94210
     #[tokio::test]
     async fn waf_block_is_not_5xx_or_pow_and_backend_5xx_logs_error_and_unified_ray_id() {
         use exposure_core::config::{
-            AntibotMode, EgressConfig, EgressServiceConfig, GuardProfile, IngressRule,
-            LoggerConfig, NodeRoles, RelayConfig, RuleMatch, SegmentConfig, TrustedOrigin,
-            WafConfig,
+            EgressConfig, EgressServiceConfig, IngressRule, LoggerConfig, NodeRoles, RelayConfig,
+            RuleMatch, SegmentConfig, TrustedOrigin, WafConfig,
         };
         use exposure_link::LinkManager;
         use http_body_util::Full;
@@ -7339,15 +7887,11 @@ SecRule REQUEST_URI|ARGS "@rx (?i)(?:union\s+select|or\s+1=1|<script)" "id:94210
             Arc::clone(&logger),
         );
 
-        let mut guards = BTreeMap::new();
-        guards.insert(
+        let mut waf_sets = BTreeMap::new();
+        waf_sets.insert(
             "waf-blk".to_string(),
-            GuardProfile {
-                antibot: AntibotMode::Off,
-                waf: Some(WafConfig {
-                    mode: WafMode::Block,
-                    ..Default::default()
-                }),
+            WafConfig {
+                mode: WafMode::Block,
                 ..Default::default()
             },
         );
@@ -7366,7 +7910,7 @@ SecRule REQUEST_URI|ARGS "@rx (?i)(?:union\s+select|or\s+1=1|<script)" "id:94210
                     },
                     service_tag: "svc-pass".into(),
                     next_peer: "node-ray".into(),
-                    guard: Some("waf-blk".into()),
+                    waf: Some("waf-blk".into()),
                     intercept_errors: Some(false),
                     js_fp_beacon: Some(false),
                     ..Default::default()
@@ -7379,13 +7923,13 @@ SecRule REQUEST_URI|ARGS "@rx (?i)(?:union\s+select|or\s+1=1|<script)" "id:94210
                     },
                     service_tag: "svc-intercept".into(),
                     next_peer: "node-ray".into(),
-                    guard: Some("waf-blk".into()),
+                    waf: Some("waf-blk".into()),
                     intercept_errors: Some(true),
                     js_fp_beacon: Some(false),
                     ..Default::default()
                 },
             ],
-            guards,
+            waf_sets,
             ..Default::default()
         };
 
@@ -7572,9 +8116,8 @@ SecRule REQUEST_URI|ARGS "@rx (?i)(?:union\s+select|or\s+1=1|<script)" "id:94210
     #[tokio::test]
     async fn live_ingress_http3_quic_alt_svc_post_and_autoban() {
         use exposure_core::config::{
-            AutoBanConfig, BackendProtocol, EgressConfig, EgressServiceConfig, GuardProfile,
-            IngressRule, LoggerConfig, NodeRoles, RelayConfig, RuleMatch, SegmentConfig,
-            WafConfig,
+            AutoBanConfig, BackendProtocol, EgressConfig, EgressServiceConfig, IngressRule,
+            LoggerConfig, NodeRoles, RelayConfig, RuleMatch, SegmentConfig, WafConfig,
         };
         use exposure_link::LinkManager;
         use http_body_util::Full;
@@ -7723,18 +8266,20 @@ SecRule REQUEST_URI|ARGS "@rx (?i)(?:union\s+select|or\s+1=1|<script)" "id:94210
             .load_from_pem("h3.example.test", &cert_pem, &key_pem)
             .unwrap();
 
-        let mut guards = BTreeMap::new();
-        guards.insert(
+        let mut waf_sets = BTreeMap::new();
+        waf_sets.insert(
             "waf-blk".into(),
-            GuardProfile {
-                waf: Some(WafConfig {
-                    mode: WafMode::Block,
-                    ..Default::default()
-                }),
+            WafConfig {
+                mode: WafMode::Block,
                 ..Default::default()
             },
         );
         let cfg = IngressConfig {
+            crs_rules: exposure_core::crs::parse_crs_conf(
+                "REQUEST-930-942-H3.conf",
+                r#"SecRule REQUEST_URI|ARGS "@rx (?i)(?:\.\./|/etc/passwd)" "id:930100,phase:2,block,msg:'Path Traversal',tag:'attack-lfi',severity:'CRITICAL'"
+SecRule REQUEST_URI|ARGS "@rx (?i)(?:union\s+select|or\s+1=1)" "id:942100,phase:2,block,msg:'SQLi',tag:'attack-sqli',severity:'CRITICAL'""#,
+            ).0,
             rules: vec![IngressRule {
                 name: Some("h3-rule".into()),
                 r#match: RuleMatch {
@@ -7743,12 +8288,12 @@ SecRule REQUEST_URI|ARGS "@rx (?i)(?:union\s+select|or\s+1=1|<script)" "id:94210
                 },
                 service_tag: "svc-h3".into(),
                 next_peer: "local".into(),
-                guard: Some("waf-blk".into()),
+                waf: Some("waf-blk".into()),
                 intercept_errors: Some(false),
                 js_fp_beacon: Some(false),
                 ..Default::default()
             }],
-            guards,
+            waf_sets,
             auto_ban: AutoBanConfig {
                 inherit: true,
                 enabled: true,
@@ -8067,7 +8612,6 @@ SecRule REQUEST_URI|ARGS "@rx (?i)(?:union\s+select|or\s+1=1|<script)" "id:94210
                 },
                 service_tag: "svc-h3-fp".into(),
                 next_peer: "local".into(),
-                guard: None,
                 intercept_errors: Some(false),
                 js_fp_beacon: Some(false),
                 ..Default::default()
@@ -8311,7 +8855,6 @@ SecRule REQUEST_URI|ARGS "@rx (?i)(?:union\s+select|or\s+1=1|<script)" "id:94210
                     service_tag: "ssh-svc".into(),
                     next_peer: "l4-node".into(),
                     fallback_peers: vec![],
-                    guard: None,
                     bucket: None,
                     antibot: None,
                     waf: None,
@@ -8330,7 +8873,6 @@ SecRule REQUEST_URI|ARGS "@rx (?i)(?:union\s+select|or\s+1=1|<script)" "id:94210
                     service_tag: "sni-svc".into(),
                     next_peer: "l4-node".into(),
                     fallback_peers: vec![],
-                    guard: None,
                     bucket: None,
                     antibot: None,
                     waf: None,

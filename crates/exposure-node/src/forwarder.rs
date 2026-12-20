@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use dashmap::DashMap;
 use exposure_core::config::{NodeRoles, RelayConfig};
 use exposure_core::protocol::{
-    MAX_HEADER_FRAME_BYTES, MAX_TTL, ServiceStreamHeader, SpecialFrame, SpecialPayload, StreamKind,
-    read_json_frame, read_json_frame_bounded, write_json_frame,
+    MAX_HEADER_FRAME_BYTES, MAX_SPECIAL_FRAME_BYTES, MAX_TTL, ServiceStreamHeader, SpecialFrame,
+    SpecialPayload, StreamKind, read_json_frame_bounded, write_json_frame,
 };
 use exposure_core::routing::LinkHealthState;
 use exposure_core::{ExposureError, Result};
@@ -24,7 +24,7 @@ const FRAME_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_BOOTSTRAP_FRAME_BYTES: usize = 64 * 1024;
 const RELAY_IDLE_TIMEOUT: Duration = Duration::from_secs(3600);
 const MAX_CONCURRENT_SERVICE_STREAMS: usize = 2048;
-const MAX_CONCURRENT_SPECIAL_STREAMS: usize = 256;
+const MAX_CONCURRENT_SPECIAL_STREAMS: usize = 64;
 const MAX_CONCURRENT_BOOTSTRAP_STREAMS: usize = 64;
 const OFFLOAD_WARN_COOLDOWN: Duration = Duration::from_secs(10);
 
@@ -33,6 +33,12 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> ServiceIo for T {}
 pub type BoxedServiceIo = Pin<Box<dyn ServiceIo>>;
 
 /// Incoming `SpecialFrame` paired with verified link-layer authentication metadata.
+struct PendingReply {
+    tx: oneshot::Sender<SpecialFrame>,
+    expected_hops: Vec<String>,
+    expected_final: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct IncomingSpecialFrame {
     pub frame: SpecialFrame,
@@ -55,7 +61,7 @@ pub struct Forwarder {
     egress: Arc<EgressHandler>,
     logger: Arc<NodeLogger>,
     special_tx: mpsc::Sender<IncomingSpecialFrame>,
-    pending_replies: Arc<DashMap<(StreamKind, String), oneshot::Sender<SpecialFrame>>>,
+    pending_replies: Arc<DashMap<(StreamKind, String), PendingReply>>,
     service_sem: Arc<Semaphore>,
     special_sem: Arc<Semaphore>,
     bootstrap_sem: Arc<Semaphore>,
@@ -319,10 +325,19 @@ impl Forwarder {
     ) -> Result<SpecialFrame> {
         let key = (kind, frame.id.clone());
         let (tx, rx) = oneshot::channel();
-        self.pending_replies.insert(key.clone(), tx);
+        let expected_hops: Vec<String> = frame.hops.iter().rev().cloned().collect();
+        let expected_final = frame.hops.last().cloned().unwrap_or_default();
+        self.pending_replies.insert(
+            key.clone(),
+            PendingReply {
+                tx,
+                expected_hops,
+                expected_final,
+            },
+        );
 
         struct PendingGuard {
-            map: Arc<DashMap<(StreamKind, String), oneshot::Sender<SpecialFrame>>>,
+            map: Arc<DashMap<(StreamKind, String), PendingReply>>,
             key: (StreamKind, String),
         }
         impl Drop for PendingGuard {
@@ -355,8 +370,30 @@ impl Forwarder {
     async fn deliver_local_special(&self, incoming: IncomingSpecialFrame, match_pending: bool) {
         if match_pending {
             let key = (incoming.stream_kind, incoming.frame.id.clone());
-            if let Some((_, waiter)) = self.pending_replies.remove(&key) {
-                let _ = waiter.send(incoming.frame);
+            let matches = {
+                self.pending_replies
+                    .get(&key)
+                    .map(|pending| {
+                        incoming.frame.hops == pending.expected_hops
+                            && incoming.frame.hop_index.saturating_add(1)
+                                == pending.expected_hops.len()
+                            && incoming.frame.current_target() == Some(self.node_tag.as_str())
+                            && incoming.frame.hops.first().map(String::as_str)
+                                == Some(pending.expected_final.as_str())
+                    })
+                    .unwrap_or(false)
+            };
+            if matches {
+                if let Some((_, waiter)) = self.pending_replies.remove(&key) {
+                    let _ = waiter.tx.send(incoming.frame);
+                    return;
+                }
+            } else if self.pending_replies.contains_key(&key) {
+                warn!(
+                    id = %incoming.frame.id,
+                    remote = %incoming.remote_node_tag,
+                    "ignored special RPC reply with unexpected hop path"
+                );
                 return;
             }
         }
@@ -580,10 +617,12 @@ impl Forwarder {
     }
 
     async fn process_special_stream(&self, mut incoming: IncomingMuxStream) -> Result<()> {
-        let mut frame: SpecialFrame =
-            tokio::time::timeout(FRAME_READ_TIMEOUT, read_json_frame(&mut incoming.stream))
-                .await
-                .map_err(|_| ExposureError::Protocol("special frame read timed out".into()))??;
+        let mut frame: SpecialFrame = tokio::time::timeout(
+            FRAME_READ_TIMEOUT,
+            read_json_frame_bounded(&mut incoming.stream, MAX_SPECIAL_FRAME_BYTES),
+        )
+        .await
+        .map_err(|_| ExposureError::Protocol("special frame read timed out".into()))??;
 
         frame.validate_hops()?;
 
@@ -702,7 +741,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ActivityTrackingIo<'_, S> {
 
 /// Bidirectional stream relay that stays open as long as data flows in either direction and
 /// only terminates after `idle_timeout` of continuous inactivity.
-async fn copy_bidirectional_with_idle_timeout<A, B>(
+pub(crate) async fn copy_bidirectional_with_idle_timeout<A, B>(
     a: &mut A,
     b: &mut B,
     idle_timeout: Duration,

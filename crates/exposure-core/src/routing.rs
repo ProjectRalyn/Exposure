@@ -46,6 +46,8 @@ pub fn is_public_routable_ip(ip: IpAddr) -> bool {
                 || o[0] == 0
                 || (o[0] == 100 && (o[1] & 0b1100_0000) == 64)
                 || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+                || (o[0] == 192 && o[1] == 88 && o[2] == 99)
                 || o[0] >= 240)
         }
         IpAddr::V6(v6) => {
@@ -59,6 +61,11 @@ pub fn is_public_routable_ip(ip: IpAddr) -> bool {
                 || (s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 1);
             let is_site_local = (s[0] & 0xffc0) == 0xfec0;
             let is_doc = s[0] == 0x2001 && s[1] == 0x0db8;
+            let is_6to4 = s[0] == 0x2002;
+            let is_benchmark = s[0] == 0x2001 && s[1] == 0x0002;
+            let is_orchid = s[0] == 0x2001
+                && ((s[1] & 0xfff0) == 0x0010 || (s[1] & 0xfff0) == 0x0020);
+            let is_discard = s[0] == 0x0100 && s[1] == 0 && s[2] == 0 && s[3] == 0;
             !(v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
@@ -66,7 +73,11 @@ pub fn is_public_routable_ip(ip: IpAddr) -> bool {
                 || (s[0] & 0xffc0) == 0xfe80
                 || is_nat64
                 || is_site_local
-                || is_doc)
+                || is_doc
+                || is_6to4
+                || is_benchmark
+                || is_orchid
+                || is_discard)
         }
     }
 }
@@ -222,7 +233,9 @@ pub fn normalize_host(host: &str) -> String {
             let Some(port_str) = tail.strip_prefix(':') else {
                 return String::new();
             };
-            if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+            if port_str.is_empty()
+                || port_str.parse::<u16>().ok().filter(|&p| p > 0).is_none()
+            {
                 return String::new();
             }
         }
@@ -232,8 +245,7 @@ pub fn normalize_host(host: &str) -> String {
         v6
     } else if let Some((h, port_str)) = trimmed.split_once(':') {
         if trimmed.matches(':').count() == 1 {
-            if port_str.is_empty()
-                || !port_str.bytes().all(|b| b.is_ascii_digit())
+            if port_str.parse::<u16>().ok().filter(|&p| p > 0).is_none()
                 || has_forbidden_host_chars(h)
             {
                 return String::new();
@@ -482,7 +494,6 @@ mod tests {
                 },
                 service_tag: "web@region-a".into(),
                 next_peer: "relay-a".into(),
-                guard: None,
                 intercept_errors: Some(false),
                 js_fp_beacon: None,
                 cache: None,
@@ -498,7 +509,6 @@ mod tests {
                 },
                 service_tag: "web@default".into(),
                 next_peer: "relay-b".into(),
-                guard: None,
                 intercept_errors: Some(false),
                 js_fp_beacon: None,
                 cache: None,
@@ -565,7 +575,6 @@ mod tests {
             },
             service_tag: "svc".into(),
             next_peer: "p".into(),
-            guard: None,
             intercept_errors: None,
             js_fp_beacon: None,
             cache: None,
@@ -660,4 +669,17 @@ mod tests {
         assert!(host_matches("*", "example.com"));
         assert!(host_matches("*.example.com", "a.example.com"));
     }
+
+    #[test]
+    fn special_use_ranges_and_invalid_host_ports_are_rejected() {
+        assert!(!is_public_routable_ip("192.0.0.8".parse().unwrap()));
+        assert!(!is_public_routable_ip("192.88.99.1".parse().unwrap()));
+        assert!(!is_public_routable_ip("2001:2::1".parse().unwrap()));
+        assert!(!is_public_routable_ip("2002:7f00:1::".parse().unwrap()));
+        assert!(is_public_routable_ip("8.8.8.8".parse().unwrap()));
+        assert_eq!(normalize_host("allowed.example:0"), "");
+        assert_eq!(normalize_host("allowed.example:99999"), "");
+        assert_eq!(normalize_host("allowed.example:443"), "allowed.example");
+    }
+
 }

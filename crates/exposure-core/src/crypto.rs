@@ -106,6 +106,11 @@ pub fn is_weak_secret(secret: &str) -> bool {
 /// Validate a node/peer/service tag identifier (no path traversal, control chars, or colons).
 pub fn validate_identifier(tag: &str, kind: &str) -> Result<()> {
     let t = tag.trim();
+    if t != tag {
+        return Err(ExposureError::Config(format!(
+            "invalid {kind}: leading/trailing whitespace is not allowed"
+        )));
+    }
     if t.is_empty() || t.len() > 128 {
         return Err(ExposureError::Config(format!(
             "invalid {kind}: must be 1..=128 chars"
@@ -126,6 +131,11 @@ pub fn validate_identifier(tag: &str, kind: &str) -> Result<()> {
 /// Validate a DNS domain (optionally leading `*.` wildcard) against path traversal & injection.
 pub fn validate_dns_domain(domain: &str) -> Result<()> {
     let d = domain.trim();
+    if d != domain {
+        return Err(ExposureError::Config(format!(
+            "invalid domain '{domain}': leading/trailing whitespace is not allowed"
+        )));
+    }
     if d.is_empty() || d.len() > 253 {
         return Err(ExposureError::Config(format!(
             "invalid domain '{domain}': length must be 1..=253"
@@ -787,4 +797,15 @@ mod tests {
         assert!(validate_dns_domain("a\\b.com").is_err());
         assert!(validate_dns_domain("a;rm -rf /").is_err());
     }
+
+    #[test]
+    fn identifier_and_domain_reject_whitespace_and_control_chars() {
+        assert!(validate_identifier("node-a", "node_tag").is_ok());
+        assert!(validate_identifier("node-a\n", "node_tag").is_err());
+        assert!(validate_identifier("\tnode-a", "node_tag").is_err());
+        assert!(validate_dns_domain("example.com").is_ok());
+        assert!(validate_dns_domain("example.com\r\n").is_err());
+        assert!(validate_dns_domain(" example.com").is_err());
+    }
+
 }

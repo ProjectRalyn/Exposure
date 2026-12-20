@@ -195,7 +195,16 @@ pub fn load_web_asset_negotiated(
         if get_embedded(app.name(), served_rel).is_none() {
             return None;
         }
-        if let Some(encoding) = negotiate_encoding(accept_encoding) {
+        let (br_q, gzip_q) = coding_quality(accept_encoding);
+        let candidates: [(&'static str, f32); 2] = if br_q >= gzip_q {
+            [("br", br_q), ("gzip", gzip_q)]
+        } else {
+            [("gzip", gzip_q), ("br", br_q)]
+        };
+        for (encoding, quality) in candidates {
+            if quality <= 0.0 {
+                continue;
+            }
             if let Some(bytes) = get_embedded_encoded(app.name(), served_rel, encoding) {
                 return Some(WebAsset {
                     bytes: Cow::Borrowed(bytes),

@@ -321,6 +321,14 @@ resolve_binary() {
         log_info "Using GitHub Release (${RELEASE_VERSION}) for ${GITHUB_REPO}: ${asset_name}"
     fi
 
+    if [[ -n "$DOWNLOAD_URL" && -z "$DOWNLOAD_SHA256" && "$BIN_SRC" == "" ]]; then
+        # Explicit --url installs must be pinned to an expected digest (release downloads below
+        # obtain SHA256SUMS.txt automatically and are exempted by the release_base check).
+        if [[ -z "$release_base" ]]; then
+            die "Refusing to install from --url without --sha256 (integrity cannot be verified)."
+        fi
+    fi
+
     TMP_BIN="$(mktemp /tmp/exposure.XXXXXX)"
     chmod 0700 "$TMP_BIN"
     log_info "Downloading exposure binary from $DOWNLOAD_URL ..."

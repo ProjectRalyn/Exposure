@@ -68,12 +68,6 @@ fn default_max_batch_records() -> usize {
 fn default_max_batch_bytes() -> usize {
     1024 * 1024
 }
-fn default_max_summaries() -> usize {
-    50_000
-}
-fn default_max_fingerprints() -> usize {
-    20_000
-}
 fn default_max_recent_logs() -> usize {
     2_000
 }
@@ -147,7 +141,7 @@ pub struct NodeCacheConfig {
     /// Serve stale cached content for up to N seconds if upstream fails with 5xx / timeout (default 300s).
     #[serde(default = "default_cache_stale_if_error_secs")]
     pub stale_if_error_secs: u64,
-    /// Respect upstream Cache-Control/Expires/Pragma headers (default true). When true, responses without explicit freshness headers are NOT cached.
+    /// Respect upstream freshness headers (default true). With false, forced TTL applies, but explicit private/no-store/no-cache remain prohibited.
     #[serde(default = "default_true")]
     pub respect_cache_control: bool,
     /// Ignore URL query string when computing cache keys (default false).
@@ -440,7 +434,7 @@ fn default_evilpot_multi_step_min_distinct_requests() -> usize {
 }
 
 /// Node-level configuration for the embedded `evilpot` deception, tarpit & exploit verification engine.
-/// Instantiated lazily only when at least one Ingress GuardProfile selects `waf.mode = evilpot`.
+/// Instantiated lazily only when at least one WAF/Geo/AbuseIPDB policy selects `evilpot`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct EvilpotNodeConfig {
     /// Per-field inheritance from `defaults.ingress.evilpot` (default true). Set `false` to use
@@ -731,7 +725,7 @@ pub struct CrsUpdateConfig {
     /// Default OWASP CRS Paranoia Level (1..=4, default 1).
     #[serde(default = "default_waf_paranoia_level")]
     pub paranoia_level: u8,
-    /// Globally disabled WAF / CRS rule IDs (applies across all guards).
+    /// Globally disabled WAF / CRS rule IDs (applies across all WAF sets).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub disabled_rule_ids: Vec<u32>,
     /// User-defined custom WAF rules pushed from Control to Ingress nodes alongside OWASP CRS.
@@ -898,7 +892,7 @@ pub struct GeoRule {
     pub note: Option<String>,
 }
 
-/// Per-policy GeoIP region-targeting ruleset attached to an `AntibotProfile` or `GuardProfile`.
+/// Per-policy GeoIP region-targeting ruleset attached to a GeoBlock template or `IngressRule`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct GeoPolicyConfig {
     #[serde(default)]
@@ -935,79 +929,12 @@ impl Default for GeoPolicyConfig {
     }
 }
 
-/// Reusable Antibot / Edge Access / GeoIP Region-Targeting policy set (decoupled from Buckets and WAF).
+/// Reusable Antibot / PoW challenge policy set (decoupled from Buckets, GeoBlock, and WAF).
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AntibotProfile {
     #[serde(default)]
     pub antibot: AntibotMode,
-    #[serde(default)]
-    pub allow_cidrs: Vec<String>,
-    #[serde(default)]
-    pub deny_cidrs: Vec<String>,
-    #[serde(default = "default_challenge_threshold")]
-    pub challenge_threshold: u8,
-    #[serde(default = "default_reject_threshold")]
-    pub reject_threshold: u8,
-    #[serde(default = "default_pow_difficulty")]
-    pub pow_difficulty: u8,
-    #[serde(default = "default_clearance_ttl_secs")]
-    pub clearance_ttl_secs: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bind_ua: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bind_ip_prefix: Option<bool>,
-    #[serde(default)]
-    pub api_bypass_headers: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub block_bots: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub browser_only: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub block_headless: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub require_client_fp: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub js_fp_beacon: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub js_fp_ttl_secs: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub geo: Option<GeoPolicyConfig>,
-}
-
-impl Default for AntibotProfile {
-    fn default() -> Self {
-        Self {
-            antibot: AntibotMode::Off,
-            allow_cidrs: Vec::new(),
-            deny_cidrs: Vec::new(),
-            challenge_threshold: default_challenge_threshold(),
-            reject_threshold: default_reject_threshold(),
-            pow_difficulty: default_pow_difficulty(),
-            clearance_ttl_secs: default_clearance_ttl_secs(),
-            bind_ua: None,
-            bind_ip_prefix: None,
-            api_bypass_headers: Vec::new(),
-            block_bots: None,
-            browser_only: None,
-            block_headless: None,
-            require_client_fp: None,
-            js_fp_beacon: None,
-            js_fp_ttl_secs: None,
-            geo: None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct GuardProfile {
-    #[serde(default)]
-    pub antibot: AntibotMode,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rate_limit_bucket: Option<String>,
-    #[serde(default)]
-    pub allow_cidrs: Vec<String>,
-    #[serde(default)]
-    pub deny_cidrs: Vec<String>,
     /// Minimum suspicion score (0..100) to trigger PoW challenge or silent reject.
     #[serde(default = "default_challenge_threshold")]
     pub challenge_threshold: u8,
@@ -1022,9 +949,6 @@ pub struct GuardProfile {
     pub bind_ua: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bind_ip_prefix: Option<bool>,
-    /// Authenticated API bypass rules formatted as `"Header-Name: expected-secret-value"`.
-    #[serde(default)]
-    pub api_bypass_headers: Vec<String>,
     /// Block known bot/scraper User-Agents.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub block_bots: Option<bool>,
@@ -1045,15 +969,9 @@ pub struct GuardProfile {
     /// Cooldown TTL in seconds before re-collecting passive JS fingerprint from the same browser.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub js_fp_ttl_secs: Option<u64>,
-    /// Optional OWASP CRS WAF configuration (`None` inherits `GuardDefaults.waf`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub waf: Option<WafConfig>,
-    /// Optional GeoIP region-targeting policy (`None` = disabled).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub geo: Option<GeoPolicyConfig>,
 }
 
-impl GuardProfile {
+impl AntibotProfile {
     pub fn effective_bind_ua(&self) -> bool {
         self.bind_ua.unwrap_or(true)
     }
@@ -1080,33 +998,24 @@ impl GuardProfile {
             .unwrap_or_else(default_js_fp_ttl_secs)
             .max(60)
     }
-    pub fn effective_waf(&self) -> Option<&WafConfig> {
-        self.waf.as_ref().filter(|w| w.mode != WafMode::Off)
-    }
 }
 
-impl Default for GuardProfile {
+impl Default for AntibotProfile {
     fn default() -> Self {
         Self {
             antibot: AntibotMode::Off,
-            rate_limit_bucket: None,
-            allow_cidrs: Vec::new(),
-            deny_cidrs: Vec::new(),
             challenge_threshold: default_challenge_threshold(),
             reject_threshold: default_reject_threshold(),
             pow_difficulty: default_pow_difficulty(),
             clearance_ttl_secs: default_clearance_ttl_secs(),
             bind_ua: None,
             bind_ip_prefix: None,
-            api_bypass_headers: Vec::new(),
             block_bots: None,
             browser_only: None,
             block_headless: None,
             require_client_fp: None,
             js_fp_beacon: None,
             js_fp_ttl_secs: None,
-            waf: None,
-            geo: None,
         }
     }
 }
@@ -1131,6 +1040,7 @@ pub struct RuleMatch {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct IngressRule {
     #[serde(default)]
     pub name: Option<String>,
@@ -1144,8 +1054,6 @@ pub struct IngressRule {
     /// Service QoS scheduling class (defaults to `Normal`).
     #[serde(default)]
     pub qos: ServiceQos,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub guard: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bucket: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1312,14 +1220,13 @@ pub struct ResolvedPages {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct IngressConfig {
     #[serde(default)]
     pub listeners: Vec<IngressListener>,
     #[serde(default)]
     pub rules: Vec<IngressRule>,
-    #[serde(default)]
-    pub guards: BTreeMap<String, GuardProfile>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub rate_limit_buckets: BTreeMap<String, RateLimitBucket>,
     /// Per-Ingress reusable Antibot / Access / GeoIP profile sets (overrides/extends `antibot_templates`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -1341,11 +1248,11 @@ pub struct IngressConfig {
     #[serde(default)]
     pub tls_certs: Vec<TlsCertEntry>,
     /// HMAC signing secret for Entry Guard challenges & clearance cookies (must be high-entropy random).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub clearance_secret: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cert_store_dir: Option<String>,
-    #[serde(default = "default_server_header")]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub server_header: String,
     /// Node-level default for passive HTML JS fingerprint beacon injection (tri-state: Default/On/Off).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1381,6 +1288,9 @@ pub struct IngressConfig {
     /// disables protection for it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exempt_ips: Vec<String>,
+    /// Authoritative upstream proxy IPs allowed to supply forwarding headers (e.g. CDN/reverse proxy).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trusted_proxy_ips: Vec<std::net::IpAddr>,
     /// Free CC0 GeoIP auto-sync and local country/continent database config.
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub geoip: GeoIpConfig,
@@ -1416,7 +1326,6 @@ impl Default for IngressConfig {
         Self {
             listeners: Vec::new(),
             rules: Vec::new(),
-            guards: BTreeMap::new(),
             rate_limit_buckets: BTreeMap::new(),
             antibot_sets: BTreeMap::new(),
             waf_sets: BTreeMap::new(),
@@ -1428,7 +1337,7 @@ impl Default for IngressConfig {
             tls_certs: Vec::new(),
             clearance_secret: String::new(),
             cert_store_dir: None,
-            server_header: default_server_header(),
+            server_header: String::new(),
             js_fp_beacon: None,
             js_fp_ttl_secs: None,
             pages: CustomPagesConfig::default(),
@@ -1438,6 +1347,7 @@ impl Default for IngressConfig {
             auto_ban: AutoBanConfig::default(),
             abuseipdb: AbuseIpDbConfig::default(),
             exempt_ips: Vec::new(),
+            trusted_proxy_ips: Vec::new(),
             geoip: GeoIpConfig::default(),
             crs: CrsUpdateConfig::default(),
             crs_rules: Vec::new(),
@@ -1574,12 +1484,6 @@ pub struct SegmentConfig {
     pub max_disk_bytes: u64,
     #[serde(default = "default_retention_hours")]
     pub retention_hours: u64,
-    /// Maximum aggregated minute summaries retained on Maintainer (prevents unbounded RAM/disk growth, default 50,000).
-    #[serde(default = "default_max_summaries")]
-    pub max_summaries: usize,
-    /// Maximum visitor fingerprint records retained on Maintainer (default 20,000).
-    #[serde(default = "default_max_fingerprints")]
-    pub max_fingerprints: usize,
     /// Maximum recent detailed access logs retained in memory on Maintainer (default 2,000).
     #[serde(default = "default_max_recent_logs")]
     pub max_recent_logs: usize,
@@ -1599,8 +1503,6 @@ impl Default for SegmentConfig {
             max_segment_bytes: default_max_segment_bytes(),
             max_disk_bytes: default_max_disk_bytes(),
             retention_hours: default_retention_hours(),
-            max_summaries: default_max_summaries(),
-            max_fingerprints: default_max_fingerprints(),
             max_recent_logs: default_max_recent_logs(),
         }
     }
@@ -2116,7 +2018,8 @@ pub struct NodeConfig {
     pub maintainer_hops: Vec<String>,
     #[serde(default)]
     pub trusted_maintainers: Vec<TrustedMaintainer>,
-    /// Trusted origin Ingress public keys for verifying multi-hop `ServiceStreamHeader` signatures on Egress.
+    /// Trusted origin node public keys for verifying multi-hop `ServiceStreamHeader`
+    /// signatures on Egress and end-to-end `LogBatch` origin signatures on Maintainer.
     #[serde(default)]
     pub trusted_origins: Vec<TrustedOrigin>,
     #[serde(default)]
@@ -2149,16 +2052,21 @@ pub fn compute_release_revision(
     created_at_ms: i64,
 ) -> (String, String) {
     let mut h = Sha256::new();
-    h.update(b"exposure-release-v1\n");
-    h.update(topology_yaml.as_bytes());
-    h.update(b"\n");
-    h.update(crs_version.as_bytes());
-    h.update(b"\n");
-    h.update(parent_revision.unwrap_or("").as_bytes());
-    h.update(b"\n");
-    h.update(release_seq.to_string().as_bytes());
-    h.update(b"\n");
-    h.update(created_at_ms.to_string().as_bytes());
+    h.update(b"exposure-release-v2");
+    for field in [topology_yaml, crs_version] {
+        h.update((field.len() as u64).to_be_bytes());
+        h.update(field.as_bytes());
+    }
+    match parent_revision {
+        Some(v) => {
+            h.update([1u8]);
+            h.update((v.len() as u64).to_be_bytes());
+            h.update(v.as_bytes());
+        }
+        None => h.update([0u8]),
+    }
+    h.update(release_seq.to_be_bytes());
+    h.update(created_at_ms.to_be_bytes());
     let full = hex::encode(h.finalize());
     let short = full[..8].to_string();
     (short, full)
@@ -2310,6 +2218,12 @@ pub struct ControlConfig {
     #[serde(default)]
     pub role: ControlRole,
     pub panel_listen_addr: String,
+    /// Browser-visible origin (e.g. https://control.example.com), especially behind a reverse proxy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub panel_public_origin: Option<String>,
+    /// Socket peers authorized to supply sanitized X-Forwarded-* headers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trusted_proxy_ips: Vec<std::net::IpAddr>,
     /// Optional TLS configuration for the Control Admin Panel & API.
     #[serde(default)]
     pub tls: Option<ControlTlsConfig>,
@@ -2333,6 +2247,7 @@ fn default_pull_interval() -> u64 {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct IngressDefaults {
     #[serde(default = "default_server_header")]
     pub server_header: String,
@@ -2365,6 +2280,9 @@ pub struct IngressDefaults {
     /// Client IPs / CIDRs fully exempt from edge security (see `IngressConfig::exempt_ips`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exempt_ips: Vec<String>,
+    /// Authoritative upstream proxy IPs allowed to supply forwarding headers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trusted_proxy_ips: Vec<std::net::IpAddr>,
     #[serde(default)]
     pub geoip: GeoIpConfig,
     #[serde(default)]
@@ -2389,6 +2307,7 @@ impl Default for IngressDefaults {
             auto_ban: AutoBanConfig::default(),
             abuseipdb: AbuseIpDbConfig::default(),
             exempt_ips: Vec::new(),
+            trusted_proxy_ips: Vec::new(),
             geoip: GeoIpConfig::default(),
             crs: CrsUpdateConfig::default(),
         }
@@ -2396,11 +2315,9 @@ impl Default for IngressDefaults {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct GuardDefaults {
+pub struct AntibotDefaults {
     #[serde(default)]
     pub antibot: AntibotMode,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rate_limit_bucket: Option<String>,
     #[serde(default = "default_challenge_threshold")]
     pub challenge_threshold: u8,
     #[serde(default = "default_reject_threshold")]
@@ -2425,15 +2342,12 @@ pub struct GuardDefaults {
     pub js_fp_beacon: bool,
     #[serde(default = "default_js_fp_ttl_secs")]
     pub js_fp_ttl_secs: u64,
-    #[serde(default)]
-    pub waf: WafConfig,
 }
 
-impl Default for GuardDefaults {
+impl Default for AntibotDefaults {
     fn default() -> Self {
         Self {
             antibot: AntibotMode::Challenge,
-            rate_limit_bucket: None,
             challenge_threshold: default_challenge_threshold(),
             reject_threshold: default_reject_threshold(),
             pow_difficulty: default_pow_difficulty(),
@@ -2446,7 +2360,6 @@ impl Default for GuardDefaults {
             require_client_fp: false,
             js_fp_beacon: true,
             js_fp_ttl_secs: default_js_fp_ttl_secs(),
-            waf: WafConfig::default(),
         }
     }
 }
@@ -2504,11 +2417,12 @@ impl Default for LinkListenerDefaults {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct TopologyDefaults {
     #[serde(default)]
     pub ingress: IngressDefaults,
     #[serde(default)]
-    pub guard: GuardDefaults,
+    pub antibot: AntibotDefaults,
     #[serde(default)]
     pub egress: EgressDefaults,
     #[serde(default)]
@@ -2720,6 +2634,7 @@ impl Default for ServiceSpec {
 
 /// High-level topology table edited in Control and compiled into per-node configs.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct TopologySpec {
     #[serde(default)]
     pub defaults: TopologyDefaults,
@@ -2754,6 +2669,7 @@ pub struct TopologySpec {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct TopologyNodeSpec {
     #[serde(default)]
     pub roles: NodeRoles,
@@ -2912,5 +2828,34 @@ target_nodes: ["ingress-hk"]
     fn ingress_config_accepts_null_geoip() {
         let parsed: super::IngressConfig = serde_json::from_str(r#"{"geoip": null}"#).unwrap();
         assert_eq!(parsed.geoip, super::GeoIpConfig::default());
+    }
+
+    #[test]
+    fn legacy_security_fields_fail_closed() {
+        // Removed guard profiles must be rejected instead of silently dropping edge security.
+        assert!(
+            serde_yaml::from_str::<super::TopologyDefaults>(
+                "guard:\n  waf:\n    mode: block\n"
+            )
+            .is_err()
+        );
+        assert!(
+            serde_yaml::from_str::<super::IngressConfig>(
+                "guards:\n  web:\n    antibot: challenge\n"
+            )
+            .is_err()
+        );
+        assert!(
+            serde_yaml::from_str::<super::IngressRule>(
+                "match:\n  host: example.com\nservice_tag: svc\nnext_peer: local\nguard: web\n"
+            )
+            .is_err()
+        );
+        assert!(
+            serde_yaml::from_str::<super::AntibotProfile>(
+                "allow_cidrs:\n  - 10.0.0.0/8\n"
+            )
+            .is_err()
+        );
     }
 }

@@ -114,7 +114,20 @@ async fn e2e_mesh_h2_guard_control_and_maintainer() {
         default_ttl: 16,
         maintainer_hops: vec![],
         trusted_maintainers: vec![],
-        trusted_origins: vec![],
+        trusted_origins: vec![
+            TrustedOrigin {
+                node_tag: "ingress-a".into(),
+                public_key: kp_ingress.public_key_b64(),
+            },
+            TrustedOrigin {
+                node_tag: "egress-1".into(),
+                public_key: kp_egress.public_key_b64(),
+            },
+            TrustedOrigin {
+                node_tag: "relay-1".into(),
+                public_key: kp_relay.public_key_b64(),
+            },
+        ],
         logger: temp_seg_cfg("maint", &shared_hmac),
         ingress: Default::default(),
         egress: Default::default(),
@@ -315,18 +328,10 @@ async fn e2e_mesh_h2_guard_control_and_maintainer() {
     egress_rt.start().await.unwrap();
 
     // 4. Start Ingress Node (co-located egress for `web@local` + Bootstrap tunnel listener for Control)
-    let mut guards = BTreeMap::new();
-    guards.insert(
-        "rl".into(),
-        GuardProfile {
-            antibot: AntibotMode::Off,
-            rate_limit_bucket: Some("tight".into()),
-            ..Default::default()
-        },
-    );
-    guards.insert(
+    let mut antibot_sets = BTreeMap::new();
+    antibot_sets.insert(
         "pow".into(),
-        GuardProfile {
+        AntibotProfile {
             antibot: AntibotMode::Challenge,
             challenge_threshold: 40,
             reject_threshold: 95,
@@ -433,7 +438,6 @@ async fn e2e_mesh_h2_guard_control_and_maintainer() {
                     },
                     service_tag: "web@remote".into(),
                     next_peer: "relay-1".into(),
-                    guard: None,
                     intercept_errors: Some(false),
                     js_fp_beacon: Some(true),
                     cache: None,
@@ -447,7 +451,6 @@ async fn e2e_mesh_h2_guard_control_and_maintainer() {
                     },
                     service_tag: "web@local".into(),
                     next_peer: "ingress-a".into(),
-                    guard: None,
                     intercept_errors: Some(false),
                     js_fp_beacon: Some(true),
                     cache: None,
@@ -461,7 +464,7 @@ async fn e2e_mesh_h2_guard_control_and_maintainer() {
                     },
                     service_tag: "web@local".into(),
                     next_peer: "ingress-a".into(),
-                    guard: Some("rl".into()),
+                    bucket: Some("tight".into()),
                     intercept_errors: Some(true),
                     js_fp_beacon: Some(false),
                     cache: None,
@@ -475,14 +478,14 @@ async fn e2e_mesh_h2_guard_control_and_maintainer() {
                     },
                     service_tag: "web@local".into(),
                     next_peer: "ingress-a".into(),
-                    guard: Some("pow".into()),
+                    antibot: Some("pow".into()),
                     intercept_errors: Some(false),
                     js_fp_beacon: Some(true),
                     cache: None,
                     ..Default::default()
                 },
             ],
-            guards,
+            antibot_sets,
             rate_limit_buckets: buckets,
             tls_certs: vec![],
             clearance_secret: generate_random_secret_hex(32),
@@ -919,12 +922,23 @@ async fn e2e_mesh_h2_guard_control_and_maintainer() {
         !fps.is_empty(),
         "expected collected fingerprint observations"
     );
+    let log_signing = exposure_core::protocol::log_batch_signing_bytes(
+        "ingress-a",
+        &recs,
+        &sums,
+        &fps,
+        &[],
+        &[],
+        &[],
+        &[],
+    );
     let log_frame = SpecialFrame::new(
         uuid::Uuid::new_v4().to_string(),
         vec!["ingress-a".into(), "relay-1".into(), "maintainer-1".into()],
         16,
         SpecialPayload::LogBatch {
             from_node: "ingress-a".into(),
+            origin_signature: ingress_rt.keypair().sign_b64(&log_signing),
             records: recs,
             minute_summaries: sums,
             fingerprints: fps,
@@ -939,13 +953,15 @@ async fn e2e_mesh_h2_guard_control_and_maintainer() {
         .send_special_rpc(log_frame, Duration::from_secs(5))
         .await
         .unwrap();
-    assert!(matches!(log_ack.payload, SpecialPayload::LogAck { accepted } if accepted > 0));
+    assert!(matches!(log_ack.payload, SpecialPayload::LogAck { accepted, ok: true } if accepted > 0));
 
     // --- TEST G: Control Bootstrap (separate signing/link keys!), Discovery, Telemetry Pull & Auth ---
     let ctrl_cfg = ControlConfig {
         control_id: "control-1".into(),
         role: ControlRole::Active,
         panel_listen_addr: "127.0.0.1:0".into(),
+        panel_public_origin: None,
+        trusted_proxy_ips: vec![],
         tls: None,
         sqlite_path: ":memory:".into(),
         signing_secret_key: kp_ctrl_sign.secret_key_b64(),
@@ -1031,6 +1047,33 @@ async fn e2e_mesh_h2_guard_control_and_maintainer() {
     assert!(session_cookie.contains("SameSite=Strict"));
     let login_json: serde_json::Value = login_resp.json().await.unwrap();
     let bearer = login_json["token"].as_str().unwrap().to_string();
+    // Cookie-authenticated mutations must be same-origin, including port.
+    let cookie_pair = session_cookie.split(';').next().unwrap();
+    let missing_origin = http_client
+        .post(format!("http://{panel_addr}/api/auth/logout"))
+        .header("Cookie", cookie_pair)
+        .send().await.unwrap();
+    assert_eq!(missing_origin.status(), 403);
+    let cross_origin = http_client
+        .post(format!("http://{panel_addr}/api/auth/logout"))
+        .header("Cookie", cookie_pair)
+        .header("Origin", "http://127.0.0.1:1")
+        .send().await.unwrap();
+    assert_eq!(cross_origin.status(), 403);
+    let topology = http_client
+        .get(format!("http://{panel_addr}/api/topology"))
+        .bearer_auth(&bearer).send().await.unwrap();
+    assert_eq!(topology.status(), 200);
+    assert_eq!(topology.headers().get("cache-control").unwrap(), "no-store");
+    let topology: serde_json::Value = topology.json().await.unwrap();
+    assert!(topology["draft_revision"].is_string());
+    let stale = http_client
+        .put(format!("http://{panel_addr}/api/topology"))
+        .bearer_auth(&bearer)
+        .json(&serde_json::json!({"spec":{},"expected_revision":"stale","push":false}))
+        .send().await.unwrap();
+    assert_eq!(stale.status(), 409);
+
 
     // Pull telemetry actively via Maintainer Hop Table (Control-signed!)
     let pull_req_id = uuid::Uuid::new_v4().to_string();
@@ -1761,7 +1804,20 @@ async fn e2e_bandwidth_congestion_degraded_offload_and_control_qos() {
     assert!(ing_rt.link_manager().has_connected_peer("relay-1").await);
     assert!(ing_rt.link_manager().has_connected_peer("relay-2").await);
 
-    // Saturate relay-1 with a valid Low-QoS Service stream carrying a 32 KB HTTP POST body (~8s at 4 KB/s)
+    // Saturate relay-1 with a valid Low-QoS Service stream carrying a 32 KB HTTP POST body (~8s at 4 KB/s).
+    // Multi-hop streams require a valid origin signature at Egress, so sign the header as Ingress would.
+    let hog_request_id = uuid::Uuid::new_v4().to_string();
+    let hog_timestamp = chrono::Utc::now().timestamp();
+    let hog_signing = exposure_core::protocol::ServiceStreamHeader::origin_signing_bytes(
+        "svc-qos",
+        "ing-1",
+        &hog_request_id,
+        hog_timestamp,
+        Some("127.0.0.1"),
+        false,
+        None,
+        exposure_core::protocol::ServiceStreamProtocol::Http1,
+    );
     let mut hog = ing_rt
         .forwarder()
         .open_service_stream_with_fallbacks(
@@ -1772,14 +1828,14 @@ async fn e2e_bandwidth_congestion_degraded_offload_and_control_qos() {
                 origin_node_tag: "ing-1".into(),
                 ttl: 16,
                 hop_count: 0,
-                request_id: uuid::Uuid::new_v4().to_string(),
+                request_id: hog_request_id,
                 client_ip: Some("127.0.0.1".into()),
                 is_tls: false,
                 sni: None,
                 protocol: exposure_core::protocol::ServiceStreamProtocol::Http1,
                 visited: vec!["ing-1".into()],
-                timestamp: chrono::Utc::now().timestamp(),
-                origin_signature: None,
+                timestamp: hog_timestamp,
+                origin_signature: Some(ing_rt.keypair().sign_b64(&hog_signing)),
                 qos: ServiceQos::Low,
             },
         )

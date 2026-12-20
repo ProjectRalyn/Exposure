@@ -225,13 +225,18 @@ impl Transport for QuicTransport {
 
         let (tx, rx) = mpsc::channel(128);
         let ep_bg = endpoint.clone();
+        let accept_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(super::MAX_CONCURRENT_ACCEPT_TASKS));
         let accept_task = tokio::spawn(async move {
             while let Some(incoming) = ep_bg.accept().await {
                 if tx.is_closed() {
                     break;
                 }
+                let Ok(permit) = std::sync::Arc::clone(&accept_sem).try_acquire_owned() else {
+                    continue;
+                };
                 let tx_c = tx.clone();
                 tokio::spawn(async move {
+                    let _permit = permit;
                     match tokio::time::timeout(CONNECT_TIMEOUT, incoming).await {
                         Ok(Ok(conn)) => {
                             let peer = conn.remote_address();
